@@ -21,6 +21,10 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.hasMessages,
     required this.onCloseMap,
     this.focusReading = false,
+    this.onSwitchToWork,
+    this.workBadgeCount = 0,
+    this.workRunning = false,
+    this.enableWorkHandoff = false,
   });
 
   final String title, assistant;
@@ -30,6 +34,10 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   final ValueChanged<String> onMenu;
   final bool inMap, hasMessages;
   final bool focusReading;
+  final VoidCallback? onSwitchToWork;
+  final int workBadgeCount;
+  final bool workRunning;
+  final bool enableWorkHandoff;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight + 4);
@@ -177,6 +185,68 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
+                if (onSwitchToWork != null) ...[
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      _HeaderActionButton(
+                        key: const ValueKey('chat-header-work-switch'),
+                        tooltip: t('切换到工作区', 'Switch to Work Mode'),
+                        onTap: () => _unfocusAnd(onSwitchToWork),
+                        child: CustomPaint(
+                          size: const Size.square(19),
+                          painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
+                        ),
+                      ),
+                      if (workBadgeCount > 0)
+                        Positioned(
+                          right: -2,
+                          top: -2,
+                          child: IgnorePointer(
+                            child: Container(
+                              key: const ValueKey('chat-header-work-badge'),
+                              constraints: const BoxConstraints(minWidth: 16),
+                              height: 16,
+                              padding: const EdgeInsets.symmetric(horizontal: 4),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: colors.error,
+                                borderRadius: MewRadius.rPill,
+                                border: Border.all(color: colors.surface, width: 1.4),
+                              ),
+                              child: Text(
+                                workBadgeCount > 9 ? '9+' : '$workBadgeCount',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: colors.onError,
+                                  fontSize: 9.5,
+                                  height: 1,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      else if (workRunning)
+                        Positioned(
+                          right: 1,
+                          top: 1,
+                          child: IgnorePointer(
+                            child: Container(
+                              key: const ValueKey('chat-header-work-running-dot'),
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(
+                                color: mew.success,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: colors.surface, width: 1.5),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 _HeaderActionButton(
                   key: const ValueKey('chat-header-new'),
                   tooltip: t('新对话', 'New chat'),
@@ -210,6 +280,7 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   Future<void> _showMenu(BuildContext context) async {
     final menu = <(String, IconData, String)>[
       if (hasMessages) ...[
+        if (enableWorkHandoff) ('handoff_work', Icons.terminal_rounded, t('转到工作区执行', 'Send to Work Mode')),
         (
           'map',
           inMap ? Icons.forum_outlined : Icons.map_outlined,
@@ -533,4 +604,40 @@ class _MoreDotsGlyphPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_MoreDotsGlyphPainter oldDelegate) => oldDelegate.color != color;
+}
+
+/// Minimal `>_` glyph for instant Chat-to-Work switching.
+class _TerminalSwitchGlyphPainter extends CustomPainter {
+  const _TerminalSwitchGlyphPainter({required this.color, required this.accent});
+  final Color color;
+  final Color accent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final w = size.width;
+    final h = size.height;
+    final stroke = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.75
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final chevron = Path()
+      ..moveTo(w * 0.16, h * 0.28)
+      ..lineTo(w * 0.46, h * 0.50)
+      ..lineTo(w * 0.16, h * 0.72);
+    canvas.drawPath(chevron, stroke);
+
+    final cursor = Paint()
+      ..color = accent
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.85
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(Offset(w * 0.53, h * 0.72), Offset(w * 0.86, h * 0.72), cursor);
+  }
+
+  @override
+  bool shouldRepaint(_TerminalSwitchGlyphPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.accent != accent;
 }

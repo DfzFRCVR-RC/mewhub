@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -7,7 +9,6 @@ import 'core/i18n.dart';
 import 'data/settings.dart';
 import 'state/settings_store.dart';
 import 'ui/assistant/assistants_page.dart';
-import 'ui/chat/chat_page.dart';
 import 'ui/onboarding.dart';
 import 'ui/pages/extensions_pages.dart';
 import 'ui/pages/history_page.dart';
@@ -17,6 +18,10 @@ import 'ui/settings/providers_page.dart';
 import 'ui/settings/settings_page.dart';
 import 'ui/theme.dart';
 import 'ui/widgets/motion.dart';
+import 'ui/work/work_nodes_page.dart';
+import 'ui/work/work_preferences_page.dart';
+import 'ui/work/work_sync_overview_page.dart';
+import 'ui/work/workspace_shell.dart';
 
 /// Releases active text focus across route transitions so Flutter's focus
 /// restoration never pops the soft keyboard back up on its own.
@@ -87,6 +92,11 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     // Persist settings when the app goes to background (iOS may kill it).
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       context.read<SettingsStore>().flush();
+    } else if (state == AppLifecycleState.resumed) {
+      final work = maybeReadWorkState(context);
+      if (work != null) {
+        unawaited(work.onAppResumed());
+      }
     }
   }
 
@@ -118,6 +128,10 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     '/favorites': (_) => const FavoritesPage(),
     '/history': (_) => const HistoryPage(),
     '/search': (_) => const SearchPage(),
+    '/work/nodes': (_) => const WorkNodesPage(),
+    '/work/pair': (_) => const WorkNodeConnectPage(),
+    '/work/sync': (_) => const WorkSyncOverviewPage(),
+    '/work/preferences': (_) => const WorkPreferencesPage(),
   };
 
   @override
@@ -164,7 +178,7 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
   }
 }
 
-/// Cross-fades from onboarding to chat once setup is finished.
+/// Cross-fades from onboarding to the dual-mode workspace once setup is finished.
 class _Root extends StatelessWidget {
   const _Root();
 
@@ -183,7 +197,9 @@ class _Root extends StatelessWidget {
           child: ScaleTransition(scale: Tween<double>(begin: 0.985, end: 1.0).animate(animation), child: child),
         );
       },
-      child: onboarded ? const ChatPage(key: ValueKey('chat')) : const OnboardingPage(key: ValueKey('onboarding')),
+      child: onboarded
+          ? const WorkspaceShell(key: ValueKey('workspace'))
+          : const OnboardingPage(key: ValueKey('onboarding')),
     );
   }
 }

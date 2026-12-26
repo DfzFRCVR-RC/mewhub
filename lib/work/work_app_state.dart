@@ -1,0 +1,1007 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../core/util.dart';
+import '../data/database.dart';
+import '../data/proxy_config.dart';
+import '../state/settings_store.dart';
+import 'work_crypto.dart';
+import 'work_models.dart';
+import 'work_session_controller.dart';
+import 'work_sync_service.dart';
+import 'work_transport.dart';
+
+typedef WorkTransportFactory = WorkTransportClient Function({
+  required WorkNode node,
+  required WorkNodeSecrets secrets,
+  ProxyConfig? proxy,
+  bool direct,
+  Future<void> Function(String newToken)? onTokenRefreshed,
+  void Function(int latencyMs)? onLatencyMeasured,
+  void Function(WorkConnectionState state, String? error)? onConnectionStateChanged,
+});
+
+/// Application-wide state coordinator for MewHub 2.0 Remote Work Mode.
+///
+/// Manages workspace mode switching (`chat` / `work`), remote node registry and
+/// persistent connections, multi-session lifecycle and controllers, 500ms
+/// debounced E2EE settings synchronization, offline outbox replay on reconnect,
+/// aggregate approval/running badges, remote WorkPack update status, and the
+/// Chat-to-Work ("聊转工") handoff wormhole.
+class WorkAppState extends ChangeNotifier {
+  WorkAppState({
+    required this.store,
+    required this.db,
+    WorkSyncService? syncService,
+    WorkTransportFactory? transportFactory,
+    this.syncDebounce = const Duration(milliseconds: 500),
+  }) : syncService = syncService ?? WorkSyncService(),
+       _transportFactory = transportFactory ?? _defaultTransportFactory;
+
+  final SettingsStore store;
+  final AppDatabase db;
+  final WorkSyncService syncService;
+  final WorkTransportFactory _transportFactory;
+  final Duration syncDebounce;
+
+  AppWorkspaceMode _mode = AppWorkspaceMode.chat;
+  List<WorkNode> _nodes = const [];
+  String? _activeNodeId;
+  List<WorkSession> _sessions = const [];
+  String? _activeSessionId;
+
+  final Map<String, WorkTransportClient> _transports = {};
+  final Map<String, StreamSubscription<WorkEvent>> _eventSubs = {};
+  final Map<String, Future<void>> _eventQueues = {};
+  final Map<String, WorkSessionController> _controllers = {};
+  final Map<String, WorkConnectionState> _connectionStates = {};
+  final Map<String, String?> _connectionErrors = {};
+  final Map<String, int?> _latencies = {};
+  final Map<String, WorkPackStatus> _packStatusByNode = {};
+  final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
+  final Map<String, List<WorkSyncConflict>> _conflictsByNode = {};
+
+  String? _pendingHandoffContext;
+  String? _pendingHandoffTitle;
+  Timer? _syncDebounceTimer;
+  bool _initialized = false;
+  bool _disposed = false;
+
+  // ---------------------------------------------------------------- getters
+
+  AppWorkspaceMode get mode => _mode;
+  bool get isWorkMode => _mode == AppWorkspaceMode.work;
+  bool get isInitialized => _initialized;
+
+  List<WorkNode> get nodes => List<WorkNode>.unmodifiable(_nodes);
+  String? get activeNodeId => _activeNodeId;
+  WorkNode? get activeNode {
+    final id = _activeNodeId;
+    if (id == null) return _nodes.isEmpty ? null : _nodes.first;
+    for (final node in _nodes) {
+      if (node.id == id) return node;
+    }
+    return _nodes.isEmpty ? null : _nodes.first;
+  }
+
+  List<WorkSession> get sessions => List<WorkSession>.unmodifiable(_sessions);
+  List<WorkSession> sessionsForNode(String nodeId) => _sessions.where((s) => s.nodeId == nodeId).toList();
+
+  String? get activeSessionId => _activeSessionId;
+  WorkSession? get activeSession {
+    final id = _activeSessionId;
+    if (id == null) return null;
+    for (final s in _sessions) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  WorkSessionController? get activeSessionController =>
+      _activeSessionId == null ? null : _controllers[_activeSessionId!];
+
+  WorkSessionController? controllerForSession(String sessionId) => _controllers[sessionId];
+
+  WorkTransportClient? transportForNode(String nodeId) => _transports[nodeId];
+
+  WorkConnectionState connectionStateFor(String nodeId) =>
+      _connectionStates[nodeId] ?? WorkConnectionState.disconnected;
+
+  int? latencyFor(String nodeId) => _latencies[nodeId] ?? _findNode(nodeId)?.latencyMs;
+
+  String? connectionErrorFor(String nodeId) => _connectionErrors[nodeId];
+
+  WorkPackStatus? packStatusFor(String nodeId) => _packStatusByNode[nodeId];
+
+  WorkUpdateProgress? updateProgressFor(String nodeId) => _updateProgressByNode[nodeId];
+
+  List<WorkSyncConflict> conflictsFor(String nodeId) =>
+      List<WorkSyncConflict>.unmodifiable(_conflictsByNode[nodeId] ?? const []);
+
+  /// Total unresolved approval requests across all remote work sessions.
+  int get totalPendingApprovals {
+    var total = 0;
+    for (final s in _sessions) {
+      final controller = _controllers[s.id];
+      total += controller != null ? controller.pendingApprovals.length : s.unreadApprovals;
+    }
+    return total;
+  }
+
+  /// Number of work sessions currently active (running, waiting approval/input, or draining).
+  int get runningSessionCount {
+    var count = 0;
+    for (final s in _sessions) {
+      final controller = _controllers[s.id];
+      final effectiveState = controller != null ? controller.sessionState : s.state;
+      if (effectiveState.isActive) count++;
+    }
+    return count;
+  }
+
+  /// Nodes reporting an available remote WorkPack update.
+  List<WorkNode> get nodesWithPackUpdate => _nodes.where((node) {
+    if (node.hasPackUpdate) return true;
+    final status = _packStatusByNode[node.id];
+    return status != null && status.hasUpdate;
+  }).toList();
+
+  String? get pendingHandoffContext => _pendingHandoffContext;
+  String? get pendingHandoffTitle => _pendingHandoffTitle;
+
+  // ---------------------------------------------------------------- lifecycle
+
+  /// Loads persisted nodes/sessions from SQLite, subscribes to [SettingsStore]
+  /// changes for debounced sync, and auto-connects bound nodes.
+  Future<void> init({bool autoConnect = true}) async {
+    if (_initialized || _disposed) return;
+    _nodes = await db.listWorkNodes();
+    _sessions = await db.listWorkSessions();
+    if (_nodes.isNotEmpty) {
+      _activeNodeId ??= _nodes.first.id;
+    }
+    if (_sessions.isNotEmpty) {
+      _activeSessionId ??= _sessions.first.id;
+    }
+    store.addListener(_onSettingsStoreChanged);
+    _initialized = true;
+    notifyListeners();
+
+    if (autoConnect) {
+      for (final node in _nodes) {
+        final secrets = await store.getWorkNodeSecrets(node.id);
+        if (secrets != null && secrets.isBound) {
+          unawaited(connectNode(node.id));
+        }
+      }
+    }
+    if (_activeSessionId != null) {
+      unawaited(openSession(_activeSessionId!));
+    }
+  }
+
+  /// Called when the mobile app returns to foreground to immediately refresh
+  /// connections and catch up missed `seq` events.
+  Future<void> onAppResumed() async {
+    if (_disposed) return;
+    for (final node in _nodes) {
+      final transport = _transports[node.id];
+      if (transport == null) {
+        final secrets = await store.getWorkNodeSecrets(node.id);
+        if (secrets != null && secrets.isBound) {
+          unawaited(connectNode(node.id));
+        }
+      } else if (!transport.isConnected) {
+        unawaited(transport.connect());
+      } else if (_activeSessionId != null) {
+        final active = activeSession;
+        if (active != null && active.nodeId == node.id) {
+          unawaited(transport.subscribeSession(active.id, lastSeq: active.lastAckedSeq));
+        }
+      }
+    }
+  }
+
+  void setMode(AppWorkspaceMode next) {
+    if (_mode == next) return;
+    _mode = next;
+    notifyListeners();
+  }
+
+  void toggleMode() => setMode(_mode == AppWorkspaceMode.chat ? AppWorkspaceMode.work : AppWorkspaceMode.chat);
+
+  // ---------------------------------------------------------------- nodes
+
+  /// Probes TLS/SPKI and binds a new or existing remote node via `POST /api/v1/auth/connect`.
+  ///
+  /// When the server uses a self-signed certificate without [expectedSpkiPin]
+  /// and [allowTofuProbe] is false, returns a [WorkConnectResult] with
+  /// `requiresTofuConfirmation == true` so the UI can ask the user to verify
+  /// `shortFingerprint` before retrying with `expectedSpkiPin`.
+  Future<WorkConnectResult> probeAndAddNode({
+    required String address,
+    required String accessSecret,
+    int port = 8443,
+    bool useTls = true,
+    String? expectedSpkiPin,
+    bool allowTofuProbe = false,
+    String? name,
+    ProxyConfig? proxy,
+    bool direct = false,
+    String clientProxyId = '',
+    void Function(String spkiPin)? onCertificateObserved,
+  }) async {
+    final result = await WorkTransportClient.probeAndConnect(
+      address,
+      accessSecret,
+      port: port,
+      useTls: useTls,
+      expectedSpkiPin: expectedSpkiPin,
+      allowTofuProbe: allowTofuProbe,
+      nodeName: name,
+      proxy: proxy,
+      direct: direct,
+      onCertificateObserved: onCertificateObserved,
+    );
+    if (result.requiresTofuConfirmation || result.node == null || result.secrets == null) {
+      return result;
+    }
+
+    final savedNode = result.node!.copyWith(
+      defaultApprovalPolicy: WorkApprovalPolicy.fromWire(store.value.work.defaultApprovalPolicy),
+      clientProxyId: clientProxyId,
+    );
+    await saveNode(savedNode, secrets: result.secrets);
+    selectNode(savedNode.id);
+    unawaited(connectNode(savedNode.id));
+    return WorkConnectResult(
+      requiresTofuConfirmation: false,
+      observedSpkiPin: result.observedSpkiPin,
+      shortFingerprint: result.shortFingerprint,
+      latencyMs: result.latencyMs,
+      node: savedNode,
+      secrets: result.secrets,
+      capabilities: result.capabilities,
+    );
+  }
+
+  /// Parses a `mewhub://pair/v1?d=...` QR URI and connects with its pinned certificate fingerprint.
+  Future<WorkConnectResult> connectFromPairUri(String rawUri, {String? nameOverride, ProxyConfig? proxy}) {
+    final payload = parsePairUri(rawUri);
+    return probeAndAddNode(
+      address: payload.resolvedAddress,
+      accessSecret: payload.accessSecret,
+      port: payload.resolvedPort,
+      useTls: payload.resolvedUseTls,
+      expectedSpkiPin: payload.normalizedCertPin.isEmpty ? null : payload.normalizedCertPin,
+      name: (nameOverride != null && nameOverride.trim().isNotEmpty) ? nameOverride.trim() : payload.nodeName,
+      proxy: proxy,
+    );
+  }
+
+  /// Persists a [WorkNode] to SQLite and optionally stores its sensitive credentials
+  /// in `mewhub.work.secrets.v1`.
+  Future<void> saveNode(WorkNode node, {WorkNodeSecrets? secrets}) async {
+    await db.saveWorkNode(node);
+    if (secrets != null) {
+      await store.saveWorkNodeSecrets(node.id, secrets);
+    }
+    _upsertNodeInMemory(node);
+    final existingTransport = _transports[node.id];
+    if (existingTransport != null && secrets != null) {
+      existingTransport.updateNodeAndSecrets(node, secrets);
+    }
+    notifyListeners();
+  }
+
+  /// Removes a node, tears down its transport, deletes its sessions/events/outbox
+  /// from SQLite, and removes its secrets from `mewhub.work.secrets.v1`.
+  Future<void> removeNode(String nodeId) async {
+    await disconnectNode(nodeId);
+    await _closeTransport(nodeId);
+    final removedSessionIds = _sessions.where((s) => s.nodeId == nodeId).map((s) => s.id).toSet();
+    for (final sid in removedSessionIds) {
+      _controllers.remove(sid)?.dispose();
+    }
+    await db.deleteWorkNode(nodeId);
+    await store.deleteWorkNodeSecrets(nodeId);
+    syncService.resetNodeSyncState(nodeId);
+
+    // Clean per-node sync allowlist entries from WorkPreferences.
+    store.update((s) {
+      final w = s.work;
+      final providersMap = Map<String, List<String>>.from(w.syncedProvidersByNode)..remove(nodeId);
+      final mcpMap = Map<String, List<String>>.from(w.syncedMcpByNode)..remove(nodeId);
+      final searchMap = Map<String, bool>.from(w.syncSearchByNode)..remove(nodeId);
+      final promptsMap = Map<String, bool>.from(w.syncPromptsByNode)..remove(nodeId);
+      return s.copyWith(
+        work: w.copyWith(
+          syncedProvidersByNode: providersMap,
+          syncedMcpByNode: mcpMap,
+          syncSearchByNode: searchMap,
+          syncPromptsByNode: promptsMap,
+        ),
+      );
+    });
+
+    _nodes = _nodes.where((n) => n.id != nodeId).toList();
+    _sessions = _sessions.where((s) => s.nodeId != nodeId).toList();
+    _connectionStates.remove(nodeId);
+    _connectionErrors.remove(nodeId);
+    _latencies.remove(nodeId);
+    _packStatusByNode.remove(nodeId);
+    _updateProgressByNode.remove(nodeId);
+    _conflictsByNode.remove(nodeId);
+
+    if (_activeNodeId == nodeId) {
+      _activeNodeId = _nodes.isEmpty ? null : _nodes.first.id;
+    }
+    if (_activeSessionId != null && removedSessionIds.contains(_activeSessionId)) {
+      _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
+    }
+    notifyListeners();
+  }
+
+  void selectNode(String nodeId) {
+    if (_activeNodeId == nodeId) return;
+    _activeNodeId = nodeId;
+    notifyListeners();
+  }
+
+  /// Opens the persistent WSS (with SSE fallback) connection for [nodeId].
+  Future<void> connectNode(String nodeId) async {
+    if (_disposed) return;
+    final node = _findNode(nodeId);
+    if (node == null) return;
+    final secrets = await store.getWorkNodeSecrets(nodeId);
+    if (secrets == null || !secrets.isBound) return;
+
+    final transport = _ensureTransport(node, secrets);
+    await transport.connect();
+  }
+
+  /// Disconnects [nodeId] without deleting it.
+  Future<void> disconnectNode(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (transport != null) {
+      await transport.disconnect();
+    }
+    _connectionStates[nodeId] = WorkConnectionState.disconnected;
+    _updateNodeOnlineStatus(nodeId, online: false);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- sessions
+
+  /// Opens [sessionId], ensuring its [WorkSessionController] is hydrated from
+  /// SQLite and subscribed to the remote daemon from its last acked sequence.
+  Future<WorkSessionController> openSession(String sessionId) async {
+    final session = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (session == null) {
+      throw StateError('Work session "$sessionId" not found');
+    }
+    _activeSessionId = session.id;
+    _activeNodeId = session.nodeId;
+    final controller = await _ensureController(session);
+    final transport = _transports[session.nodeId];
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.subscribeSession(session.id, lastSeq: controller.lastSeq));
+    }
+    notifyListeners();
+    return controller;
+  }
+
+  /// Creates a new remote (or offline-ready local) work session on [nodeId].
+  Future<WorkSessionController> createSession({
+    String? nodeId,
+    String? workspacePath,
+    String? title,
+    String? modelRef,
+    WorkApprovalPolicy? approvalPolicy,
+    String? engineId,
+  }) async {
+    final targetNode = (nodeId != null ? _findNode(nodeId) : null) ?? activeNode;
+    if (targetNode == null) {
+      throw StateError('No remote Work node configured');
+    }
+
+    final effectiveWorkspace = (workspacePath != null && workspacePath.trim().isNotEmpty)
+        ? workspacePath.trim()
+        : targetNode.defaultWorkspace;
+    final effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
+    final effectiveModel = modelRef ?? targetNode.defaultModelRef;
+
+    WorkSession session;
+    final transport = _transports[targetNode.id];
+    if (transport != null && transport.isConnected) {
+      try {
+        session = await transport.createRemoteSession(
+          workspaceId: effectiveWorkspace,
+          title: title,
+          modelRef: effectiveModel,
+          approvalPolicy: effectivePolicy,
+          engineId: engineId,
+        );
+      } catch (_) {
+        session = WorkSession(
+          nodeId: targetNode.id,
+          workspacePath: effectiveWorkspace,
+          title: title ?? '',
+          approvalPolicy: effectivePolicy,
+          modelRef: effectiveModel,
+          engineId: engineId ?? 'codex-appserver',
+        );
+      }
+    } else {
+      session = WorkSession(
+        nodeId: targetNode.id,
+        workspacePath: effectiveWorkspace,
+        title: title ?? '',
+        approvalPolicy: effectivePolicy,
+        modelRef: effectiveModel,
+        engineId: engineId ?? 'codex-appserver',
+      );
+    }
+
+    await db.saveWorkSession(session);
+    _upsertSessionInMemory(session);
+    _activeNodeId = targetNode.id;
+    _activeSessionId = session.id;
+    final controller = await _ensureController(session);
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.subscribeSession(session.id, lastSeq: 0));
+    }
+    notifyListeners();
+    return controller;
+  }
+
+  /// Deletes a work session and its locally cached events & outbox entries.
+  Future<void> deleteSession(String sessionId) async {
+    final existing = _findSession(sessionId);
+    if (existing != null) {
+      final transport = _transports[existing.nodeId];
+      if (transport != null && transport.isConnected) {
+        unawaited(transport.unsubscribeSession(sessionId));
+      }
+    }
+    _controllers.remove(sessionId)?.dispose();
+    await db.deleteWorkSession(sessionId);
+    _sessions = _sessions.where((s) => s.id != sessionId).toList();
+    if (_activeSessionId == sessionId) {
+      _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
+    }
+    notifyListeners();
+  }
+
+  /// Toggles the pinned status of a work session.
+  Future<void> togglePinSession(String sessionId) async {
+    final existing = _findSession(sessionId);
+    if (existing == null) return;
+    final nextPinned = !existing.pinned;
+    await db.setWorkSessionPinned(sessionId, nextPinned);
+    _upsertSessionInMemory(existing.copyWith(pinned: nextPinned));
+    notifyListeners();
+  }
+
+  /// "聊转工" (Chat-to-Work) wormhole: switches to Work Mode, creates a new
+  /// session seeded with [contextText] on the target/active node (if configured),
+  /// and optionally dispatches/queues it immediately.
+  Future<WorkSessionController?> handoffFromChat(
+    String contextText, {
+    String? title,
+    String? nodeId,
+    bool autoSend = false,
+  }) async {
+    final trimmed = contextText.trim();
+    if (trimmed.isEmpty) return null;
+
+    _mode = AppWorkspaceMode.work;
+    _pendingHandoffContext = trimmed;
+    _pendingHandoffTitle = title?.trim();
+
+    final targetNode = (nodeId != null ? _findNode(nodeId) : null) ?? activeNode;
+    if (targetNode == null) {
+      notifyListeners();
+      return null;
+    }
+
+    final derivedTitle = (title != null && title.trim().isNotEmpty)
+        ? title.trim()
+        : truncate(trimmed.replaceAll(RegExp(r'\s+'), ' '), 48);
+    final controller = await createSession(nodeId: targetNode.id, title: derivedTitle);
+    if (autoSend) {
+      _pendingHandoffContext = null;
+      _pendingHandoffTitle = null;
+      await controller.sendTurn(trimmed);
+    }
+    notifyListeners();
+    return controller;
+  }
+
+  /// Consumes and clears any pending Chat-to-Work handoff draft so the Work
+  /// composer can pre-fill it once.
+  ({String contextText, String? title})? consumePendingHandoff() {
+    final ctx = _pendingHandoffContext;
+    if (ctx == null || ctx.isEmpty) return null;
+    final out = (contextText: ctx, title: _pendingHandoffTitle);
+    _pendingHandoffContext = null;
+    _pendingHandoffTitle = null;
+    return out;
+  }
+
+  // ---------------------------------------------------------------- sync & admin
+
+  /// Immediately pushes authorized local configuration to [nodeId] using E2EE.
+  Future<WorkSyncResult> syncNodeNow(String nodeId, {bool fullSnapshot = false}) async {
+    final node = _findNode(nodeId);
+    if (node == null) throw StateError('Node "$nodeId" not found');
+    final secrets = await store.getWorkNodeSecrets(nodeId);
+    if (secrets == null || !secrets.isBound) {
+      throw StateError('Node "${node.name}" is not paired');
+    }
+    final transport = _ensureTransport(node, secrets);
+    final result = await syncService.syncNode(
+      node: node,
+      secrets: secrets,
+      settings: store.value,
+      transport: transport,
+      fullSnapshot: fullSnapshot,
+    );
+    if (result.conflicts.isNotEmpty) {
+      _conflictsByNode[nodeId] = result.conflicts;
+    }
+    final updated = node.copyWith(syncRevision: result.revision, lastSeenAt: DateTime.now());
+    await db.saveWorkNode(updated);
+    _upsertNodeInMemory(updated);
+    notifyListeners();
+    return result;
+  }
+
+  /// Revokes a provider's credentials globally across every authorized Work node.
+  Future<Map<String, Object?>> revokeProviderGlobally(String providerId) => syncService.revokeProviderGlobally(
+    providerId: providerId,
+    nodes: _nodes,
+    settings: store.value,
+    secretsLookup: store.getWorkNodeSecrets,
+    transportForNode: _ensureTransport,
+  );
+
+  /// Resolves a multi-device secret conflict on [nodeId].
+  Future<void> resolveSyncConflict(String nodeId, String entityId, String resolution) async {
+    final transport = await _requireTransport(nodeId);
+    await transport.resolveSyncConflict(entityId, resolution);
+    final remaining = (_conflictsByNode[nodeId] ?? const []).where((c) => c.entityId != entityId).toList();
+    _conflictsByNode[nodeId] = remaining;
+    notifyListeners();
+  }
+
+  /// Queries remote WorkPack status and available updates on [nodeId].
+  Future<WorkPackStatus> checkNodePackUpdate(String nodeId, {String? mirrorPrefix}) async {
+    final transport = await _requireTransport(nodeId);
+    final status = await transport.checkWorkPackUpdate(
+      mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
+    );
+    _packStatusByNode[nodeId] = status;
+    final node = _findNode(nodeId);
+    if (node != null) {
+      final updated = node.copyWith(
+        packVersion: status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion,
+        codexVersion: status.codexVersion.isNotEmpty ? status.codexVersion : node.codexVersion,
+        availablePackVersion: status.hasUpdate ? status.availableVersion : null,
+      );
+      await db.saveWorkNode(updated);
+      _upsertNodeInMemory(updated);
+    }
+    notifyListeners();
+    return status;
+  }
+
+  /// Triggers an online remote WorkPack hot-upgrade on [nodeId].
+  Future<void> triggerNodeUpgrade(String nodeId, {String? channel, String? mirrorPrefix, bool force = false}) async {
+    final transport = await _requireTransport(nodeId);
+    _updateProgressByNode[nodeId] = const WorkUpdateProgress(stage: 'checking', progress: 0.05);
+    notifyListeners();
+    await transport.triggerRemoteUpgrade(
+      channel: channel,
+      mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
+      force: force,
+    );
+  }
+
+  /// Relays a WorkPack `.tar.gz` bundle from this phone to an air-gapped node in chunks.
+  Future<WorkPackStatus> uploadNodePackChunked(
+    String nodeId,
+    Stream<List<int>> byteStream, {
+    required int totalSize,
+    required String expectedSha256,
+    String? manifestJson,
+    String? manifestSigB64,
+    void Function(double progress, int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final transport = await _requireTransport(nodeId);
+    final status = await transport.uploadWorkPackChunked(
+      byteStream,
+      totalSize: totalSize,
+      expectedSha256: expectedSha256,
+      manifestJson: manifestJson,
+      manifestSigB64: manifestSigB64,
+      onProgress: (progress, sent, total) {
+        _updateProgressByNode[nodeId] = WorkUpdateProgress(
+          stage: 'uploading_from_phone',
+          progress: progress,
+          message: '${formatBytes(sent)} / ${formatBytes(total)}',
+        );
+        notifyListeners();
+        onProgress?.call(progress, sent, total);
+      },
+    );
+    _packStatusByNode[nodeId] = status;
+    _updateProgressByNode[nodeId] = WorkUpdateProgress(stage: 'updated', progress: 1.0, version: status.currentVersion);
+    notifyListeners();
+    return status;
+  }
+
+  /// Rolls back the remote WorkPack on [nodeId] to its previous A/B slot.
+  Future<WorkPackStatus> rollbackNodePack(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    final status = await transport.rollbackWorkPack();
+    _packStatusByNode[nodeId] = status;
+    notifyListeners();
+    return status;
+  }
+
+  /// Sends a test webhook notification through [nodeId].
+  Future<Map<String, dynamic>> sendTestWebhook(String nodeId, {WorkWebhookConfig? webhook}) async {
+    final transport = await _requireTransport(nodeId);
+    final effective =
+        webhook ?? _findNode(nodeId)?.webhookOverride ?? WorkWebhookConfig.fromSettings(store.value.work.globalWebhook);
+    return transport.sendTestWebhook(webhook: effective);
+  }
+
+  /// Triggers a cryptographic Remote Wipe on [nodeId].
+  Future<Map<String, dynamic>> remoteWipeNode(String nodeId, {String scope = 'secrets_only'}) async {
+    final transport = await _requireTransport(nodeId);
+    final receipt = await transport.remoteWipe(scope: scope);
+    syncService.resetNodeSyncState(nodeId);
+    notifyListeners();
+    return receipt;
+  }
+
+  // ---------------------------------------------------------------- internals
+
+  void _onSettingsStoreChanged() {
+    if (_disposed) return;
+    _syncDebounceTimer?.cancel();
+    _syncDebounceTimer = Timer(syncDebounce, () {
+      unawaited(_syncAllAuthorizedOnlineNodes());
+    });
+  }
+
+  Future<void> _syncAllAuthorizedOnlineNodes() async {
+    if (_disposed) return;
+    final workPrefs = store.value.work;
+    for (final node in _nodes) {
+      final transport = _transports[node.id];
+      if (transport == null || !transport.isConnected) continue;
+      final hasAuthorized =
+          workPrefs.syncedProvidersFor(node.id).isNotEmpty ||
+          workPrefs.syncedMcpFor(node.id).isNotEmpty ||
+          workPrefs.syncSearchFor(node.id) ||
+          workPrefs.syncPromptsFor(node.id) ||
+          syncService.lastSyncedHashes(node.id).isNotEmpty;
+      if (!hasAuthorized) continue;
+      try {
+        await syncNodeNow(node.id);
+      } catch (e) {
+        debugPrint('Debounced work sync failed for ${node.id}: $e');
+      }
+    }
+  }
+
+  WorkTransportClient _ensureTransport(WorkNode node, WorkNodeSecrets secrets) {
+    final existing = _transports[node.id];
+    if (existing != null) {
+      existing.updateNodeAndSecrets(node, secrets);
+      return existing;
+    }
+
+    final proxy = _resolveProxyForNode(node);
+    final direct = node.clientProxyId == 'direct';
+    final transport = _transportFactory(
+      node: node,
+      secrets: secrets,
+      proxy: proxy,
+      direct: direct,
+      onTokenRefreshed: (newToken) async {
+        final current = await store.getWorkNodeSecrets(node.id) ?? secrets;
+        await store.saveWorkNodeSecrets(node.id, current.copyWith(accessToken: newToken));
+      },
+      onLatencyMeasured: (ms) {
+        if (_disposed) return;
+        _latencies[node.id] = ms;
+        final cur = _findNode(node.id);
+        if (cur != null) {
+          _upsertNodeInMemory(cur.copyWith(latencyMs: ms, lastSeenAt: DateTime.now()));
+        }
+        notifyListeners();
+      },
+      onConnectionStateChanged: (state, error) {
+        if (_disposed) return;
+        final prev = _connectionStates[node.id];
+        _connectionStates[node.id] = state;
+        _connectionErrors[node.id] = error;
+        final isOnline = state == WorkConnectionState.connected || state == WorkConnectionState.degradedSse;
+        _updateNodeOnlineStatus(node.id, online: isOnline);
+        notifyListeners();
+        if (isOnline && prev != WorkConnectionState.connected && prev != WorkConnectionState.degradedSse) {
+          unawaited(_onNodeConnected(node.id));
+        }
+      },
+    );
+
+    _transports[node.id] = transport;
+    _eventSubs[node.id] = transport.events.listen((ev) {
+      final prev = _eventQueues[node.id] ?? Future<void>.value();
+      final next = prev.then((_) => _handleNodeEvent(node.id, ev)).catchError((Object _) {});
+      _eventQueues[node.id] = next;
+    });
+    return transport;
+  }
+
+  Future<WorkTransportClient> _requireTransport(String nodeId) async {
+    final node = _findNode(nodeId);
+    if (node == null) throw StateError('Node "$nodeId" not found');
+    final secrets = await store.getWorkNodeSecrets(nodeId);
+    if (secrets == null || !secrets.isBound) throw StateError('Node "${node.name}" is not paired');
+    return _ensureTransport(node, secrets);
+  }
+
+  Future<void> _onNodeConnected(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (transport == null || !transport.isConnected) return;
+
+    // 1. Refresh capabilities & online metadata.
+    try {
+      final caps = await transport.fetchCapabilities();
+      final node = _findNode(nodeId);
+      if (node != null && !_disposed) {
+        final updated = node.copyWith(
+          online: true,
+          packVersion: caps.packVersion.isNotEmpty ? caps.packVersion : node.packVersion,
+          codexVersion: caps.codexVersion.isNotEmpty ? caps.codexVersion : node.codexVersion,
+          protocolVersion: caps.protocolVersion,
+          securityTier: caps.securityTier,
+          vaultMode: caps.vaultMode,
+          availablePackVersion: caps.availablePackVersion,
+          defaultWorkspace: node.defaultWorkspace.isEmpty && caps.workspaces.isNotEmpty
+              ? (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path)
+              : node.defaultWorkspace,
+          lastSeenAt: DateTime.now(),
+        );
+        await db.saveWorkNode(updated);
+        _upsertNodeInMemory(updated);
+        notifyListeners();
+      }
+    } catch (_) {}
+
+    // 2. Resubscribe active session(s) for this node.
+    for (final session in _sessions.where((s) => s.nodeId == nodeId)) {
+      if (session.id == _activeSessionId || session.state.isActive) {
+        final controller = _controllers[session.id];
+        final cursor = controller?.lastSeq ?? session.lastAckedSeq;
+        unawaited(transport.subscribeSession(session.id, lastSeq: cursor));
+      }
+    }
+
+    // 3. FIFO replay offline outbox commands for this node.
+    await _flushNodeOutbox(nodeId);
+  }
+
+  Future<void> _flushNodeOutbox(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (transport == null || !transport.isConnected || _disposed) return;
+
+    // First flush loaded session controllers so UI updates immediately.
+    final handledSessionIds = <String>{};
+    for (final entry in _controllers.entries) {
+      if (entry.value.session.nodeId == nodeId) {
+        handledSessionIds.add(entry.key);
+        await entry.value.flushOutbox();
+      }
+    }
+
+    // Then replay any remaining outbox entries for unloaded sessions on this node.
+    final remaining = await db.listWorkOutbox(nodeId: nodeId);
+    for (final item in remaining) {
+      if (handledSessionIds.contains(item.sessionId) || !transport.isConnected || _disposed) continue;
+      await db.updateWorkOutboxStatus(item.id, status: 'sending');
+      try {
+        await transport.sendRpc(item.kind, item.payload, clientMsgId: item.clientMsgId);
+        await db.deleteWorkOutboxItem(item.id);
+      } catch (e) {
+        await db.incrementWorkOutboxRetry(item.id, lastError: e.toString(), status: 'pending');
+        break;
+      }
+    }
+  }
+
+  Future<void> _handleNodeEvent(String nodeId, WorkEvent ev) async {
+    if (_disposed) return;
+    if (ev.sessionId == '_node' || ev.sessionId.isEmpty) {
+      await _handleNodeBroadcastEvent(nodeId, ev);
+      return;
+    }
+
+    var session = _findSession(ev.sessionId);
+    if (session == null) {
+      session =
+          await db.getWorkSession(ev.sessionId) ??
+          WorkSession(id: ev.sessionId, nodeId: nodeId, workspacePath: _findNode(nodeId)?.defaultWorkspace ?? '');
+      await db.saveWorkSession(session);
+      _upsertSessionInMemory(session);
+    }
+    final controller = await _ensureController(session);
+    await controller.applyIncomingEvent(ev);
+  }
+
+  Future<void> _handleNodeBroadcastEvent(String nodeId, WorkEvent ev) async {
+    final p = ev.payload;
+    switch (ev.type) {
+      case 'pack.update_progress':
+        _updateProgressByNode[nodeId] = WorkUpdateProgress.fromJson(p);
+        notifyListeners();
+      case 'pack.status_changed':
+      case 'pack.updated':
+      case 'pack.rolled_back':
+        final restored = asStr(p['restored_version']);
+        final status = restored.isNotEmpty && p['current_version'] == null
+            ? WorkPackStatus.fromJson({...p, 'current_version': restored, 'state': 'rolled_back'})
+            : WorkPackStatus.fromJson(p);
+        _packStatusByNode[nodeId] = status;
+        final node = _findNode(nodeId);
+        if (node != null) {
+          final updated = node.copyWith(
+            packVersion: status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion,
+            codexVersion: status.codexVersion.isNotEmpty ? status.codexVersion : node.codexVersion,
+            availablePackVersion: status.hasUpdate ? status.availableVersion : null,
+          );
+          await db.saveWorkNode(updated);
+          _upsertNodeInMemory(updated);
+        }
+        notifyListeners();
+      case 'sync.conflict_detected':
+        final incoming = p['conflicts'] is List
+            ? mapList(p['conflicts'], WorkSyncConflict.fromJson)
+            : [WorkSyncConflict.fromJson(p)];
+        final current = [...(_conflictsByNode[nodeId] ?? const <WorkSyncConflict>[])];
+        for (final conflict in incoming) {
+          if (conflict.entityId.isEmpty) continue;
+          current.removeWhere((c) => c.entityId == conflict.entityId);
+          current.add(conflict);
+        }
+        _conflictsByNode[nodeId] = current;
+        notifyListeners();
+    }
+  }
+
+  Future<WorkSessionController> _ensureController(WorkSession session) async {
+    final existing = _controllers[session.id];
+    if (existing != null) {
+      if (!existing.isLoaded) await existing.loadFromDb();
+      return existing;
+    }
+    final controller = WorkSessionController(
+      session: session,
+      db: db,
+      transportProvider: () => _transports[session.nodeId],
+      onSessionChanged: (updated) {
+        _upsertSessionInMemory(updated);
+        notifyListeners();
+      },
+    );
+    _controllers[session.id] = controller;
+    await controller.loadFromDb();
+    return controller;
+  }
+
+  ProxyConfig? _resolveProxyForNode(WorkNode node) {
+    if (node.clientProxyId.isEmpty || node.clientProxyId == 'direct') return null;
+    for (final proxy in store.value.proxies) {
+      if (proxy.id == node.clientProxyId) return proxy;
+    }
+    return null;
+  }
+
+  WorkNode? _findNode(String id) {
+    for (final n in _nodes) {
+      if (n.id == id) return n;
+    }
+    return null;
+  }
+
+  WorkSession? _findSession(String id) {
+    for (final s in _sessions) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  void _upsertNodeInMemory(WorkNode node) {
+    final list = [..._nodes];
+    final idx = list.indexWhere((n) => n.id == node.id);
+    if (idx >= 0) {
+      list[idx] = node;
+    } else {
+      list.add(node);
+    }
+    _nodes = list;
+  }
+
+  void _updateNodeOnlineStatus(String nodeId, {required bool online}) {
+    final cur = _findNode(nodeId);
+    if (cur == null || cur.online == online) return;
+    _upsertNodeInMemory(cur.copyWith(online: online, lastSeenAt: online ? DateTime.now() : cur.lastSeenAt));
+  }
+
+  void _upsertSessionInMemory(WorkSession session) {
+    final list = [..._sessions];
+    final idx = list.indexWhere((s) => s.id == session.id);
+    if (idx >= 0) {
+      list[idx] = session;
+    } else {
+      list.insert(0, session);
+    }
+    list.sort((a, b) {
+      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+      return b.updatedAt.compareTo(a.updatedAt);
+    });
+    _sessions = list;
+  }
+
+  Future<void> _closeTransport(String nodeId) async {
+    await _eventSubs.remove(nodeId)?.cancel();
+    final transport = _transports.remove(nodeId);
+    if (transport != null) {
+      await transport.close();
+    }
+  }
+
+  static WorkTransportClient _defaultTransportFactory({
+    required WorkNode node,
+    required WorkNodeSecrets secrets,
+    ProxyConfig? proxy,
+    bool direct = false,
+    Future<void> Function(String newToken)? onTokenRefreshed,
+    void Function(int latencyMs)? onLatencyMeasured,
+    void Function(WorkConnectionState state, String? error)? onConnectionStateChanged,
+  }) => WorkTransportClient(
+    node: node,
+    secrets: secrets,
+    proxy: proxy,
+    direct: direct,
+    onTokenRefreshed: onTokenRefreshed,
+    onLatencyMeasured: onLatencyMeasured,
+    onConnectionStateChanged: onConnectionStateChanged,
+  );
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _syncDebounceTimer?.cancel();
+    store.removeListener(_onSettingsStoreChanged);
+    for (final sub in _eventSubs.values) {
+      unawaited(sub.cancel());
+    }
+    _eventSubs.clear();
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    _controllers.clear();
+    for (final transport in _transports.values) {
+      unawaited(transport.close());
+    }
+    _transports.clear();
+    super.dispose();
+  }
+}

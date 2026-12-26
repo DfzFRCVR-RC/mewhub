@@ -1,0 +1,1599 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../ai/provider_config.dart';
+import '../../core/i18n.dart';
+import '../../core/util.dart';
+import '../../data/settings.dart';
+import '../../state/settings_store.dart';
+import '../../work/work.dart';
+import '../theme.dart';
+import '../widgets/common.dart';
+import '../widgets/provider_logo.dart';
+import 'work_install_guide_card.dart';
+
+/// Detailed configuration, E2EE sync controls, WorkPack live/offline updates,
+/// defaults/budget, webhook override, and remote wipe for a single [WorkNode].
+class WorkNodeDetailPage extends StatefulWidget {
+  const WorkNodeDetailPage({super.key, required this.nodeId});
+
+  final String nodeId;
+
+  @override
+  State<WorkNodeDetailPage> createState() => _WorkNodeDetailPageState();
+}
+
+class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
+  final TextEditingController _workspaceCtrl = TextEditingController();
+  final TextEditingController _turnBudgetCtrl = TextEditingController();
+  final TextEditingController _dailyBudgetCtrl = TextEditingController();
+  final TextEditingController _webhookUrlCtrl = TextEditingController();
+  final TextEditingController _webhookTokenCtrl = TextEditingController();
+  final TextEditingController _webhookChatIdCtrl = TextEditingController();
+
+  bool _hydrated = false;
+  bool _obscureWebhookToken = true;
+  bool _testingLatency = false;
+  bool _syncing = false;
+  bool _checkingUpdate = false;
+  bool _upgrading = false;
+  bool _uploadingPack = false;
+  bool _rollingBack = false;
+  bool _testingWebhook = false;
+  bool _wiping = false;
+  String? _lastSyncSummary;
+
+  @override
+  void dispose() {
+    _workspaceCtrl.dispose();
+    _turnBudgetCtrl.dispose();
+    _dailyBudgetCtrl.dispose();
+    _webhookUrlCtrl.dispose();
+    _webhookTokenCtrl.dispose();
+    _webhookChatIdCtrl.dispose();
+    super.dispose();
+  }
+
+  WorkNode? _findNode(WorkAppState? work) {
+    if (work == null) return null;
+    for (final n in work.nodes) {
+      if (n.id == widget.nodeId) return n;
+    }
+    return null;
+  }
+
+  void _hydrateFromNode(WorkNode node) {
+    if (_hydrated) return;
+    _hydrated = true;
+    _workspaceCtrl.text = node.defaultWorkspace;
+    _turnBudgetCtrl.text = node.budgetTurnUsd.toStringAsFixed(2);
+    _dailyBudgetCtrl.text = node.budgetDailyUsd.toStringAsFixed(2);
+    final wh = node.webhookOverride;
+    if (wh != null) {
+      _webhookUrlCtrl.text = wh.url;
+      _webhookTokenCtrl.text = wh.token;
+      _webhookChatIdCtrl.text = wh.chatId;
+    }
+  }
+
+  Future<void> _saveNode(WorkAppState work, WorkNode updated) async {
+    await work.saveNode(updated);
+  }
+
+  Future<void> _renameNode(WorkAppState work, WorkNode node) async {
+    final next = await promptText(
+      context,
+      t('重命名节点', 'Rename node'),
+      initial: node.name,
+      hint: t('例如：东京生产机', 'e.g. Tokyo VPS'),
+    );
+    if (next == null || next.trim().isEmpty || !mounted) return;
+    await _saveNode(work, node.copyWith(name: next.trim()));
+    if (mounted) toast(context, t('已更新节点名称', 'Node renamed'));
+  }
+
+  Future<void> _measureLatencyAndRefresh(WorkAppState work, WorkNode node) async {
+    if (_testingLatency) return;
+    setState(() => _testingLatency = true);
+    final sw = Stopwatch()..start();
+    try {
+      await work.connectNode(node.id);
+      final transport = work.transportForNode(node.id);
+      if (transport != null) {
+        final caps = await transport.fetchCapabilities();
+        sw.stop();
+        await work.saveNode(
+          node.copyWith(
+            online: true,
+            latencyMs: sw.elapsedMilliseconds,
+            packVersion: caps.packVersion.isNotEmpty ? caps.packVersion : node.packVersion,
+            codexVersion: caps.codexVersion.isNotEmpty ? caps.codexVersion : node.codexVersion,
+            securityTier: caps.securityTier,
+            vaultMode: caps.vaultMode,
+            availablePackVersion: caps.availablePackVersion,
+            lastSeenAt: DateTime.now(),
+          ),
+        );
+        if (mounted) {
+          toast(context, t('节点响应正常 · ${sw.elapsedMilliseconds}ms', 'Node reachable · ${sw.elapsedMilliseconds}ms'));
+        }
+      } else if (mounted) {
+        toast(context, t('节点尚未绑定凭据，请重新验证密钥', 'Node missing credentials — re-verify secret'), error: true);
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('测速失败：$e', 'Probe failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _testingLatency = false);
+    }
+  }
+
+  Future<void> _reauthenticateNode(WorkAppState work, WorkNode node) async {
+    final secret = await promptText(
+      context,
+      t('重新验证访问密钥', 'Re-verify access secret'),
+      hint: 'mew_live_...',
+      ok: t('重新绑定', 'Re-bind'),
+    );
+    if (secret == null || secret.trim().isEmpty || !mounted) return;
+    toast(context, t('正在验证密钥…', 'Verifying secret…'));
+    try {
+      final result = await work.probeAndAddNode(
+        address: node.address,
+        accessSecret: secret.trim(),
+        port: node.port,
+        useTls: node.useTls,
+        expectedSpkiPin: node.spkiPin.isEmpty ? null : node.spkiPin,
+        name: node.name,
+        clientProxyId: node.clientProxyId,
+      );
+      if (!mounted) return;
+      if (result.requiresTofuConfirmation) {
+        final accepted = await confirm(
+          context,
+          t('服务器证书已变化', 'Server certificate changed'),
+          message: t(
+            '检测到新证书短指纹：${result.shortFingerprint}\n\n请务必在服务器终端运行 mewhubctl pair 核对一致后再信任。',
+            'Observed new certificate fingerprint: ${result.shortFingerprint}\n\nVerify with "mewhubctl pair" on the server before trusting.',
+          ),
+          ok: t('信任新证书并绑定', 'Trust & re-bind'),
+        );
+        if (!accepted || !mounted) return;
+        await work.probeAndAddNode(
+          address: node.address,
+          accessSecret: secret.trim(),
+          port: node.port,
+          useTls: node.useTls,
+          expectedSpkiPin: result.observedSpkiPin,
+          name: node.name,
+          clientProxyId: node.clientProxyId,
+        );
+      }
+      if (mounted) toast(context, t('密钥验证成功，设备绑定已更新', 'Secret verified & device re-bound'));
+    } catch (e) {
+      if (mounted) toast(context, t('验证失败：$e', 'Verification failed: $e'), error: true);
+    }
+  }
+
+  Future<void> _selectClientProxy(WorkAppState work, WorkNode node, AppSettings settings) async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      builder: (ctx) => ListView(
+        shrinkWrap: true,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.auto_mode_rounded),
+            title: Text(t('自动（遵循应用默认网络）', 'Auto (follow app network)')),
+            trailing: node.clientProxyId.isEmpty ? const Icon(Icons.check_rounded) : null,
+            onTap: () => Navigator.pop(ctx, ''),
+          ),
+          ListTile(
+            leading: const Icon(Icons.bolt_rounded),
+            title: Text(t('强制直连（绕过全局代理）', 'Force direct (bypass proxy)')),
+            trailing: node.clientProxyId == 'direct' ? const Icon(Icons.check_rounded) : null,
+            onTap: () => Navigator.pop(ctx, 'direct'),
+          ),
+          for (final proxy in settings.proxies)
+            ListTile(
+              leading: const Icon(Icons.vpn_lock_outlined),
+              title: Text(proxy.displayName),
+              subtitle: Text(proxy.displayAddress, maxLines: 1, overflow: TextOverflow.ellipsis),
+              trailing: node.clientProxyId == proxy.id ? const Icon(Icons.check_rounded) : null,
+              onTap: () => Navigator.pop(ctx, proxy.id),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _saveNode(work, node.copyWith(clientProxyId: picked));
+    if (mounted) toast(context, t('已更新节点连接代理', 'Updated node connection proxy'));
+  }
+
+  void _toggleProviderSync(SettingsStore store, WorkNode node, String providerId, bool enabled) {
+    store.update((s) {
+      final map = Map<String, List<String>>.from(s.work.syncedProvidersByNode);
+      final current = List<String>.from(map[node.id] ?? const <String>[]);
+      if (enabled) {
+        if (!current.contains(providerId)) current.add(providerId);
+      } else {
+        current.remove(providerId);
+      }
+      map[node.id] = current;
+      return s.copyWith(work: s.work.copyWith(syncedProvidersByNode: map));
+    });
+  }
+
+  void _toggleMcpSync(SettingsStore store, WorkNode node, String mcpId, bool enabled) {
+    store.update((s) {
+      final map = Map<String, List<String>>.from(s.work.syncedMcpByNode);
+      final current = List<String>.from(map[node.id] ?? const <String>[]);
+      if (enabled) {
+        if (!current.contains(mcpId)) current.add(mcpId);
+      } else {
+        current.remove(mcpId);
+      }
+      map[node.id] = current;
+      return s.copyWith(work: s.work.copyWith(syncedMcpByNode: map));
+    });
+  }
+
+  void _toggleSearchSync(SettingsStore store, WorkNode node, bool enabled) {
+    store.update((s) {
+      final map = Map<String, bool>.from(s.work.syncSearchByNode)..[node.id] = enabled;
+      return s.copyWith(work: s.work.copyWith(syncSearchByNode: map));
+    });
+  }
+
+  void _togglePromptsSync(SettingsStore store, WorkNode node, bool enabled) {
+    store.update((s) {
+      final map = Map<String, bool>.from(s.work.syncPromptsByNode)..[node.id] = enabled;
+      return s.copyWith(work: s.work.copyWith(syncPromptsByNode: map));
+    });
+  }
+
+  Future<void> _editProviderOverride(WorkAppState work, WorkNode node, ProviderConfig provider) async {
+    final existing = node.providerOverrides[provider.id] ?? const WorkProviderOverride();
+    final updated = await showDialog<WorkProviderOverride>(
+      context: context,
+      builder: (_) => _ProviderOverrideDialog(provider: provider, existing: existing),
+    );
+    if (updated == null || !mounted) return;
+    final overrides = Map<String, WorkProviderOverride>.from(node.providerOverrides);
+    if (updated.baseUrl.isEmpty && updated.upstreamProxy.isEmpty && updated.enabled) {
+      overrides.remove(provider.id);
+    } else {
+      overrides[provider.id] = updated;
+    }
+    await _saveNode(work, node.copyWith(providerOverrides: overrides));
+    if (mounted) toast(context, t('已保存节点供应商覆写', 'Saved provider override'));
+  }
+
+  Future<void> _syncNow(WorkAppState work, WorkNode node) async {
+    if (_syncing) return;
+    setState(() => _syncing = true);
+    try {
+      final result = await work.syncNodeNow(node.id, fullSnapshot: true);
+      if (!mounted) return;
+      final skippedProxies = result.localOnlyProxies.length;
+      final summary = t(
+        '同步成功 · rev #${result.revision} · 推送 ${result.pushedEntityCount} 项'
+            '${skippedProxies > 0 ? '（自动跳过 $skippedProxies 个本机代理）' : ''}',
+        'Synced · rev #${result.revision} · ${result.pushedEntityCount} items'
+            '${skippedProxies > 0 ? ' ($skippedProxies local proxies skipped)' : ''}',
+      );
+      setState(() => _lastSyncSummary = summary);
+      toast(context, summary);
+      if (result.conflicts.isNotEmpty) {
+        await _showConflictResolutionSheet(work, node, result.conflicts);
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('同步失败：$e', 'Sync failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  Future<void> _showConflictResolutionSheet(
+    WorkAppState work,
+    WorkNode node,
+    List<WorkSyncConflict> initialConflicts,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) {
+          final currentConflicts = work.conflictsFor(node.id).isNotEmpty
+              ? work.conflictsFor(node.id)
+              : initialConflicts;
+          final scheme = Theme.of(ctx).colorScheme;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      IconBadge(Icons.sync_problem_rounded, color: MewThemeColors.of(ctx).warning),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          t('多设备密钥冲突处理', 'Resolve secret conflicts'),
+                          style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (currentConflicts.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 20),
+                      child: Center(child: Text(t('所有冲突已解决', 'All conflicts resolved'))),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: currentConflicts.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 10),
+                        itemBuilder: (ctx, index) {
+                          final c = currentConflicts[index];
+                          Future<void> resolve(String resolution) async {
+                            try {
+                              await work.resolveSyncConflict(node.id, c.entityId, resolution);
+                              if (!ctx.mounted) return;
+                              setSheetState(() {});
+                              toast(ctx, t('已处理冲突：${c.entityId}', 'Resolved: ${c.entityId}'));
+                              if (work.conflictsFor(node.id).isEmpty) {
+                                Navigator.of(ctx).pop();
+                              }
+                            } catch (e) {
+                              if (ctx.mounted) toast(ctx, t('处理失败：$e', 'Failed: $e'), error: true);
+                            }
+                          }
+
+                          return MewCard(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${c.entityId} (${c.kind})',
+                                  style: Theme.of(ctx).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  t(
+                                    '服务器现有：${c.existingMask}（设备 ${c.existingDevice}）',
+                                    'Existing: ${c.existingMask} (device ${c.existingDevice})',
+                                  ),
+                                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  t(
+                                    '新推送版本：${c.incomingMask}（设备 ${c.incomingDevice}）',
+                                    'Incoming: ${c.incomingMask} (device ${c.incomingDevice})',
+                                  ),
+                                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [
+                                    OutlinedButton(
+                                      key: ValueKey('conflict-keep-existing-${c.entityId}'),
+                                      onPressed: () => resolve('keep_existing'),
+                                      child: Text(t('保留现有', 'Keep existing')),
+                                    ),
+                                    FilledButton.tonal(
+                                      key: ValueKey('conflict-keep-incoming-${c.entityId}'),
+                                      onPressed: () => resolve('keep_incoming'),
+                                      child: Text(t('采用新推送', 'Use incoming')),
+                                    ),
+                                    TextButton(
+                                      key: ValueKey('conflict-delete-${c.entityId}'),
+                                      onPressed: () => resolve('delete'),
+                                      style: TextButton.styleFrom(foregroundColor: scheme.error),
+                                      child: Text(t('删除该密钥', 'Delete')),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<void> _checkPackUpdate(WorkAppState work, WorkNode node) async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final status = await work.checkNodePackUpdate(node.id);
+      if (!mounted) return;
+      if (status.hasUpdate) {
+        toast(context, t('发现新版本拓展包：${status.availableVersion}', 'Update available: ${status.availableVersion}'));
+      } else {
+        toast(
+          context,
+          t(
+            '当前已是最新拓展包（${status.currentVersion.isEmpty ? 'unknown' : status.currentVersion}）',
+            'WorkPack is up to date (${status.currentVersion.isEmpty ? 'unknown' : status.currentVersion})',
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('检查更新失败：$e', 'Update check failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _triggerRemoteUpgrade(WorkAppState work, WorkNode node) async {
+    if (_upgrading) return;
+    setState(() => _upgrading = true);
+    try {
+      await work.triggerNodeUpgrade(node.id);
+      if (mounted) toast(context, t('已下发远端热更任务，进度将实时回传', 'Remote upgrade started'));
+    } catch (e) {
+      if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _upgrading = false);
+    }
+  }
+
+  Future<void> _uploadOfflineWorkPack(WorkAppState work, WorkNode node) async {
+    if (_uploadingPack) return;
+    final picked = await FilePicker.pickFiles(type: FileType.any);
+    if (picked.isEmpty || !mounted) return;
+    final selected = picked.first;
+    final path = selected.path;
+    if (path == null || path.isEmpty) {
+      toast(context, t('无法读取所选本地文件路径', 'Could not read selected file path'), error: true);
+      return;
+    }
+    final file = File(path);
+    if (!await file.exists()) {
+      if (mounted) toast(context, t('所选文件不存在', 'Selected file does not exist'), error: true);
+      return;
+    }
+
+    if (!path.toLowerCase().endsWith('.tar.gz') && !path.toLowerCase().endsWith('.tgz')) {
+      if (!mounted) return;
+      final proceed = await confirm(
+        context,
+        t('文件名不是 .tar.gz，仍要推送吗？', 'File is not .tar.gz — continue?'),
+        message: selected.name,
+      );
+      if (!proceed || !mounted) return;
+    }
+
+    setState(() => _uploadingPack = true);
+    try {
+      final totalSize = await file.length();
+      final sha256 = await _computeFileSha256(file);
+      final status = await work.uploadNodePackChunked(
+        node.id,
+        file.openRead(),
+        totalSize: totalSize,
+        expectedSha256: sha256,
+      );
+      if (!mounted) return;
+      toast(
+        context,
+        t(
+          '离线分片热更完成 · 当前版本 ${status.currentVersion}',
+          'Offline pack upload complete · version ${status.currentVersion}',
+        ),
+      );
+    } catch (e) {
+      if (mounted) toast(context, t('离线推送失败：$e', 'Offline upload failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _uploadingPack = false);
+    }
+  }
+
+  Future<String> _computeFileSha256(File file) async {
+    final sink = Sha256().newHashSink();
+    try {
+      await for (final chunk in file.openRead()) {
+        sink.add(chunk);
+      }
+    } finally {
+      sink.close();
+    }
+    final digest = await sink.hash();
+    final out = StringBuffer();
+    for (final byte in digest.bytes) {
+      out.write(byte.toRadixString(16).padLeft(2, '0'));
+    }
+    return out.toString();
+  }
+
+  Future<void> _rollbackPack(WorkAppState work, WorkNode node) async {
+    if (_rollingBack) return;
+    final ok = await confirm(
+      context,
+      t('回滚拓展包到上一版本？', 'Roll back WorkPack?'),
+      message: t(
+        '将立即切换远端 mewhubd 与 Codex CLI 回上一可用槽位并重启守护进程。',
+        'Switches remote mewhubd & Codex CLI back to the previous A/B slot and restarts the daemon.',
+      ),
+      ok: t('确认回滚', 'Roll back'),
+    );
+    if (!ok || !mounted) return;
+    setState(() => _rollingBack = true);
+    try {
+      final status = await work.rollbackNodePack(node.id);
+      if (mounted) {
+        toast(context, t('已回滚至版本 ${status.currentVersion}', 'Rolled back to ${status.currentVersion}'));
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('回滚失败：$e', 'Rollback failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _rollingBack = false);
+    }
+  }
+
+  Future<void> _pickDefaultModel(WorkAppState work, WorkNode node, AppSettings settings) async {
+    final models = settings.allModels(type: ModelType.chat, enabledOnly: false).toList();
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.72),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        t('选择节点默认模型', 'Select node default model'),
+                        style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    TextButton(onPressed: () => Navigator.pop(ctx, ''), child: Text(t('清除', 'Clear'))),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final item in models)
+                      ListTile(
+                        leading: ProviderLogo(provider: item.provider, size: 30),
+                        title: Text(item.model.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          '${item.provider.name} · ${item.model.modelId}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: node.defaultModelRef == '${item.provider.id}/${item.model.modelId}'
+                            ? const Icon(Icons.check_rounded)
+                            : null,
+                        onTap: () => Navigator.pop(ctx, '${item.provider.id}/${item.model.modelId}'),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _saveNode(work, node.copyWith(defaultModelRef: picked));
+  }
+
+  Future<void> _saveDefaultsAndBudgets(WorkAppState work, WorkNode node) async {
+    final turnUsd = double.tryParse(_turnBudgetCtrl.text.trim()) ?? node.budgetTurnUsd;
+    final dailyUsd = double.tryParse(_dailyBudgetCtrl.text.trim()) ?? node.budgetDailyUsd;
+    await _saveNode(
+      work,
+      node.copyWith(
+        defaultWorkspace: _workspaceCtrl.text.trim(),
+        budgetTurnUsd: turnUsd.clamp(0.1, 10000.0),
+        budgetDailyUsd: dailyUsd.clamp(0.5, 100000.0),
+      ),
+    );
+  }
+
+  Future<void> _saveWebhookOverride(WorkAppState work, WorkNode node, {WorkWebhookConfig? override}) async {
+    final next =
+        override ??
+        (node.webhookOverride ?? const WorkWebhookConfig(enabled: true)).copyWith(
+          url: _webhookUrlCtrl.text.trim(),
+          token: _webhookTokenCtrl.text.trim(),
+          chatId: _webhookChatIdCtrl.text.trim(),
+        );
+    await _saveNode(work, node.copyWith(webhookOverride: next));
+  }
+
+  Future<void> _sendTestWebhook(WorkAppState work, WorkNode node) async {
+    if (_testingWebhook) return;
+    setState(() => _testingWebhook = true);
+    try {
+      if (node.webhookOverride != null) {
+        await _saveWebhookOverride(work, node);
+      }
+      await work.sendTestWebhook(node.id);
+      if (mounted) toast(context, t('测试提醒已发送', 'Test webhook sent'));
+    } catch (e) {
+      if (mounted) toast(context, t('发送测试提醒失败：$e', 'Test webhook failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _testingWebhook = false);
+    }
+  }
+
+  Future<void> _remoteWipe(WorkAppState work, WorkNode node) async {
+    if (_wiping) return;
+    var scope = 'secrets_only';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final scheme = Theme.of(ctx).colorScheme;
+          return AlertDialog(
+            key: const ValueKey('node-wipe-dialog'),
+            icon: Icon(Icons.warning_amber_rounded, color: scheme.error, size: 32),
+            title: Text(t('清空远端密钥与数据（Remote Wipe）', 'Remote Wipe')),
+            content: SingleChildScrollView(
+              child: RadioGroup<String>(
+                groupValue: scope,
+                onChanged: (v) {
+                  if (v != null) setDialogState(() => scope = v);
+                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t(
+                        '此操作将向「${node.name}」发送加密擦除指令，立即清除远端内存与磁盘上的加密密钥库，且不可撤销。',
+                        'Sends an authenticated wipe command to "${node.name}", purging its encrypted vault immediately. This cannot be undone.',
+                      ),
+                      style: Theme.of(ctx).textTheme.bodySmall?.copyWith(height: 1.45),
+                    ),
+                    const SizedBox(height: 12),
+                    RadioListTile<String>(
+                      contentPadding: EdgeInsets.zero,
+                      value: 'secrets_only',
+                      title: Text(t('仅清空远端密钥库', 'Wipe secrets only')),
+                      subtitle: Text(t('保留历史会话与工作区代码，清除所有 API Key', 'Purges all synced keys; keeps sessions')),
+                    ),
+                    RadioListTile<String>(
+                      contentPadding: EdgeInsets.zero,
+                      value: 'all_work_data',
+                      title: Text(t('清空密钥与全部远端工作数据', 'Wipe secrets & all work data')),
+                      subtitle: Text(t('额外清除远端会话事件日志与缓存数据', 'Also purges daemon session ledgers & caches')),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(t('取消', 'Cancel'))),
+              FilledButton(
+                key: const ValueKey('node-wipe-confirm-btn'),
+                style: FilledButton.styleFrom(backgroundColor: scheme.error, foregroundColor: scheme.onError),
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(t('确认立即擦除', 'Wipe now')),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _wiping = true);
+    try {
+      final receipt = await work.remoteWipeNode(node.id, scope: scope);
+      if (!mounted) return;
+      final cleared = asInt(receipt['entities_cleared']);
+      toast(context, t('远端擦除已完成（已清除 $cleared 项凭据）', 'Remote wipe complete ($cleared entities cleared)'));
+    } catch (e) {
+      if (mounted) toast(context, t('远端擦除失败：$e', 'Remote wipe failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _wiping = false);
+    }
+  }
+
+  Future<void> _deleteNode(WorkAppState work, WorkNode node) async {
+    final ok = await confirm(
+      context,
+      t('删除节点「${node.name}」？', 'Delete node "${node.name}"?'),
+      message: t(
+        '将移除本地节点记录、已保存的设备凭据及该节点的本地缓存会话。',
+        'Removes local node configuration, stored device secrets, and cached sessions for this node.',
+      ),
+      ok: t('删除节点', 'Delete node'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    await work.removeNode(node.id);
+    if (mounted) {
+      toast(context, t('已删除节点「${node.name}」', 'Deleted "${node.name}"'));
+      Navigator.of(context).pop();
+    }
+  }
+
+  void _openInstallGuideSheet(BuildContext context, AppSettings settings) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.78,
+        minChildSize: 0.5,
+        maxChildSize: 0.94,
+        builder: (ctx, scrollController) => ListView(
+          controller: scrollController,
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+          children: [WorkInstallGuideCard(initialMirrorPrefix: settings.work.preferredMirrorPrefix)],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final work = maybeWatchWorkState(context);
+    final store = context.watch<SettingsStore>();
+    final settings = store.value;
+    final node = _findNode(work);
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    if (work == null || node == null) {
+      return Scaffold(
+        appBar: AppBar(title: Text(t('节点详情', 'Node details'))),
+        body: EmptyState(
+          icon: Icons.dns_outlined,
+          title: t('找不到该工作节点', 'Work node not found'),
+          subtitle: t('该节点可能已被删除，请返回节点列表查看。', 'This node may have been deleted.'),
+        ),
+      );
+    }
+
+    _hydrateFromNode(node);
+
+    final connState = work.connectionStateFor(node.id);
+    final isOnline =
+        connState == WorkConnectionState.connected || connState == WorkConnectionState.degradedSse || node.online;
+    final latency = work.latencyFor(node.id);
+    final connError = work.connectionErrorFor(node.id);
+    final packStatus = work.packStatusFor(node.id);
+    final updateProgress = work.updateProgressFor(node.id);
+    final conflicts = work.conflictsFor(node.id);
+    final syncedProviderIds = settings.work.syncedProvidersFor(node.id).toSet();
+    final syncedMcpIds = settings.work.syncedMcpFor(node.id).toSet();
+    final syncSearch = settings.work.syncSearchFor(node.id);
+    final syncPrompts = settings.work.syncPromptsFor(node.id);
+
+    final currentPackVer = (packStatus != null && packStatus.currentVersion.isNotEmpty)
+        ? packStatus.currentVersion
+        : (node.packVersion.isNotEmpty ? node.packVersion : t('未知', 'Unknown'));
+    final currentCodexVer = (packStatus != null && packStatus.codexVersion.isNotEmpty)
+        ? packStatus.codexVersion
+        : (node.codexVersion.isNotEmpty ? node.codexVersion : t('未知', 'Unknown'));
+    final availPackVer = (packStatus != null && packStatus.hasUpdate)
+        ? packStatus.availableVersion
+        : (node.hasPackUpdate ? node.availablePackVersion : null);
+
+    final selectedClientProxy = settings.proxies.where((p) => p.id == node.clientProxyId).firstOrNull;
+    final clientProxyLabel = node.clientProxyId == 'direct'
+        ? t('强制直连', 'Force direct')
+        : selectedClientProxy?.displayName ?? t('自动（遵循应用默认网络）', 'Auto (app default)');
+
+    final whOverride = node.webhookOverride;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(node.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: t('重命名', 'Rename'),
+            icon: const Icon(Icons.edit_outlined),
+            onPressed: () => _renameNode(work, node),
+          ),
+          IconButton(
+            tooltip: t('安装脚本与教程', 'Install script & docs'),
+            icon: const Icon(Icons.menu_book_outlined),
+            onPressed: () => _openInstallGuideSheet(context, settings),
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.only(bottom: 44),
+        children: [
+          // Section 1: Connection & Security
+          SettingsGroup(
+            index: 0,
+            title: t('连接与安全', 'Connection & security'),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        IconBadge(
+                          isOnline ? Icons.cloud_done_outlined : Icons.cloud_off_outlined,
+                          color: isOnline ? mew.success : scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  MewPillBadge(
+                                    label: _connectionLabel(connState, node.online),
+                                    color: isOnline
+                                        ? mew.success
+                                        : (connState == WorkConnectionState.error
+                                              ? scheme.error
+                                              : scheme.onSurfaceVariant),
+                                    dot: true,
+                                    compact: true,
+                                  ),
+                                  if (latency != null)
+                                    MewPillBadge(label: '${latency}ms', color: scheme.primary, compact: true),
+                                  MewPillBadge(
+                                    label: node.securityTier.wire,
+                                    color: workSecurityTierColor(context, node.securityTier),
+                                    compact: true,
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              Text(
+                                '${node.useTls ? 'https' : 'http'}://${node.address}:${node.port}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontFamily: 'monospace',
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                              if (node.lastSeenAt != null)
+                                Text(
+                                  t(
+                                    '最近活跃：${formatDateTime(node.lastSeenAt!)}',
+                                    'Last seen: ${formatDateTime(node.lastSeenAt!)}',
+                                  ),
+                                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (connError != null && connError.trim().isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(connError, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
+                    ],
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonalIcon(
+                          key: const ValueKey('node-detail-probe-btn'),
+                          onPressed: _testingLatency ? null : () => _measureLatencyAndRefresh(work, node),
+                          icon: _testingLatency
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.speed_rounded, size: 17),
+                          label: Text(t('测速并刷新', 'Test & refresh')),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('node-detail-reconnect-btn'),
+                          onPressed: () async {
+                            if (isOnline) {
+                              await work.disconnectNode(node.id);
+                            } else {
+                              await work.connectNode(node.id);
+                            }
+                          },
+                          icon: Icon(isOnline ? Icons.link_off_rounded : Icons.refresh_rounded, size: 17),
+                          label: Text(isOnline ? t('断开连接', 'Disconnect') : t('重新连接', 'Reconnect')),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('node-detail-reauth-btn'),
+                          onPressed: () => _reauthenticateNode(work, node),
+                          icon: const Icon(Icons.vpn_key_outlined, size: 17),
+                          label: Text(t('重新验证密钥', 'Re-verify secret')),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              ListTile(
+                leading: IconBadge(
+                  Icons.verified_user_outlined,
+                  color: workSecurityTierColor(context, node.securityTier),
+                ),
+                title: Text(t('安全隔离等级', 'Security isolation tier')),
+                subtitle: Text(
+                  '${workSecurityTierDescription(node.securityTier)} · Vault: ${node.vaultMode}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ListTile(
+                leading: const IconBadge(Icons.fingerprint_rounded),
+                title: Text(t('TLS SPKI 证书指纹', 'TLS SPKI fingerprint')),
+                subtitle: Text(
+                  node.shortFingerprint.isNotEmpty
+                      ? node.shortFingerprint
+                      : t('CA 签发证书（未固定自签指纹）', 'CA-signed certificate (no custom pin)'),
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+                trailing: node.spkiPin.isNotEmpty ? const Icon(Icons.copy_rounded, size: 18) : null,
+                onTap: node.spkiPin.isEmpty ? null : () => copyText(context, node.spkiPin),
+              ),
+              ListTile(
+                leading: const IconBadge(Icons.vpn_lock_outlined),
+                title: Text(t('客户端连接代理', 'Client connection proxy')),
+                subtitle: Text(clientProxyLabel, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _selectClientProxy(work, node, settings),
+              ),
+            ],
+          ),
+
+          // Section 2: Synced Config & Secrets
+          SettingsGroup(
+            index: 1,
+            title: t('同步到此节点的配置', 'Config & secrets synced to node'),
+            trailing: MewPillBadge(label: 'rev #${node.syncRevision}', compact: true, color: scheme.primary),
+            footer:
+                _lastSyncSummary ??
+                t(
+                  '仅勾选的供应商、MCP、搜索与技能会以 X25519 + AES-GCM 端到端加密同步到本节点，手机端本机回环代理会被自动过滤。',
+                  'Only checked items are E2EE-synced to this node. Local loopback proxies are filtered automatically.',
+                ),
+            children: [
+              if (conflicts.isNotEmpty)
+                ListTile(
+                  key: const ValueKey('node-detail-conflicts-tile'),
+                  leading: IconBadge(Icons.sync_problem_rounded, color: mew.warning),
+                  title: Text(
+                    t('存在 ${conflicts.length} 项多设备密钥冲突', '${conflicts.length} secret sync conflict(s)'),
+                    style: TextStyle(color: mew.warning, fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: Text(t('点击对比设备掩码并选择保留版本', 'Tap to inspect masked keys and choose resolution')),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => _showConflictResolutionSheet(work, node, conflicts),
+                ),
+              for (final provider in settings.providers)
+                ListTile(
+                  leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
+                  title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                    _providerSyncSubtitle(provider, node.providerOverrides[provider.id]),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        key: ValueKey('node-provider-override-${provider.id}'),
+                        tooltip: t('覆写 Base URL / 代理', 'Override Base URL / proxy'),
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.tune_rounded,
+                          size: 19,
+                          color: node.providerOverrides.containsKey(provider.id)
+                              ? scheme.primary
+                              : scheme.onSurfaceVariant,
+                        ),
+                        onPressed: () => _editProviderOverride(work, node, provider),
+                      ),
+                      Switch(
+                        key: ValueKey('node-provider-switch-${provider.id}'),
+                        value: syncedProviderIds.contains(provider.id),
+                        onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                      ),
+                    ],
+                  ),
+                ),
+              for (final mcp in settings.mcpServers)
+                SwitchListTile(
+                  key: ValueKey('node-mcp-switch-${mcp.id}'),
+                  secondary: const IconBadge(Icons.extension_outlined),
+                  title: Text('MCP · ${mcp.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(mcp.url, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  value: syncedMcpIds.contains(mcp.id),
+                  onChanged: (v) => _toggleMcpSync(store, node, mcp.id, v),
+                ),
+              SwitchListTile(
+                key: const ValueKey('node-search-switch'),
+                secondary: const IconBadge(Icons.travel_explore_rounded),
+                title: Text(t('同步联网搜索配置', 'Sync web search config')),
+                subtitle: Text(settings.currentSearch?.label ?? t('当前未配置搜索服务', 'No search service configured')),
+                value: syncSearch,
+                onChanged: (v) => _toggleSearchSync(store, node, v),
+              ),
+              SwitchListTile(
+                key: const ValueKey('node-prompts-switch'),
+                secondary: const IconBadge(Icons.auto_stories_outlined),
+                title: Text(t('同步快捷指令与助手技能', 'Sync prompts & assistant skills')),
+                subtitle: Text(
+                  t(
+                    '${settings.customPromptTemplates.length} 条自定义指令 · 当前助手系统提示词',
+                    '${settings.customPromptTemplates.length} custom prompts · active assistant prompt',
+                  ),
+                ),
+                value: syncPrompts,
+                onChanged: (v) => _togglePromptsSync(store, node, v),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    key: const ValueKey('node-detail-sync-now-btn'),
+                    onPressed: _syncing ? null : () => _syncNow(work, node),
+                    icon: _syncing
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.lock_reset_rounded, size: 18),
+                    label: Text(_syncing ? t('正在加密同步…', 'Encrypting & syncing…') : t('立即加密同步', 'Encrypt & sync now')),
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          // Section 3: WorkPack & Live / Offline Updates
+          SettingsGroup(
+            index: 2,
+            title: t('拓展包与实时更新', 'WorkPack & live updates'),
+            trailing: availPackVer != null
+                ? MewPillBadge(
+                    label: t('可更新 $availPackVer', 'Update $availPackVer'),
+                    color: mew.warning,
+                    dot: true,
+                    compact: true,
+                  )
+                : null,
+            children: [
+              ListTile(
+                leading: const IconBadge(Icons.inventory_2_outlined),
+                title: Text(t('远端 WorkPack 版本', 'Remote WorkPack version')),
+                subtitle: Text('WorkPack: $currentPackVer · Codex CLI: $currentCodexVer'),
+              ),
+              if (updateProgress != null && updateProgress.stage != 'idle')
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _updateStageLabel(updateProgress),
+                              style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          Text(
+                            '${(updateProgress.progress * 100).round()}%',
+                            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      ClipRRect(
+                        borderRadius: MewRadius.rPill,
+                        child: LinearProgressIndicator(
+                          value: updateProgress.progress > 0 ? updateProgress.progress : null,
+                          minHeight: 6,
+                        ),
+                      ),
+                      if (updateProgress.message.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          updateProgress.message,
+                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                        ),
+                      ],
+                      if (updateProgress.error.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(updateProgress.error, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
+                      ],
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      key: const ValueKey('node-detail-check-update-btn'),
+                      onPressed: _checkingUpdate ? null : () => _checkPackUpdate(work, node),
+                      icon: _checkingUpdate
+                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.manage_search_rounded, size: 17),
+                      label: Text(t('检查更新', 'Check update')),
+                    ),
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('node-detail-remote-upgrade-btn'),
+                      onPressed: _upgrading ? null : () => _triggerRemoteUpgrade(work, node),
+                      icon: _upgrading
+                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.system_update_alt_rounded, size: 17),
+                      label: Text(t('一键远程热更', 'Remote hot-upgrade')),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('node-detail-offline-upload-btn'),
+                      onPressed: _uploadingPack ? null : () => _uploadOfflineWorkPack(work, node),
+                      icon: _uploadingPack
+                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.upload_file_rounded, size: 17),
+                      label: Text(t('手机离线推送 .tar.gz', 'Upload .tar.gz offline')),
+                    ),
+                    OutlinedButton.icon(
+                      key: const ValueKey('node-detail-rollback-btn'),
+                      onPressed: _rollingBack ? null : () => _rollbackPack(work, node),
+                      icon: _rollingBack
+                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.history_rounded, size: 17),
+                      label: Text(t('回滚上一版', 'Roll back')),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+
+          // Section 4: Defaults, Approval Policy & Budget Caps
+          SettingsGroup(
+            index: 3,
+            title: t('默认工作策略与预算', 'Defaults, policy & budget'),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: Focus(
+                  onFocusChange: (focused) {
+                    if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                  },
+                  child: TextField(
+                    key: const ValueKey('node-detail-workspace-field'),
+                    controller: _workspaceCtrl,
+                    autocorrect: false,
+                    decoration: InputDecoration(
+                      labelText: t('默认工作目录', 'Default working directory'),
+                      hintText: '/srv/workspace',
+                      prefixIcon: const Icon(Icons.folder_open_rounded),
+                    ),
+                    onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                  ),
+                ),
+              ),
+              ListTile(
+                key: const ValueKey('node-detail-model-tile'),
+                leading: const IconBadge(Icons.auto_awesome_outlined),
+                title: Text(t('节点默认模型', 'Default model')),
+                subtitle: Text(
+                  node.defaultModelRef.isEmpty
+                      ? t('跟随全局默认或任务指定', 'Inherit global / per-session')
+                      : node.defaultModelRef,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _pickDefaultModel(work, node, settings),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('默认审批策略', 'Default approval policy'),
+                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<WorkApprovalPolicy>(
+                        key: const ValueKey('node-detail-policy-segment'),
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(value: WorkApprovalPolicy.plan, label: Text(t('规划', 'Plan'))),
+                          ButtonSegment(value: WorkApprovalPolicy.ask, label: Text(t('询问', 'Ask'))),
+                          ButtonSegment(value: WorkApprovalPolicy.sandboxAuto, label: Text(t('沙箱自动', 'Auto'))),
+                        ],
+                        selected: {node.defaultApprovalPolicy},
+                        onSelectionChanged: (selection) {
+                          unawaited(_saveNode(work, node.copyWith(defaultApprovalPolicy: selection.first)));
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Focus(
+                        onFocusChange: (focused) {
+                          if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                        },
+                        child: TextField(
+                          key: const ValueKey('node-detail-turn-budget-field'),
+                          controller: _turnBudgetCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            labelText: t('单任务上限 (USD)', 'Per-turn cap (USD)'),
+                            prefixText: '\$ ',
+                          ),
+                          onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Focus(
+                        onFocusChange: (focused) {
+                          if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                        },
+                        child: TextField(
+                          key: const ValueKey('node-detail-daily-budget-field'),
+                          controller: _dailyBudgetCtrl,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            labelText: t('单日上限 (USD)', 'Daily cap (USD)'),
+                            prefixText: '\$ ',
+                          ),
+                          onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+
+          // Section 5: Background Notification Webhook Override
+          SettingsGroup(
+            index: 4,
+            title: t('后台提醒 Webhook', 'Background alert webhook'),
+            children: [
+              SwitchListTile(
+                key: const ValueKey('node-detail-webhook-override-switch'),
+                secondary: const IconBadge(Icons.notifications_active_outlined),
+                title: Text(t('为此节点单独配置 Webhook', 'Override global webhook for this node')),
+                subtitle: Text(
+                  whOverride != null
+                      ? t('当前使用节点专属通道：${whOverride.provider}', 'Using node override: ${whOverride.provider}')
+                      : t(
+                          settings.work.globalWebhook.configured
+                              ? '继承全局提醒（${settings.work.globalWebhook.provider}）'
+                              : '继承全局提醒（未配置）',
+                          settings.work.globalWebhook.configured
+                              ? 'Inheriting global webhook (${settings.work.globalWebhook.provider})'
+                              : 'Inheriting global webhook (not configured)',
+                        ),
+                ),
+                value: whOverride != null,
+                onChanged: (enabled) {
+                  if (enabled) {
+                    final base = WorkWebhookConfig.fromSettings(settings.work.globalWebhook).copyWith(enabled: true);
+                    _webhookUrlCtrl.text = base.url;
+                    _webhookTokenCtrl.text = base.token;
+                    _webhookChatIdCtrl.text = base.chatId;
+                    unawaited(_saveNode(work, node.copyWith(webhookOverride: base)));
+                  } else {
+                    unawaited(_saveNode(work, node.copyWith(webhookOverride: null)));
+                  }
+                },
+              ),
+              if (whOverride != null) ...[
+                ListTile(
+                  title: Text(t('推送通道类型', 'Channel provider')),
+                  trailing: DropdownButton<String>(
+                    value: WorkWebhookSettings.supportedProviders.contains(whOverride.provider)
+                        ? whOverride.provider
+                        : 'bark',
+                    underline: const SizedBox.shrink(),
+                    borderRadius: MewRadius.rMd,
+                    items: [
+                      for (final p in WorkWebhookSettings.supportedProviders)
+                        DropdownMenuItem(value: p, child: Text(p.toUpperCase())),
+                    ],
+                    onChanged: (v) {
+                      if (v == null) return;
+                      unawaited(_saveWebhookOverride(work, node, override: whOverride.copyWith(provider: v)));
+                    },
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                  child: Focus(
+                    onFocusChange: (focused) {
+                      if (!focused) unawaited(_saveWebhookOverride(work, node));
+                    },
+                    child: TextField(
+                      controller: _webhookUrlCtrl,
+                      autocorrect: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('Webhook URL', 'Webhook URL'),
+                        hintText: 'https://api.day.app/YOUR_KEY',
+                      ),
+                      onSubmitted: (_) => unawaited(_saveWebhookOverride(work, node)),
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: Focus(
+                    onFocusChange: (focused) {
+                      if (!focused) unawaited(_saveWebhookOverride(work, node));
+                    },
+                    child: TextField(
+                      controller: _webhookTokenCtrl,
+                      obscureText: _obscureWebhookToken,
+                      autocorrect: false,
+                      enableSuggestions: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('密钥 / Bot Token（可选）', 'Secret / Bot Token (optional)'),
+                        suffixIcon: IconButton(
+                          icon: Icon(_obscureWebhookToken ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+                          onPressed: () => setState(() => _obscureWebhookToken = !_obscureWebhookToken),
+                        ),
+                      ),
+                      onSubmitted: (_) => unawaited(_saveWebhookOverride(work, node)),
+                    ),
+                  ),
+                ),
+                if (whOverride.provider == 'telegram')
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                    child: Focus(
+                      onFocusChange: (focused) {
+                        if (!focused) unawaited(_saveWebhookOverride(work, node));
+                      },
+                      child: TextField(
+                        controller: _webhookChatIdCtrl,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          isDense: true,
+                          labelText: 'Telegram Chat ID',
+                          hintText: '-1001234567890',
+                        ),
+                        onSubmitted: (_) => unawaited(_saveWebhookOverride(work, node)),
+                      ),
+                    ),
+                  ),
+              ],
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('node-detail-test-webhook-btn'),
+                    onPressed: _testingWebhook ? null : () => _sendTestWebhook(work, node),
+                    icon: _testingWebhook
+                        ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.send_rounded, size: 17),
+                    label: Text(t('发送测试提醒', 'Send test notification')),
+                  ),
+                ),
+              ),
+            ],
+          ),
+
+          // Section 6: Danger Zone
+          SettingsGroup(
+            index: 5,
+            title: t('危险区', 'Danger zone'),
+            children: [
+              ListTile(
+                key: const ValueKey('node-detail-wipe-btn'),
+                leading: IconBadge(Icons.cleaning_services_rounded, color: scheme.error),
+                title: Text(
+                  t('一键清空远端密钥与数据（Remote Wipe）', 'Remote wipe secrets & data'),
+                  style: TextStyle(color: scheme.error, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(t('立刻擦除服务器上的加密密钥库，适合机器退役或疑似泄露', 'Immediately purge encrypted vault on the server')),
+                trailing: _wiping
+                    ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                    : Icon(Icons.chevron_right_rounded, color: scheme.error),
+                onTap: _wiping ? null : () => _remoteWipe(work, node),
+              ),
+              ListTile(
+                key: const ValueKey('node-detail-delete-btn'),
+                leading: IconBadge(Icons.delete_outline_rounded, color: scheme.error),
+                title: Text(
+                  t('删除节点', 'Delete node'),
+                  style: TextStyle(color: scheme.error, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(t('从本机移除节点记录与凭据（不影响远端源码仓库）', 'Removes local node entry & stored credentials')),
+                onTap: () => _deleteNode(work, node),
+              ),
+            ],
+          ),
+
+          // Footer: Install guide & docs shortcut
+          SettingsGroup(
+            index: 6,
+            children: [
+              ListTile(
+                key: const ValueKey('node-detail-install-guide-tile'),
+                leading: const IconBadge(Icons.terminal_rounded),
+                title: Text(t('查看安装脚本与部署教程', 'View install script & deployment docs')),
+                subtitle: Text(
+                  t('复制一键安装命令、mewhubctl 常用命令或打开 GitHub 文档', 'Copy installer, mewhubctl commands, or open docs'),
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _openInstallGuideSheet(context, settings),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _providerSyncSubtitle(ProviderConfig provider, WorkProviderOverride? override) {
+    final parts = <String>[
+      provider.keys.isEmpty
+          ? t('无 API Key', 'No key')
+          : t('${provider.keys.length} 个 Key', '${provider.keys.length} key(s)'),
+      t('${provider.models.length} 模型', '${provider.models.length} models'),
+    ];
+    if (override != null && (override.baseUrl.isNotEmpty || override.upstreamProxy.isNotEmpty || !override.enabled)) {
+      parts.add(t('已覆写', 'Overridden'));
+    }
+    return parts.join(' · ');
+  }
+
+  String _connectionLabel(WorkConnectionState state, bool onlineFallback) => switch (state) {
+    WorkConnectionState.connected => t('在线 (WSS)', 'Online (WSS)'),
+    WorkConnectionState.degradedSse => t('在线 (SSE 降级)', 'Online (SSE)'),
+    WorkConnectionState.connecting => t('连接中…', 'Connecting…'),
+    WorkConnectionState.handshaking => t('握手中…', 'Handshaking…'),
+    WorkConnectionState.syncing => t('同步中…', 'Syncing…'),
+    WorkConnectionState.reconnecting => t('重连中…', 'Reconnecting…'),
+    WorkConnectionState.error => t('连接异常', 'Error'),
+    WorkConnectionState.disconnected => onlineFallback ? t('在线', 'Online') : t('离线', 'Offline'),
+  };
+
+  String _updateStageLabel(WorkUpdateProgress progress) => switch (progress.stage) {
+    'checking' => t('正在检查更新…', 'Checking for updates…'),
+    'downloading' => t('服务器正在下载拓展包…', 'Server downloading WorkPack…'),
+    'verifying' => t('正在校验 SHA-256 与签名…', 'Verifying SHA-256 & signature…'),
+    'uploading_from_phone' => t('正在从手机分片上传拓展包…', 'Uploading WorkPack chunks from phone…'),
+    'installing' || 'switching' => t('正在热切换槽位并重启…', 'Switching slot & restarting…'),
+    'updated' => t('更新完成 ${progress.version}', 'Updated ${progress.version}'),
+    'rolled_back' => t('已回滚 ${progress.version}', 'Rolled back ${progress.version}'),
+    'failed' => t('更新失败', 'Update failed'),
+    _ => progress.stage,
+  };
+}
+
+class _ProviderOverrideDialog extends StatefulWidget {
+  const _ProviderOverrideDialog({required this.provider, required this.existing});
+
+  final ProviderConfig provider;
+  final WorkProviderOverride existing;
+
+  @override
+  State<_ProviderOverrideDialog> createState() => _ProviderOverrideDialogState();
+}
+
+class _ProviderOverrideDialogState extends State<_ProviderOverrideDialog> {
+  late final TextEditingController _urlCtrl = TextEditingController(text: widget.existing.baseUrl);
+  late final TextEditingController _proxyCtrl = TextEditingController(text: widget.existing.upstreamProxy);
+  late bool _enabled = widget.existing.enabled;
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _proxyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(t('节点专属覆写 · ${widget.provider.name}', 'Node override · ${widget.provider.name}')),
+    content: SingleChildScrollView(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            t(
+              '适配手机与服务器不同网络拓扑：可为此服务器单独指定上游 Base URL 或代理地址（留空则沿用本地配置）。',
+              'Override the upstream Base URL or proxy used by this server (leave empty to inherit local settings).',
+            ),
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const ValueKey('override-base-url-field'),
+            controller: _urlCtrl,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: t('覆写 Base URL（可选）', 'Override Base URL (optional)'),
+              hintText: widget.provider.trimmedBaseUrl,
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('override-proxy-field'),
+            controller: _proxyCtrl,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: t('服务器上游代理（可选）', 'Server upstream proxy (optional)'),
+              hintText: 'http://proxy.internal:7890',
+            ),
+          ),
+          const SizedBox(height: 6),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(t('在此节点启用此供应商', 'Enabled on this node')),
+            value: _enabled,
+            onChanged: (v) => setState(() => _enabled = v),
+          ),
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(context), child: Text(t('取消', 'Cancel'))),
+      FilledButton(
+        key: const ValueKey('override-save-btn'),
+        onPressed: () => Navigator.pop(
+          context,
+          WorkProviderOverride(baseUrl: _urlCtrl.text.trim(), upstreamProxy: _proxyCtrl.text.trim(), enabled: _enabled),
+        ),
+        child: Text(t('保存覆写', 'Save override')),
+      ),
+    ],
+  );
+}

@@ -1,0 +1,274 @@
+package engine
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mizaawa/mewhub/server/internal/protocol"
+)
+
+func TestWriteCodexConfigTOMLAndNoProxyEnv(t *testing.T) {
+	home := t.TempDir()
+	cfg := LaunchConfig{
+		WorkspacePath:  t.TempDir(),
+		CodexHome:      home,
+		ProxyAddr:      "127.0.0.1:42100",
+		ProviderID:     "p-anthropic",
+		ModelID:        "claude-sonnet-4",
+		SessionToken:   "mht_v1.s1.deadbeef",
+		ApprovalPolicy: "ask",
+		MCPServers: []MCPProxyTarget{
+			{ID: "mcp-github", Name: "GitHub", URL: "http://127.0.0.1:42100/mcp/mcp-github"},
+		},
+	}
+
+	path, err := WriteCodexConfigTOML(cfg)
+	if err != nil {
+		t.Fatalf("WriteCodexConfigTOML: %v", err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	text := string(raw)
+	for _, want := range []string{
+		`base_url = "http://127.0.0.1:42100/p/p-anthropic/v1"`,
+		`wire_api = "responses"`,
+		`env_key = "MEWHUB_SESSION_TOKEN"`,
+		`[mcp_servers.mcp-github]`,
+		`url = "http://127.0.0.1:42100/mcp/mcp-github"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("config.toml missing %q:\n%s", want, text)
+		}
+	}
+
+	t.Setenv("OPENAI_API_KEY", "sk-must-not-leak")
+	env := BuildSubprocessEnv(cfg)
+	var sawNoProxy, sawToken bool
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "OPENAI_API_KEY=") {
+			t.Fatalf("OPENAI_API_KEY leaked into subprocess env!")
+		}
+		if kv == "NO_PROXY=127.0.0.1,localhost,::1,*.mewhub.internal" {
+			sawNoProxy = true
+		}
+		if kv == "MEWHUB_SESSION_TOKEN=mht_v1.s1.deadbeef" {
+			sawToken = true
+		}
+	}
+	if !sawNoProxy || !sawToken {
+		t.Fatalf("missing required env vars: noProxy=%v token=%v", sawNoProxy, sawToken)
+	}
+}
+
+func TestCodexAppServerFullLifecycleApprovalTimeoutAndIdleWake(t *testing.T) {
+	// Build a fake `codex` script using python3 to simulate `codex app-server --listen stdio://`.
+	fakeBin := filepath.Join(t.TempDir(), "fake-codex")
+	script := `#!/usr/bin/env python3
+import sys, json
+
+resumed = []
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"name":"fake-codex"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_real_1"}}}), flush=True)
+    elif m == "thread/resume":
+        resumed.append(params.get("threadId"))
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":params.get("threadId")}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"turn/plan/updated","params":{"steps":[{"id":"resumed","title":"Resumed "+str(params.get("threadId")),"status":"completed"}]}}), flush=True)
+    elif m == "thread/fork":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_fork_2"}}}), flush=True)
+    elif m == "turn/start":
+        prompt = params["input"][0]["text"]
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"turn":{"id":"trn_1"}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"trn_1"}}), flush=True)
+        if prompt == "trigger_approval":
+            # Server-initiated approval request for L2 command.
+            print(json.dumps({"jsonrpc":"2.0","id":"srv_apr_1","method":"item/commandExecution/requestApproval","params":{"turnId":"trn_1","command":"npm install express"}}), flush=True)
+            # Wait for daemon's response on stdin.
+            ans = json.loads(sys.stdin.readline())
+            dec = ans.get("result", {}).get("decision", "unknown")
+            print(json.dumps({"jsonrpc":"2.0","method":"item/completed","params":{"turnId":"trn_1","item":{"id":"m_apr","type":"agentMessage","text":"decision="+dec}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"trn_1","status":"completed"}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"turnId":"trn_1","itemId":"m1","delta":"draft"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"item/completed","params":{"turnId":"trn_1","item":{"id":"m1","type":"agentMessage","text":"authoritative final"}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"turn/completed","params":{"turnId":"trn_1","status":"completed"}}), flush=True)
+    elif m == "turn/steer":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"ok":True}}), flush=True)
+    elif m == "turn/interrupt":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"ok":True}}), flush=True)
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake codex: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []Event
+	var pending []ApprovalNotice
+
+	adapter := &CodexAppServerAdapter{DefaultBinaryPath: fakeBin}
+	w, err := adapter.StartWorker(context.Background(), LaunchConfig{
+		SessionID:        "ses_1",
+		WorkspacePath:    t.TempDir(),
+		CodexHome:        t.TempDir(),
+		ProxyAddr:        "127.0.0.1:41901",
+		ProviderID:       "p-openai",
+		SessionToken:     "mht_v1.s1.abc",
+		ApprovalPolicy:   "ask",
+		ApprovalTimeout:  150 * time.Millisecond, // fast timeout test!
+		IdleSleepTimeout: 250 * time.Millisecond, // fast idle sleep test!
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+		OnApprovalRequest: func(req ApprovalNotice) {
+			mu.Lock()
+			pending = append(pending, req)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+
+	// 1. Start thread & normal turn -> verify authoritative item/completed message.
+	tid, err := w.StartThread(context.Background())
+	if err != nil || tid != "thr_real_1" {
+		t.Fatalf("StartThread: tid=%q err=%v", tid, err)
+	}
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "hello"}); err != nil {
+		t.Fatalf("StartTurn 1: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventMessageCompleted && e.Payload["text"] == "authoritative final" {
+				return true
+			}
+		}
+		return false
+	}, "authoritative item/completed event")
+
+	// 2. Trigger L2 approval and let the timeout fire -> auto-replies "decline" to prevent zombie worker!
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "trigger_approval"}); err != nil {
+		t.Fatalf("StartTurn approval: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventMessageCompleted && e.Payload["text"] == "decision=decline" {
+				return true
+			}
+		}
+		return false
+	}, "approval timeout auto-decline")
+
+	// 3. Wait for idle sleep (250ms) and verify worker sleeps (PID == 0).
+	waitFor(t, 2*time.Second, func() bool {
+		return w.PID() == 0
+	}, "idle sleep process shutdown")
+
+	// 4. Transparent wake: next turn respawns process and calls thread/resume with "thr_real_1"!
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "wake up"}); err != nil {
+		t.Fatalf("StartTurn after wake: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventPlanUpdated {
+				return true
+			}
+		}
+		return false
+	}, "transparent thread/resume on wake")
+}
+
+func TestShellAdapterExecutesL0AndGatesL3(t *testing.T) {
+	var mu sync.Mutex
+	var events []Event
+	var aprCh = make(chan ApprovalNotice, 1)
+
+	ad := &ShellAdapter{}
+	w, err := ad.StartWorker(context.Background(), LaunchConfig{
+		SessionID:       "ses_sh",
+		WorkspacePath:   t.TempDir(),
+		ApprovalPolicy:  "sandbox_auto",
+		ApprovalTimeout: 2 * time.Second,
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+		OnApprovalRequest: func(req ApprovalNotice) {
+			aprCh <- req
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker shell: %v", err)
+	}
+	defer w.Close()
+
+	// L0 command runs immediately without approval.
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "echo hello-shell"}); err != nil {
+		t.Fatalf("StartTurn L0: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventToolCompleted && strings.Contains(firstString(e.Payload, "output"), "hello-shell") {
+				return true
+			}
+		}
+		return false
+	}, "L0 shell output")
+
+	// L3 command MUST request approval even under sandbox_auto!
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "sudo echo nope"}); err != nil {
+		t.Fatalf("StartTurn L3: %v", err)
+	}
+	select {
+	case req := <-aprCh:
+		if req.RiskLevel != "L3" {
+			t.Fatalf("expected L3 risk, got %s", req.RiskLevel)
+		}
+		_ = w.ResolveApproval(context.Background(), req.ApprovalID, "deny", "")
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected L3 approval request")
+	}
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}

@@ -1,0 +1,654 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../core/i18n.dart';
+import '../../state/settings_store.dart';
+import '../../work/work.dart';
+import '../theme.dart';
+import '../widgets/common.dart';
+import '../widgets/motion.dart';
+
+/// Safely watches [WorkAppState] when present in the widget tree, returning
+/// `null` in legacy or isolated test trees where Work Mode is not injected.
+WorkAppState? maybeWatchWorkState(BuildContext context) {
+  try {
+    return context.watch<WorkAppState>();
+  } on ProviderNotFoundException {
+    return null;
+  }
+}
+
+/// Safely reads [WorkAppState] without subscribing, returning `null` if absent.
+WorkAppState? maybeReadWorkState(BuildContext context) {
+  try {
+    return context.read<WorkAppState>();
+  } on ProviderNotFoundException {
+    return null;
+  }
+}
+
+/// Safely reads [SettingsStore] without subscribing, returning `null` if absent.
+SettingsStore? maybeReadSettingsStore(BuildContext context) {
+  try {
+    return context.read<SettingsStore>();
+  } on ProviderNotFoundException {
+    return null;
+  }
+}
+
+/// Opens an external documentation or repository link in the system browser and
+/// reports failures gracefully without throwing.
+Future<void> openWorkExternalUrl(BuildContext context, String url, {String? errorLabel}) async {
+  try {
+    final opened = await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    if (!opened && context.mounted) {
+      toast(context, errorLabel ?? t('无法打开外部链接', 'Could not open external link'), error: true);
+    }
+  } catch (_) {
+    if (context.mounted) {
+      toast(context, errorLabel ?? t('无法打开外部链接', 'Could not open external link'), error: true);
+    }
+  }
+}
+
+/// Bilingual label for a [WorkApprovalPolicy].
+String workApprovalPolicyLabel(WorkApprovalPolicy policy) => switch (policy) {
+  WorkApprovalPolicy.plan => t('仅规划（Plan）', 'Plan only'),
+  WorkApprovalPolicy.ask => t('敏感前询问（Ask）', 'Ask first'),
+  WorkApprovalPolicy.sandboxAuto => t('沙箱自动（Auto）', 'Sandbox auto'),
+};
+
+/// Bilingual short label for a wire approval policy string.
+String workApprovalPolicyWireLabel(String wire) => workApprovalPolicyLabel(WorkApprovalPolicy.fromWire(wire));
+
+/// Bilingual security isolation description for a [WorkSecurityTier].
+String workSecurityTierDescription(WorkSecurityTier tier) => switch (tier) {
+  WorkSecurityTier.tierS => t('Tier-S · 强隔离（容器 / 完整沙箱）', 'Tier-S · Strong isolation (Container / full sandbox)'),
+  WorkSecurityTier.tierB => t('Tier-B · 标准隔离（工作区沙箱）', 'Tier-B · Standard isolation (Workspace sandbox)'),
+  WorkSecurityTier.tierC => t('Tier-C · 降级隔离（仅主机进程限制）', 'Tier-C · Basic isolation (Host process limits only)'),
+};
+
+/// Semantic accent color for a [WorkSecurityTier].
+Color workSecurityTierColor(BuildContext context, WorkSecurityTier tier) {
+  final mew = MewThemeColors.of(context);
+  final scheme = Theme.of(context).colorScheme;
+  return switch (tier) {
+    WorkSecurityTier.tierS => mew.success,
+    WorkSecurityTier.tierB => scheme.primary,
+    WorkSecurityTier.tierC => mew.warning,
+  };
+}
+
+class _QuickCtlCommand {
+  const _QuickCtlCommand({required this.command, required this.labelZh, required this.labelEn});
+
+  final String command;
+  final String labelZh;
+  final String labelEn;
+}
+
+const _quickCtlCommands = <_QuickCtlCommand>[
+  _QuickCtlCommand(command: 'mewhubctl status', labelZh: '查看服务状态与连接信息', labelEn: 'Daemon status & endpoint'),
+  _QuickCtlCommand(command: 'mewhubctl doctor', labelZh: '检查环境、沙箱与资源诊断', labelEn: 'Environment & sandbox diagnostics'),
+  _QuickCtlCommand(command: 'mewhubctl pair', labelZh: '重新打印配对二维码与指纹', labelEn: 'Show pairing QR & fingerprint'),
+  _QuickCtlCommand(command: 'mewhubctl key rotate', labelZh: '轮换公网访问密钥', labelEn: 'Rotate access secret'),
+  _QuickCtlCommand(command: 'mewhubctl upgrade', labelZh: '在线升级远端拓展包', labelEn: 'Upgrade remote WorkPack'),
+  _QuickCtlCommand(command: 'mewhubctl rollback', labelZh: '一键回滚上一版本', labelEn: 'Roll back previous version'),
+];
+
+/// In-app remote server one-line installer generator, management command
+/// cheat sheet, and direct GitHub tutorial / repository links.
+class WorkInstallGuideCard extends StatefulWidget {
+  const WorkInstallGuideCard({super.key, this.compact = false, this.initialMirrorPrefix});
+
+  final bool compact;
+  final String? initialMirrorPrefix;
+
+  @override
+  State<WorkInstallGuideCard> createState() => _WorkInstallGuideCardState();
+}
+
+class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
+  final TextEditingController _portCtrl = TextEditingController(text: '8443');
+  final TextEditingController _domainCtrl = TextEditingController();
+  late String _mirrorPrefix;
+  bool _mirrorInitialized = false;
+  bool _withDocker = false;
+  bool _withDevTools = false;
+  late bool _showParams = !widget.compact;
+  bool _showCheatSheet = false;
+  bool _showGuideSteps = false;
+  bool _copiedCommand = false;
+  Timer? _copiedResetTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _mirrorPrefix = _normalizeMirror(widget.initialMirrorPrefix ?? '');
+    if (widget.initialMirrorPrefix != null) {
+      _mirrorInitialized = true;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_mirrorInitialized) {
+      _mirrorInitialized = true;
+      final store = maybeReadSettingsStore(context);
+      final preferred = _normalizeMirror(store?.value.work.preferredMirrorPrefix ?? '');
+      if (preferred.isNotEmpty) {
+        _mirrorPrefix = preferred;
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant WorkInstallGuideCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialMirrorPrefix != oldWidget.initialMirrorPrefix && widget.initialMirrorPrefix != null) {
+      _mirrorPrefix = _normalizeMirror(widget.initialMirrorPrefix!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _copiedResetTimer?.cancel();
+    _portCtrl.dispose();
+    _domainCtrl.dispose();
+    super.dispose();
+  }
+
+  static String _normalizeMirror(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    return trimmed.endsWith('/') ? trimmed : '$trimmed/';
+  }
+
+  int get _resolvedPort {
+    final parsed = int.tryParse(_portCtrl.text.trim());
+    if (parsed == null || parsed < 1 || parsed > 65535) return 8443;
+    return parsed;
+  }
+
+  String get _installCommand => buildInstallCommand(
+    port: _resolvedPort,
+    domain: _domainCtrl.text.trim().isEmpty ? null : _domainCtrl.text.trim(),
+    mirrorPrefix: _mirrorPrefix.isEmpty ? null : _mirrorPrefix,
+    withDocker: _withDocker,
+    withDevTools: _withDevTools,
+  );
+
+  Future<void> _copyCommand(String cmd, {bool isMainInstall = false}) async {
+    await Clipboard.setData(ClipboardData(text: cmd));
+    unawaited(HapticFeedback.lightImpact());
+    if (!mounted) return;
+    if (isMainInstall) {
+      _copiedResetTimer?.cancel();
+      setState(() => _copiedCommand = true);
+      _copiedResetTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted) setState(() => _copiedCommand = false);
+      });
+      toast(context, t('已复制一键安装命令，请粘贴到服务器 SSH 终端执行', 'Copied install command — paste in your server SSH terminal'));
+    } else {
+      toast(context, t('已复制命令：$cmd', 'Copied: $cmd'));
+    }
+  }
+
+  List<DropdownMenuItem<String>> _mirrorItems() {
+    final items = <DropdownMenuItem<String>>[
+      for (final preset in workMirrorPresets)
+        DropdownMenuItem<String>(
+          value: preset.prefix,
+          child: Text(t(preset.labelZh, preset.labelEn), maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+    ];
+    final known = workMirrorPresets.any((p) => p.prefix == _mirrorPrefix);
+    if (!known && _mirrorPrefix.isNotEmpty) {
+      items.add(
+        DropdownMenuItem<String>(
+          value: _mirrorPrefix,
+          child: Text(
+            t('自定义镜像：$_mirrorPrefix', 'Custom: $_mirrorPrefix'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      );
+    }
+    return items;
+  }
+
+  Widget _collapsible(BuildContext context, {required Widget child}) {
+    if (MewMotion.reduceMotion(context)) return child;
+    return AnimatedSize(
+      duration: MewMotion.fast,
+      curve: MewMotion.decelerate,
+      alignment: Alignment.topCenter,
+      child: child,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final cmd = _installCommand;
+
+    return MewCard(
+      padding: EdgeInsets.all(widget.compact ? 14 : 16),
+      borderRadius: MewRadius.rLg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              IconBadge(Icons.terminal_rounded, color: scheme.primary, size: widget.compact ? 34 : 38),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            t('服务器端一键安装脚本', 'One-Line Server Installer'),
+                            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        MewPillBadge(label: 'SSH', compact: true, color: scheme.primary),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      t(
+                        '在 Linux / macOS / WSL2 服务器运行后自动部署 mewhubd 与 Codex CLI，终端会输出连接地址、访问密钥与配对二维码。',
+                        'Run on Linux / macOS / WSL2 to install mewhubd & Codex CLI and print your endpoint, secret, and pairing QR.',
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+
+          // Collapsible parameter tuning bar
+          InkWell(
+            key: const ValueKey('install-params-toggle'),
+            borderRadius: MewRadius.rSm,
+            onTap: () => setState(() => _showParams = !_showParams),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(Icons.tune_rounded, size: 16, color: scheme.primary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      t('自定义安装参数（端口 / 域名 / 镜像源 / 隔离）', 'Customize options (Port / Domain / Mirror / Sandbox)'),
+                      style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Icon(
+                    _showParams ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          _collapsible(
+            context,
+            child: _showParams
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 8, bottom: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            SizedBox(
+                              width: 108,
+                              child: TextField(
+                                key: const ValueKey('install-port-field'),
+                                controller: _portCtrl,
+                                keyboardType: TextInputType.number,
+                                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: t('端口', 'Port'),
+                                  hintText: '8443',
+                                ),
+                                onChanged: (_) => setState(() {}),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                key: const ValueKey('install-domain-field'),
+                                controller: _domainCtrl,
+                                autocorrect: false,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  labelText: t('可选域名', 'Domain (optional)'),
+                                  hintText: 'work.example.com',
+                                ),
+                                onChanged: (_) => setState(() {}),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        InputDecorator(
+                          decoration: InputDecoration(
+                            isDense: true,
+                            labelText: t('国内镜像源 / 下载加速', 'Download mirror'),
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                          ),
+                          child: DropdownButtonHideUnderline(
+                            child: DropdownButton<String>(
+                              key: const ValueKey('install-mirror-dropdown'),
+                              isExpanded: true,
+                              isDense: true,
+                              value: _mirrorPrefix,
+                              borderRadius: MewRadius.rMd,
+                              items: _mirrorItems(),
+                              onChanged: (value) {
+                                if (value == null) return;
+                                setState(() => _mirrorPrefix = value);
+                              },
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilterChip(
+                              key: const ValueKey('install-docker-toggle'),
+                              selected: _withDocker,
+                              showCheckmark: true,
+                              avatar: _withDocker ? null : const Icon(Icons.shield_outlined, size: 16),
+                              label: Text(t('Docker 强隔离', 'Docker isolation')),
+                              onSelected: (v) => setState(() => _withDocker = v),
+                            ),
+                            FilterChip(
+                              key: const ValueKey('install-devtools-toggle'),
+                              selected: _withDevTools,
+                              showCheckmark: true,
+                              avatar: _withDevTools ? null : const Icon(Icons.build_circle_outlined, size: 16),
+                              label: Text(t('安装常用开发工具链', 'Install dev toolchain')),
+                              onSelected: (v) => setState(() => _withDevTools = v),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+
+          // Live shell command preview box
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            decoration: BoxDecoration(
+              color: mew.codeSurface,
+              borderRadius: MewRadius.rMd,
+              border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.9 : 0.85), width: 0.85),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'bash',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        t('支持 Ubuntu / Debian / macOS / WSL2', 'Ubuntu / Debian / macOS / WSL2'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.end,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: SelectableText(
+                    cmd,
+                    key: const ValueKey('install-command-text'),
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontFamilyFallback: const ['Menlo', 'Courier'],
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: mew.inlineCode,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // Primary one-click copy CTA
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              key: const ValueKey('install-copy-btn'),
+              onPressed: () => _copyCommand(cmd, isMainInstall: true),
+              icon: Icon(_copiedCommand ? Icons.check_rounded : Icons.copy_rounded, size: 18),
+              label: Text(
+                _copiedCommand
+                    ? t('已复制安装命令', 'Install command copied')
+                    : t('一键复制安装命令', 'Copy one-line install command'),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+
+          // Direct GitHub docs / repo / releases links
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              OutlinedButton.icon(
+                key: const ValueKey('install-link-tutorial'),
+                onPressed: () => openWorkExternalUrl(
+                  context,
+                  tutorialUrl,
+                  errorLabel: t('无法打开部署教程', 'Could not open deployment tutorial'),
+                ),
+                icon: const Icon(Icons.menu_book_outlined, size: 16),
+                label: Text(t('查看部署教程（GitHub Docs）', 'Deployment Docs (GitHub)')),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('install-link-repo'),
+                onPressed: () => openWorkExternalUrl(
+                  context,
+                  repoUrl,
+                  errorLabel: t('无法打开 GitHub 仓库', 'Could not open GitHub repository'),
+                ),
+                icon: const Icon(Icons.code_rounded, size: 16),
+                label: Text(t('打开 GitHub 仓库', 'GitHub Repo')),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('install-link-releases'),
+                onPressed: () => openWorkExternalUrl(
+                  context,
+                  releasesUrl,
+                  errorLabel: t('无法打开 Releases 页面', 'Could not open Releases page'),
+                ),
+                icon: const Icon(Icons.inventory_2_outlined, size: 16),
+                label: Text(t('查看 Release 拓展包', 'Release WorkPacks')),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 8),
+          Divider(height: 16, thickness: 0.6, color: mew.subtleBorder),
+
+          // Collapsible deployment steps
+          InkWell(
+            key: const ValueKey('install-steps-toggle'),
+            borderRadius: MewRadius.rSm,
+            onTap: () => setState(() => _showGuideSteps = !_showGuideSteps),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(Icons.checklist_rounded, size: 16, color: scheme.onSurfaceVariant),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      t('5 步快速上手说明', '5-step quick start guide'),
+                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Icon(
+                    _showGuideSteps ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _collapsible(
+            context,
+            child: _showGuideSteps
+                ? Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
+                    child: Text(
+                      buildSetupGuideSummary(zh: I18n.isZh),
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.55),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+
+          // Collapsible mewhubctl management commands cheat sheet
+          InkWell(
+            key: const ValueKey('install-cheatsheet-toggle'),
+            borderRadius: MewRadius.rSm,
+            onTap: () => setState(() => _showCheatSheet = !_showCheatSheet),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(Icons.terminal_outlined, size: 16, color: scheme.onSurfaceVariant),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      t('常用管理命令速查（mewhubctl）', 'Management commands cheat sheet (mewhubctl)'),
+                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                  ),
+                  Icon(
+                    _showCheatSheet ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 18,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _collapsible(
+            context,
+            child: _showCheatSheet
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final item in _quickCtlCommands)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              decoration: BoxDecoration(
+                                color: mew.codeSurface,
+                                borderRadius: MewRadius.rXs,
+                                border: Border.all(color: mew.subtleBorder, width: 0.75),
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          item.command,
+                                          style: TextStyle(
+                                            fontFamily: 'monospace',
+                                            fontFamilyFallback: const ['Menlo', 'Courier'],
+                                            fontSize: 12.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: scheme.onSurface,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          t(item.labelZh, item.labelEn),
+                                          style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  IconButton(
+                                    tooltip: t('复制命令', 'Copy command'),
+                                    visualDensity: VisualDensity.compact,
+                                    icon: const Icon(Icons.copy_rounded, size: 17),
+                                    onPressed: () => _copyCommand(item.command),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: TextButton.icon(
+                            key: const ValueKey('install-copy-cheatsheet-btn'),
+                            onPressed: () => _copyCommand(buildManagementCommandsCheatSheet()),
+                            icon: const Icon(Icons.copy_all_rounded, size: 17),
+                            label: Text(t('复制完整速查表', 'Copy full cheat sheet')),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ],
+      ),
+    );
+  }
+}

@@ -10,6 +10,7 @@ import '../core/util.dart';
 import 'conversation.dart';
 import 'models_misc.dart';
 import 'usage_statistics.dart';
+import '../work/work_models.dart';
 
 class ConversationSummary {
   ConversationSummary({
@@ -61,7 +62,7 @@ class BookmarkedMessageEntry {
 
 enum ConversationSearchSort { relevance, newest, oldest }
 
-/// SQLite storage for conversations, memories and favorites.
+/// SQLite storage for conversations, memories, favorites, and Work Mode state.
 /// The whole message tree is stored as a JSON blob per conversation; a
 /// flattened `search_text` column powers full-text search with LIKE.
 class AppDatabase {
@@ -71,7 +72,7 @@ class AppDatabase {
   static Future<AppDatabase> open([String? path]) async {
     final db = await openDatabase(
       path ?? AppPaths.dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, v) async {
         await db.execute('''CREATE TABLE conversations(
           id TEXT PRIMARY KEY,
@@ -111,6 +112,7 @@ class AppDatabase {
         await db.execute('''CREATE TABLE app_launches(
           day TEXT PRIMARY KEY,
           launches INTEGER NOT NULL DEFAULT 0)''');
+        await _createWorkTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -134,9 +136,77 @@ class AppDatabase {
             day TEXT PRIMARY KEY,
             launches INTEGER NOT NULL DEFAULT 0)''');
         }
+        if (oldVersion < 3) {
+          await _createWorkTables(db);
+        }
       },
     );
     return AppDatabase._(db);
+  }
+
+  static Future<void> _createWorkTables(Database db) async {
+    await db.execute('''CREATE TABLE IF NOT EXISTS work_nodes(
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      port INTEGER NOT NULL DEFAULT 8443,
+      use_tls INTEGER NOT NULL DEFAULT 1,
+      spki_pin TEXT NOT NULL DEFAULT '',
+      security_tier TEXT NOT NULL DEFAULT 'Tier-B',
+      vault_mode TEXT NOT NULL DEFAULT 'machine_sealed',
+      pack_version TEXT NOT NULL DEFAULT '',
+      codex_version TEXT NOT NULL DEFAULT '',
+      protocol_version INTEGER NOT NULL DEFAULT 1,
+      sync_revision INTEGER NOT NULL DEFAULT 0,
+      last_seen_at INTEGER,
+      meta_json TEXT NOT NULL DEFAULT '{}')''');
+    await db.execute('''CREATE TABLE IF NOT EXISTS work_sessions(
+      id TEXT PRIMARY KEY,
+      node_id TEXT NOT NULL,
+      workspace_path TEXT NOT NULL DEFAULT '',
+      git_branch TEXT NOT NULL DEFAULT '',
+      title TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT 'idle',
+      approval_policy TEXT NOT NULL DEFAULT 'ask',
+      model_ref TEXT NOT NULL DEFAULT '',
+      engine_id TEXT NOT NULL DEFAULT 'codex-appserver',
+      last_acked_seq INTEGER NOT NULL DEFAULT 0,
+      unread_approvals INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      total_input_tokens INTEGER NOT NULL DEFAULT 0,
+      total_output_tokens INTEGER NOT NULL DEFAULT 0,
+      estimated_usd REAL NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      snapshot_json TEXT)''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_work_sessions_node ON work_sessions(node_id, pinned DESC, updated_at DESC)',
+    );
+    await db.execute('''CREATE TABLE IF NOT EXISTS work_events(
+      session_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      event_id TEXT NOT NULL UNIQUE,
+      proto INTEGER NOT NULL DEFAULT 1,
+      node_id TEXT NOT NULL DEFAULT '',
+      turn_id TEXT,
+      item_id TEXT,
+      type TEXT NOT NULL,
+      ts_ms INTEGER NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      PRIMARY KEY(session_id, seq))''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_work_events_session_ts ON work_events(session_id, ts_ms)');
+    await db.execute('''CREATE TABLE IF NOT EXISTS work_outbox(
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      node_id TEXT NOT NULL DEFAULT '',
+      client_msg_id TEXT NOT NULL UNIQUE,
+      kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'pending',
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT,
+      created_at INTEGER NOT NULL)''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_work_outbox_node_created ON work_outbox(node_id, created_at ASC)');
   }
 
   Future<void> close() => _db.close();
@@ -856,8 +926,317 @@ class AppDatabase {
     await batch.commit(noResult: true);
   }
 
+  // ---------------- work mode ----------------
+
+  Future<void> saveWorkNode(WorkNode node) => _db.insert('work_nodes', {
+    'id': node.id,
+    'name': node.name,
+    'address': node.address,
+    'port': node.port,
+    'use_tls': node.useTls ? 1 : 0,
+    'spki_pin': node.spkiPin,
+    'security_tier': node.securityTier.wire,
+    'vault_mode': node.vaultMode,
+    'pack_version': node.packVersion,
+    'codex_version': node.codexVersion,
+    'protocol_version': node.protocolVersion,
+    'sync_revision': node.syncRevision,
+    'last_seen_at': node.lastSeenAt?.millisecondsSinceEpoch,
+    'meta_json': jsonEncode(node.toJson(withSecrets: false)),
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<WorkNode?> getWorkNode(String id) async {
+    final rows = await _db.query('work_nodes', where: 'id = ?', whereArgs: [id], limit: 1);
+    return rows.isEmpty ? null : _workNodeFromRow(rows.first);
+  }
+
+  Future<List<WorkNode>> listWorkNodes() async {
+    final rows = await _db.query('work_nodes', orderBy: 'name COLLATE NOCASE ASC');
+    return rows.map(_workNodeFromRow).toList();
+  }
+
+  Future<void> deleteWorkNode(String id) async {
+    await _db.transaction((txn) async {
+      final sessionRows = await txn.query('work_sessions', columns: ['id'], where: 'node_id = ?', whereArgs: [id]);
+      for (final row in sessionRows) {
+        final sid = row['id'] as String;
+        await txn.delete('work_events', where: 'session_id = ?', whereArgs: [sid]);
+        await txn.delete('work_outbox', where: 'session_id = ?', whereArgs: [sid]);
+      }
+      await txn.delete('work_outbox', where: 'node_id = ?', whereArgs: [id]);
+      await txn.delete('work_sessions', where: 'node_id = ?', whereArgs: [id]);
+      await txn.delete('work_nodes', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  static WorkNode _workNodeFromRow(Map<String, Object?> row) {
+    final meta = asMap(tryJsonDecode(asStr(row['meta_json'], '{}')));
+    return WorkNode.fromJson({
+      ...meta,
+      'id': row['id'],
+      'name': row['name'],
+      'address': row['address'],
+      'port': row['port'],
+      'useTls': (row['use_tls'] as int? ?? 1) == 1,
+      'spkiPin': row['spki_pin'],
+      'securityTier': row['security_tier'],
+      'vaultMode': row['vault_mode'],
+      'packVersion': row['pack_version'],
+      'codexVersion': row['codex_version'],
+      'protocolVersion': row['protocol_version'],
+      'syncRevision': row['sync_revision'],
+      'lastSeenAt': row['last_seen_at'],
+    });
+  }
+
+  Future<void> saveWorkSession(WorkSession session) => _db.insert('work_sessions', {
+    'id': session.id,
+    'node_id': session.nodeId,
+    'workspace_path': session.workspacePath,
+    'git_branch': session.gitBranch,
+    'title': session.title,
+    'state': session.state.wire,
+    'approval_policy': session.approvalPolicy.wire,
+    'model_ref': session.modelRef,
+    'engine_id': session.engineId,
+    'last_acked_seq': session.lastAckedSeq,
+    'unread_approvals': session.unreadApprovals,
+    'pinned': session.pinned ? 1 : 0,
+    'total_input_tokens': session.totalInputTokens,
+    'total_output_tokens': session.totalOutputTokens,
+    'estimated_usd': session.estimatedUsd,
+    'created_at': session.createdAt.millisecondsSinceEpoch,
+    'updated_at': session.updatedAt.millisecondsSinceEpoch,
+    'snapshot_json': session.snapshotJson,
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+
+  Future<WorkSession?> getWorkSession(String id) async {
+    final rows = await _db.query('work_sessions', where: 'id = ?', whereArgs: [id], limit: 1);
+    return rows.isEmpty ? null : _workSessionFromRow(rows.first);
+  }
+
+  Future<List<WorkSession>> listWorkSessions({String? nodeId, int limit = 500}) async {
+    final rows = await _db.query(
+      'work_sessions',
+      where: nodeId == null ? null : 'node_id = ?',
+      whereArgs: nodeId == null ? null : [nodeId],
+      orderBy: 'pinned DESC, updated_at DESC',
+      limit: limit,
+    );
+    return rows.map(_workSessionFromRow).toList();
+  }
+
+  Future<void> deleteWorkSession(String id) async {
+    await _db.transaction((txn) async {
+      await txn.delete('work_events', where: 'session_id = ?', whereArgs: [id]);
+      await txn.delete('work_outbox', where: 'session_id = ?', whereArgs: [id]);
+      await txn.delete('work_sessions', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  Future<void> setWorkSessionPinned(String id, bool pinned) =>
+      _db.update('work_sessions', {'pinned': pinned ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
+
+  Future<void> updateWorkSessionLastSeq(String id, int lastAckedSeq) => _db.update(
+    'work_sessions',
+    {'last_acked_seq': lastAckedSeq, 'updated_at': DateTime.now().millisecondsSinceEpoch},
+    where: 'id = ?',
+    whereArgs: [id],
+  );
+
+  static WorkSession _workSessionFromRow(Map<String, Object?> row) => WorkSession(
+    id: row['id'] as String,
+    nodeId: row['node_id'] as String,
+    workspacePath: asStr(row['workspace_path']),
+    gitBranch: asStr(row['git_branch']),
+    title: asStr(row['title']),
+    state: WorkSessionState.fromWire(row['state']),
+    approvalPolicy: WorkApprovalPolicy.fromWire(row['approval_policy']),
+    modelRef: asStr(row['model_ref']),
+    engineId: asStr(row['engine_id'], 'codex-appserver'),
+    lastAckedSeq: asInt(row['last_acked_seq']),
+    unreadApprovals: asInt(row['unread_approvals']),
+    pinned: asInt(row['pinned']) == 1,
+    totalInputTokens: asInt(row['total_input_tokens']),
+    totalOutputTokens: asInt(row['total_output_tokens']),
+    estimatedUsd: asDouble(row['estimated_usd']),
+    createdAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['created_at'])),
+    updatedAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['updated_at'])),
+    snapshotJson: row['snapshot_json'] as String?,
+  );
+
+  Future<void> insertWorkEvent(WorkEvent event) => insertWorkEvents([event]);
+
+  Future<void> insertWorkEvents(List<WorkEvent> events) async {
+    if (events.isEmpty) return;
+    final batch = _db.batch();
+    for (final event in events) {
+      batch.insert('work_events', {
+        'session_id': event.sessionId,
+        'seq': event.seq,
+        'event_id': event.eventId,
+        'proto': event.proto,
+        'node_id': event.nodeId,
+        'turn_id': event.turnId,
+        'item_id': event.itemId,
+        'type': event.type,
+        'ts_ms': event.tsMs,
+        'payload_json': jsonEncode(event.payload),
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    await batch.commit(noResult: true);
+  }
+
+  Future<void> replaceWorkEvents(String sessionId, List<WorkEvent> events) async {
+    await _db.transaction((txn) async {
+      await txn.delete('work_events', where: 'session_id = ?', whereArgs: [sessionId]);
+      final batch = txn.batch();
+      for (final event in events) {
+        batch.insert('work_events', {
+          'session_id': event.sessionId,
+          'seq': event.seq,
+          'event_id': event.eventId,
+          'proto': event.proto,
+          'node_id': event.nodeId,
+          'turn_id': event.turnId,
+          'item_id': event.itemId,
+          'type': event.type,
+          'ts_ms': event.tsMs,
+          'payload_json': jsonEncode(event.payload),
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+
+  Future<List<WorkEvent>> listWorkEvents(String sessionId, {int afterSeq = 0, int? limit}) async {
+    final rows = await _db.query(
+      'work_events',
+      where: 'session_id = ? AND seq > ?',
+      whereArgs: [sessionId, afterSeq],
+      orderBy: 'seq ASC',
+      limit: limit,
+    );
+    return rows.map(_workEventFromRow).toList();
+  }
+
+  Future<int> maxWorkEventSeq(String sessionId) async =>
+      Sqflite.firstIntValue(
+        await _db.rawQuery('SELECT COALESCE(MAX(seq), 0) FROM work_events WHERE session_id = ?', [sessionId]),
+      ) ??
+      0;
+
+  Future<void> deleteWorkEvents(String sessionId) =>
+      _db.delete('work_events', where: 'session_id = ?', whereArgs: [sessionId]);
+
+  static WorkEvent _workEventFromRow(Map<String, Object?> row) => WorkEvent(
+    proto: asInt(row['proto'], 1),
+    eventId: asStr(row['event_id']),
+    nodeId: asStr(row['node_id']),
+    sessionId: asStr(row['session_id']),
+    turnId: row['turn_id'] as String?,
+    itemId: row['item_id'] as String?,
+    seq: asInt(row['seq']),
+    tsMs: asInt(row['ts_ms']),
+    type: asStr(row['type']),
+    payload: asMap(tryJsonDecode(asStr(row['payload_json'], '{}'))),
+  );
+
+  Future<void> enqueueWorkOutbox(WorkOutboxItem item) => _db.insert('work_outbox', {
+    'id': item.id,
+    'session_id': item.sessionId,
+    'node_id': item.nodeId,
+    'client_msg_id': item.clientMsgId,
+    'kind': item.kind,
+    'payload_json': jsonEncode(item.payload),
+    'status': item.status,
+    'retry_count': item.retryCount,
+    'last_error': item.lastError,
+    'created_at': item.createdAtMs,
+  }, conflictAlgorithm: ConflictAlgorithm.ignore);
+
+  Future<List<WorkOutboxItem>> listWorkOutbox({String? nodeId, String? sessionId, String? status}) async {
+    final clauses = <String>[];
+    final args = <Object?>[];
+    if (nodeId != null) {
+      clauses.add('node_id = ?');
+      args.add(nodeId);
+    }
+    if (sessionId != null) {
+      clauses.add('session_id = ?');
+      args.add(sessionId);
+    }
+    if (status != null) {
+      clauses.add('status = ?');
+      args.add(status);
+    }
+    final rows = await _db.query(
+      'work_outbox',
+      where: clauses.isEmpty ? null : clauses.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'created_at ASC',
+    );
+    return rows.map(_workOutboxFromRow).toList();
+  }
+
+  Future<void> updateWorkOutboxStatus(String id, {required String status, int? retryCount, String? lastError}) =>
+      _db.update(
+        'work_outbox',
+        {'status': status, 'retry_count': ?retryCount, 'last_error': lastError},
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+
+  Future<void> incrementWorkOutboxRetry(String id, {String? lastError, String status = 'pending'}) => _db.rawUpdate(
+    'UPDATE work_outbox SET retry_count = retry_count + 1, status = ?, last_error = ? WHERE id = ?',
+    [status, lastError, id],
+  );
+
+  Future<void> deleteWorkOutboxItem(String id) => _db.delete('work_outbox', where: 'id = ?', whereArgs: [id]);
+
+  Future<void> deleteWorkOutboxByClientMsgId(String clientMsgId) =>
+      _db.delete('work_outbox', where: 'client_msg_id = ?', whereArgs: [clientMsgId]);
+
+  Future<void> clearWorkOutbox({String? nodeId, String? sessionId}) {
+    if (nodeId != null && sessionId != null) {
+      return _db.delete('work_outbox', where: 'node_id = ? AND session_id = ?', whereArgs: [nodeId, sessionId]);
+    }
+    if (nodeId != null) return _db.delete('work_outbox', where: 'node_id = ?', whereArgs: [nodeId]);
+    if (sessionId != null) return _db.delete('work_outbox', where: 'session_id = ?', whereArgs: [sessionId]);
+    return _db.delete('work_outbox');
+  }
+
+  static WorkOutboxItem _workOutboxFromRow(Map<String, Object?> row) => WorkOutboxItem(
+    id: asStr(row['id']),
+    sessionId: asStr(row['session_id']),
+    nodeId: asStr(row['node_id']),
+    clientMsgId: asStr(row['client_msg_id']),
+    kind: asStr(row['kind']),
+    payload: asMap(tryJsonDecode(asStr(row['payload_json'], '{}'))),
+    status: asStr(row['status'], 'pending'),
+    retryCount: asInt(row['retry_count']),
+    lastError: row['last_error'] as String?,
+    createdAtMs: asInt(row['created_at']),
+  );
+
+  Future<void> wipeWorkData() async {
+    for (final t in ['work_nodes', 'work_sessions', 'work_events', 'work_outbox']) {
+      await _db.delete(t);
+    }
+  }
+
   Future<void> wipe() async {
-    for (final t in ['conversations', 'memories', 'favorites', 'usage_stats', 'app_launches']) {
+    for (final t in [
+      'conversations',
+      'memories',
+      'favorites',
+      'usage_stats',
+      'app_launches',
+      'work_nodes',
+      'work_sessions',
+      'work_events',
+      'work_outbox',
+    ]) {
       await _db.delete(t);
     }
   }

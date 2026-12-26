@@ -1,0 +1,689 @@
+package protocol
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	// BlobOffloadThresholdBytes offloads event payloads larger than 256 KiB into $MEWHUB_HOME/blobs/.
+	BlobOffloadThresholdBytes = 256 * 1024
+	DefaultBlobCacheLimit     = 256 * 1024 * 1024
+	blobPreviewBytes          = 4096
+)
+
+var (
+	ErrSessionNotFound  = errors.New("session not found")
+	ErrApprovalNotFound = errors.New("approval not found")
+	ErrInvalidBlobRef   = errors.New("invalid blob reference")
+)
+
+// Store wraps pure-Go modernc.org/sqlite WAL storage plus LRU blob offloading.
+type Store struct {
+	db            *sql.DB
+	nodeID        string
+	blobsDir      string
+	maxBlobBytes  int64
+	seqMu         sync.Mutex
+	blobMu        sync.Mutex
+	dedupRetention time.Duration
+}
+
+// StoreOptions configures a protocol SQLite Store.
+type StoreOptions struct {
+	DBPath         string
+	NodeID         string
+	BlobsDir       string
+	MaxBlobBytes   int64
+	DedupRetention time.Duration
+}
+
+// OpenStore opens or creates the SQLite WAL authoritative ledger.
+func OpenStore(opts StoreOptions) (*Store, error) {
+	if opts.DBPath == "" {
+		return nil, errors.New("db path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(opts.DBPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create db dir: %w", err)
+	}
+	if opts.BlobsDir != "" {
+		if err := os.MkdirAll(opts.BlobsDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create blobs dir: %w", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", opts.DBPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single writer pool prevents SQLITE_BUSY under concurrent goroutines while WAL allows parallel reads.
+	db.SetMaxOpenConns(1)
+
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA synchronous=NORMAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("exec %s: %w", pragma, err)
+		}
+	}
+
+	if err := migrateSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate protocol schema: %w", err)
+	}
+
+	maxBlob := opts.MaxBlobBytes
+	if maxBlob <= 0 {
+		maxBlob = DefaultBlobCacheLimit
+	}
+	dedupTTL := opts.DedupRetention
+	if dedupTTL <= 0 {
+		dedupTTL = 24 * time.Hour
+	}
+
+	return &Store{
+		db:             db,
+		nodeID:         opts.NodeID,
+		blobsDir:       opts.BlobsDir,
+		maxBlobBytes:   maxBlob,
+		dedupRetention: dedupTTL,
+	}, nil
+}
+
+func migrateSchema(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS sessions (
+			session_id TEXT PRIMARY KEY,
+			workspace_id TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			engine_id TEXT NOT NULL DEFAULT 'codex-appserver',
+			thread_id TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL DEFAULT 'idle',
+			model_ref TEXT NOT NULL DEFAULT '',
+			approval_policy TEXT NOT NULL DEFAULT 'ask',
+			worktree_path TEXT NOT NULL DEFAULT '',
+			last_seq INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL,
+			archived INTEGER NOT NULL DEFAULT 0,
+			meta_json TEXT NOT NULL DEFAULT '{}'
+		);`,
+		`CREATE TABLE IF NOT EXISTS events (
+			session_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			event_id TEXT NOT NULL UNIQUE,
+			turn_id TEXT NOT NULL DEFAULT '',
+			item_id TEXT NOT NULL DEFAULT '',
+			ts_ms INTEGER NOT NULL,
+			type TEXT NOT NULL,
+			payload_json TEXT NOT NULL,
+			PRIMARY KEY (session_id, seq)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts_ms);`,
+		`CREATE TABLE IF NOT EXISTS pending_approvals (
+			approval_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			turn_id TEXT NOT NULL DEFAULT '',
+			rpc_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			risk_level TEXT NOT NULL,
+			risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+			command TEXT NOT NULL DEFAULT '',
+			diff_preview TEXT NOT NULL DEFAULT '',
+			blast_radius_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',
+			decision TEXT NOT NULL DEFAULT '',
+			resolved_by TEXT NOT NULL DEFAULT '',
+			expires_at INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			resolved_at INTEGER NOT NULL DEFAULT 0
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_approvals_session_status ON pending_approvals(session_id, status);`,
+		`CREATE TABLE IF NOT EXISTS client_dedup (
+			client_msg_id TEXT PRIMARY KEY,
+			response_json TEXT NOT NULL DEFAULT '{}',
+			created_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_dedup_created ON client_dedup(created_at);`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// DB exposes the underlying *sql.DB (so internal/auth can share the same WAL SQLite file).
+func (s *Store) DB() *sql.DB { return s.db }
+
+// Close closes the SQLite connection.
+func (s *Store) Close() error { return s.db.Close() }
+
+// BackupTo executes SQLite VACUUM INTO for hot atomic snapshots prior to upgrades.
+func (s *Store) BackupTo(destPath string) error {
+	_ = os.Remove(destPath)
+	_, err := s.db.Exec(`VACUUM INTO ?`, destPath)
+	return err
+}
+
+// CreateSession inserts a new session row.
+func (s *Store) CreateSession(sess Session) (*Session, error) {
+	now := time.Now().UnixMilli()
+	if sess.SessionID == "" {
+		sess.SessionID = "ses_" + newEventUUID()
+	}
+	if sess.State == "" {
+		sess.State = SessionStateIdle
+	}
+	if sess.ApprovalPolicy == "" {
+		sess.ApprovalPolicy = "ask"
+	}
+	if sess.EngineID == "" {
+		sess.EngineID = "codex-appserver"
+	}
+	if sess.MetaJSON == "" {
+		sess.MetaJSON = "{}"
+	}
+	if sess.CreatedAt == 0 {
+		sess.CreatedAt = now
+	}
+	sess.UpdatedAt = now
+
+	_, err := s.db.Exec(`
+		INSERT INTO sessions (session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.SessionID, sess.WorkspaceID, sess.Title, sess.EngineID, sess.ThreadID, sess.State,
+		sess.ModelRef, sess.ApprovalPolicy, sess.WorktreePath, sess.LastSeq,
+		sess.CreatedAt, sess.UpdatedAt, boolToInt(sess.Archived), sess.MetaJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &sess, nil
+}
+
+// GetSession retrieves a session by ID.
+func (s *Store) GetSession(sessionID string) (*Session, error) {
+	var sess Session
+	var archived int
+	err := s.db.QueryRow(`
+		SELECT session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json
+		FROM sessions WHERE session_id = ?`, sessionID,
+	).Scan(&sess.SessionID, &sess.WorkspaceID, &sess.Title, &sess.EngineID, &sess.ThreadID,
+		&sess.State, &sess.ModelRef, &sess.ApprovalPolicy, &sess.WorktreePath,
+		&sess.LastSeq, &sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrSessionNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sess.Archived = archived != 0
+	return &sess, nil
+}
+
+// ListSessions returns sessions ordered by updated_at descending.
+func (s *Store) ListSessions(includeArchived bool) ([]Session, error) {
+	q := `SELECT session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json FROM sessions`
+	if !includeArchived {
+		q += ` WHERE archived = 0`
+	}
+	q += ` ORDER BY updated_at DESC`
+
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Session{}
+	for rows.Next() {
+		var sess Session
+		var archived int
+		if err := rows.Scan(&sess.SessionID, &sess.WorkspaceID, &sess.Title, &sess.EngineID, &sess.ThreadID,
+			&sess.State, &sess.ModelRef, &sess.ApprovalPolicy, &sess.WorktreePath,
+			&sess.LastSeq, &sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON); err != nil {
+			return nil, err
+		}
+		sess.Archived = archived != 0
+		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// UpdateSessionState updates the state (and optionally thread_id / title) of a session.
+func (s *Store) UpdateSessionState(sessionID, state, threadID string) error {
+	now := time.Now().UnixMilli()
+	if threadID != "" {
+		_, err := s.db.Exec(`UPDATE sessions SET state = ?, thread_id = ?, updated_at = ? WHERE session_id = ?`, state, threadID, now, sessionID)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE sessions SET state = ?, updated_at = ? WHERE session_id = ?`, state, now, sessionID)
+	return err
+}
+
+// ArchiveSession marks a session archived.
+func (s *Store) ArchiveSession(sessionID string) error {
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`UPDATE sessions SET archived = 1, state = ?, updated_at = ? WHERE session_id = ?`, SessionStateArchived, now, sessionID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// AppendEvent persists an event with strictly monotonic per-session seq, offloading >256KB payloads to blobs/.
+func (s *Store) AppendEvent(sessionID, turnID, itemID, eventType string, payload any) (EventEnvelope, error) {
+	var rawPayload []byte
+	var err error
+	switch v := payload.(type) {
+	case nil:
+		rawPayload = []byte("{}")
+	case json.RawMessage:
+		rawPayload = v
+	case []byte:
+		rawPayload = v
+	default:
+		rawPayload, err = json.Marshal(v)
+		if err != nil {
+			return EventEnvelope{}, fmt.Errorf("marshal event payload: %w", err)
+		}
+	}
+	if len(rawPayload) == 0 {
+		rawPayload = []byte("{}")
+	}
+
+	if len(rawPayload) > BlobOffloadThresholdBytes && s.blobsDir != "" {
+		offloaded, err := s.offloadBlob(rawPayload)
+		if err != nil {
+			return EventEnvelope{}, fmt.Errorf("offload large payload blob: %w", err)
+		}
+		rawPayload = offloaded
+	}
+
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return EventEnvelope{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var maxSeq sql.NullInt64
+	if err := tx.QueryRow(`SELECT MAX(seq) FROM events WHERE session_id = ?`, sessionID).Scan(&maxSeq); err != nil {
+		return EventEnvelope{}, err
+	}
+	nextSeq := int64(1)
+	if maxSeq.Valid {
+		nextSeq = maxSeq.Int64 + 1
+	}
+
+	nowMs := time.Now().UnixMilli()
+	env := EventEnvelope{
+		Proto:     ProtocolVersion,
+		EventID:   "evt_" + newEventUUID(),
+		NodeID:    s.nodeID,
+		SessionID: sessionID,
+		TurnID:    turnID,
+		ItemID:    itemID,
+		Seq:       nextSeq,
+		TSMs:      nowMs,
+		Type:      eventType,
+		Payload:   json.RawMessage(rawPayload),
+	}
+
+	if _, err := tx.Exec(`
+		INSERT INTO events (session_id, seq, event_id, turn_id, item_id, ts_ms, type, payload_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		env.SessionID, env.Seq, env.EventID, env.TurnID, env.ItemID, env.TSMs, env.Type, string(env.Payload),
+	); err != nil {
+		return EventEnvelope{}, err
+	}
+
+	_, _ = tx.Exec(`UPDATE sessions SET last_seq = ?, updated_at = ? WHERE session_id = ?`, env.Seq, nowMs, sessionID)
+
+	if err := tx.Commit(); err != nil {
+		return EventEnvelope{}, err
+	}
+	return env, nil
+}
+
+// EventBounds returns (minSeq, maxSeq, count) currently stored for sessionID.
+func (s *Store) EventBounds(sessionID string) (minSeq, maxSeq, count int64, err error) {
+	var minN, maxN sql.NullInt64
+	err = s.db.QueryRow(`SELECT MIN(seq), MAX(seq), COUNT(*) FROM events WHERE session_id = ?`, sessionID).Scan(&minN, &maxN, &count)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if minN.Valid {
+		minSeq = minN.Int64
+	}
+	if maxN.Valid {
+		maxSeq = maxN.Int64
+	}
+	return minSeq, maxSeq, count, nil
+}
+
+// ListEventsAfter returns events with seq > afterSeq in strictly ascending seq order.
+func (s *Store) ListEventsAfter(sessionID string, afterSeq int64, limit int) ([]EventEnvelope, error) {
+	if limit <= 0 {
+		limit = 2000
+	}
+	rows, err := s.db.Query(`
+		SELECT session_id, seq, event_id, turn_id, item_id, ts_ms, type, payload_json
+		FROM events
+		WHERE session_id = ? AND seq > ?
+		ORDER BY seq ASC
+		LIMIT ?`, sessionID, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []EventEnvelope{}
+	for rows.Next() {
+		var env EventEnvelope
+		var payloadStr string
+		if err := rows.Scan(&env.SessionID, &env.Seq, &env.EventID, &env.TurnID, &env.ItemID, &env.TSMs, &env.Type, &payloadStr); err != nil {
+			return nil, err
+		}
+		env.Proto = ProtocolVersion
+		env.NodeID = s.nodeID
+		env.Payload = json.RawMessage(payloadStr)
+		out = append(out, env)
+	}
+	return out, rows.Err()
+}
+
+// ListRecentEvents returns up to limit most recent events for snapshot building, ordered ascending by seq.
+func (s *Store) ListRecentEvents(sessionID string, limit int) ([]EventEnvelope, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`
+		SELECT session_id, seq, event_id, turn_id, item_id, ts_ms, type, payload_json
+		FROM (
+			SELECT session_id, seq, event_id, turn_id, item_id, ts_ms, type, payload_json
+			FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT ?
+		) ORDER BY seq ASC`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []EventEnvelope{}
+	for rows.Next() {
+		var env EventEnvelope
+		var payloadStr string
+		if err := rows.Scan(&env.SessionID, &env.Seq, &env.EventID, &env.TurnID, &env.ItemID, &env.TSMs, &env.Type, &payloadStr); err != nil {
+			return nil, err
+		}
+		env.Proto = ProtocolVersion
+		env.NodeID = s.nodeID
+		env.Payload = json.RawMessage(payloadStr)
+		out = append(out, env)
+	}
+	return out, rows.Err()
+}
+
+// SavePendingApproval persists an approval request.
+func (s *Store) SavePendingApproval(a PendingApproval) error {
+	if a.CreatedAt == 0 {
+		a.CreatedAt = time.Now().UnixMilli()
+	}
+	if a.Status == "" {
+		a.Status = "pending"
+	}
+	reasonsJSON, _ := json.Marshal(a.RiskReasons)
+	brJSON, _ := json.Marshal(a.BlastRadius)
+	_, err := s.db.Exec(`
+		INSERT INTO pending_approvals (approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(approval_id) DO UPDATE SET
+			status = excluded.status,
+			decision = excluded.decision,
+			resolved_by = excluded.resolved_by,
+			resolved_at = excluded.resolved_at`,
+		a.ApprovalID, a.SessionID, a.TurnID, a.RPCID, a.Kind, a.RiskLevel,
+		string(reasonsJSON), a.Command, a.DiffPreview, string(brJSON),
+		a.Status, a.Decision, a.ResolvedBy, a.ExpiresAt, a.CreatedAt, a.ResolvedAt,
+	)
+	return err
+}
+
+// ResolveApproval marks a pending approval resolved/expired/aborted.
+func (s *Store) ResolveApproval(approvalID, status, decision, resolvedBy string) error {
+	now := time.Now().UnixMilli()
+	res, err := s.db.Exec(`
+		UPDATE pending_approvals
+		SET status = ?, decision = ?, resolved_by = ?, resolved_at = ?
+		WHERE approval_id = ?`, status, decision, resolvedBy, now, approvalID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrApprovalNotFound
+	}
+	return nil
+}
+
+// ListPendingApprovals returns all still-pending approvals (optionally filtered by sessionID).
+func (s *Store) ListPendingApprovals(sessionID string) ([]PendingApproval, error) {
+	var rows *sql.Rows
+	var err error
+	if sessionID != "" {
+		rows, err = s.db.Query(`
+			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at
+			FROM pending_approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC`, sessionID)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at
+			FROM pending_approvals WHERE status = 'pending' ORDER BY created_at ASC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PendingApproval{}
+	for rows.Next() {
+		var a PendingApproval
+		var reasonsStr, brStr string
+		if err := rows.Scan(&a.ApprovalID, &a.SessionID, &a.TurnID, &a.RPCID, &a.Kind, &a.RiskLevel,
+			&reasonsStr, &a.Command, &a.DiffPreview, &brStr,
+			&a.Status, &a.Decision, &a.ResolvedBy, &a.ExpiresAt, &a.CreatedAt, &a.ResolvedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(reasonsStr), &a.RiskReasons)
+		var br any
+		if err := json.Unmarshal([]byte(brStr), &br); err == nil {
+			a.BlastRadius = br
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// AbortStaleApprovalsOnRestart clears any pending approvals left over from a previous daemon run.
+func (s *Store) AbortStaleApprovalsOnRestart() error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(`
+		UPDATE pending_approvals
+		SET status = 'aborted_on_restart', decision = 'decline', resolved_at = ?
+		WHERE status = 'pending'`, now)
+	return err
+}
+
+// CheckDedup checks whether client_msg_id was already processed; returns (found, cachedResponseJSON, err).
+func (s *Store) CheckDedup(clientMsgID string) (bool, json.RawMessage, error) {
+	if strings.TrimSpace(clientMsgID) == "" {
+		return false, nil, nil
+	}
+	var resp string
+	err := s.db.QueryRow(`SELECT response_json FROM client_dedup WHERE client_msg_id = ?`, clientMsgID).Scan(&resp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, err
+	}
+	return true, json.RawMessage(resp), nil
+}
+
+// RecordDedup records a processed client_msg_id and prunes expired dedup rows.
+func (s *Store) RecordDedup(clientMsgID string, response any) error {
+	if strings.TrimSpace(clientMsgID) == "" {
+		return nil
+	}
+	raw, err := json.Marshal(response)
+	if err != nil {
+		raw = []byte("{}")
+	}
+	now := time.Now().UnixMilli()
+	cutoff := now - s.dedupRetention.Milliseconds()
+	_, _ = s.db.Exec(`DELETE FROM client_dedup WHERE created_at < ?`, cutoff)
+	_, err = s.db.Exec(`
+		INSERT INTO client_dedup (client_msg_id, response_json, created_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(client_msg_id) DO UPDATE SET response_json = excluded.response_json`,
+		clientMsgID, string(raw), now)
+	return err
+}
+
+func (s *Store) offloadBlob(raw []byte) ([]byte, error) {
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	blobPath := filepath.Join(s.blobsDir, hash+".blob")
+	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
+		tmp := blobPath + ".tmp"
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, blobPath); err != nil {
+			_ = os.Remove(tmp)
+			return nil, err
+		}
+	} else {
+		now := time.Now()
+		_ = os.Chtimes(blobPath, now, now)
+	}
+
+	s.evictBlobsLRULocked()
+
+	previewLen := len(raw)
+	if previewLen > blobPreviewBytes {
+		previewLen = blobPreviewBytes
+	}
+	stub := map[string]any{
+		"_blob_ref": hash,
+		"size":      len(raw),
+		"preview":   string(raw[:previewLen]),
+	}
+	return json.Marshal(stub)
+}
+
+func (s *Store) evictBlobsLRULocked() {
+	entries, err := os.ReadDir(s.blobsDir)
+	if err != nil {
+		return
+	}
+	type blobInfo struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []blobInfo
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".blob") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		total += fi.Size()
+		files = append(files, blobInfo{
+			path:    filepath.Join(s.blobsDir, e.Name()),
+			size:    fi.Size(),
+			modTime: fi.ModTime(),
+		})
+	}
+	if total <= s.maxBlobBytes {
+		return
+	}
+	// Oldest mtime evicted first (LRU).
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	for _, f := range files {
+		if total <= s.maxBlobBytes {
+			break
+		}
+		if err := os.Remove(f.path); err == nil {
+			total -= f.size
+		}
+	}
+}
+
+// ReadBlob retrieves a previously offloaded payload blob by SHA-256 hash and touches its LRU mtime.
+func (s *Store) ReadBlob(hash string) ([]byte, error) {
+	if len(hash) != 64 {
+		return nil, ErrInvalidBlobRef
+	}
+	for _, c := range hash {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return nil, ErrInvalidBlobRef
+		}
+	}
+	if s.blobsDir == "" {
+		return nil, ErrInvalidBlobRef
+	}
+	blobPath := filepath.Join(s.blobsDir, hash+".blob")
+	data, err := os.ReadFile(blobPath)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	_ = os.Chtimes(blobPath, now, now)
+	return data, nil
+}
+
+func newEventUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

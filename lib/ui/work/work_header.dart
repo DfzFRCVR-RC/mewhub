@@ -1,0 +1,390 @@
+import 'package:flutter/material.dart';
+
+import '../../core/i18n.dart';
+import '../../work/work.dart';
+import '../theme.dart';
+import '../widgets/motion.dart';
+
+/// Visually isomorphic with [ChatHeader] for the Antigravity Work Mode stage.
+///
+/// Features left sidebar/back button, center task title + Node/Repo/Branch
+/// context capsule, and right Chat-switch (`work-header-chat-switch`),
+/// New Task (`work-header-new`), and More overflow (`work-header-more`) controls.
+class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
+  const WorkHeader({
+    super.key,
+    required this.title,
+    required this.nodeName,
+    required this.workspaceLabel,
+    required this.gitBranch,
+    required this.connectionState,
+    required this.hasSession,
+    required this.inInspector,
+    required this.onSwitchToChat,
+    required this.onNewSession,
+    required this.onMenu,
+    this.onDrawer,
+    this.onCloseInspector,
+    this.onRename,
+    this.onContextTap,
+    this.diffCount = 0,
+    this.isRunning = false,
+  });
+
+  final String title;
+  final String nodeName;
+  final String workspaceLabel;
+  final String gitBranch;
+  final WorkConnectionState connectionState;
+  final bool hasSession;
+  final bool inInspector;
+  final VoidCallback? onDrawer;
+  final VoidCallback? onCloseInspector;
+  final VoidCallback? onRename;
+  final VoidCallback? onContextTap;
+  final VoidCallback onSwitchToChat;
+  final VoidCallback onNewSession;
+  final ValueChanged<String> onMenu;
+  final int diffCount;
+  final bool isRunning;
+
+  @override
+  Size get preferredSize => const Size.fromHeight(kToolbarHeight + 4);
+
+  void _unfocusAnd(VoidCallback? callback) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    callback?.call();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final leading = inInspector || onDrawer != null;
+    final disableAnim = MewMotion.reduceMotion(context);
+
+    final dotColor = switch (connectionState) {
+      WorkConnectionState.connected => mew.success,
+      WorkConnectionState.degradedSse ||
+      WorkConnectionState.connecting ||
+      WorkConnectionState.handshaking ||
+      WorkConnectionState.syncing ||
+      WorkConnectionState.reconnecting => mew.warning,
+      WorkConnectionState.error => colors.error,
+      WorkConnectionState.disconnected => colors.outline,
+    };
+
+    final contextSummary = [
+      if (nodeName.isNotEmpty) nodeName else t('未连接节点', 'No server'),
+      if (workspaceLabel.isNotEmpty) workspaceLabel,
+      if (gitBranch.isNotEmpty) '⎇ $gitBranch',
+    ].join(' · ');
+
+    return Material(
+      color: Colors.transparent,
+      child: SafeArea(
+        bottom: false,
+        child: SizedBox(
+          height: preferredSize.height,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                if (leading) ...[
+                  _WorkHeaderActionButton(
+                    key: ValueKey(inInspector ? 'work-header-back' : 'work-header-drawer'),
+                    tooltip: inInspector ? t('返回任务时间轴', 'Back to timeline') : t('工作区侧栏', 'Workspace sidebar'),
+                    onTap: () => _unfocusAnd(inInspector ? onCloseInspector : onDrawer),
+                    child: AnimatedSwitcher(
+                      duration: disableAnim ? Duration.zero : MewMotion.fast,
+                      child: inInspector
+                          ? Icon(
+                              Icons.arrow_back_rounded,
+                              key: const ValueKey('work-back'),
+                              size: 20,
+                              color: colors.onSurface,
+                            )
+                          : Icon(
+                              Icons.menu_open_rounded,
+                              key: const ValueKey('work-drawer'),
+                              size: 20,
+                              color: colors.onSurface,
+                            ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                ],
+                Expanded(
+                  child: MediaQuery.withClampedTextScaling(
+                    maxScaleFactor: 1.25,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        InkWell(
+                          onTap: hasSession && onRename != null ? () => _unfocusAnd(onRename) : null,
+                          borderRadius: MewRadius.rXs,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                            child: Text(
+                              title.isEmpty ? t('工作区', 'Work Mode') : title,
+                              key: const ValueKey('work-title'),
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.25,
+                                height: 1.25,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                              maxLines: 1,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Material(
+                          color: mew.glassSurface.withValues(alpha: dark ? 0.82 : 0.90),
+                          shape: StadiumBorder(
+                            side: BorderSide(color: mew.cardBorder.withValues(alpha: 0.82), width: 0.75),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: const ValueKey('work-header-context'),
+                            onTap: onContextTap == null ? null : () => _unfocusAnd(onContextTap),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(9, 3, 6, 3),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 6.5,
+                                    height: 6.5,
+                                    decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Flexible(
+                                    child: Text(
+                                      contextSummary,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w500,
+                                        height: 1.25,
+                                        color: colors.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 2),
+                                  Icon(
+                                    Icons.keyboard_arrow_down_rounded,
+                                    size: 13,
+                                    color: colors.onSurfaceVariant.withValues(alpha: 0.8),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                _WorkHeaderActionButton(
+                  key: const ValueKey('work-header-chat-switch'),
+                  tooltip: t('切回聊天', 'Switch to Chat'),
+                  onTap: () => _unfocusAnd(onSwitchToChat),
+                  child: Icon(Icons.chat_bubble_outline_rounded, size: 18.5, color: colors.onSurface),
+                ),
+                const SizedBox(width: 6),
+                _WorkHeaderActionButton(
+                  key: const ValueKey('work-header-new'),
+                  tooltip: t('新建工作任务', 'New work task'),
+                  onTap: () => _unfocusAnd(onNewSession),
+                  child: Icon(Icons.add_task_rounded, size: 19, color: colors.primary),
+                ),
+                const SizedBox(width: 6),
+                _WorkHeaderActionButton(
+                  key: const ValueKey('work-header-more'),
+                  tooltip: t('更多操作', 'More'),
+                  onTap: () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    _showMenu(context);
+                  },
+                  child: Icon(Icons.more_horiz_rounded, size: 20, color: colors.onSurface),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showMenu(BuildContext context) async {
+    final menu = <(String, IconData, String, bool)>[
+      (
+        'inspector',
+        inInspector ? Icons.view_stream_outlined : Icons.difference_outlined,
+        inInspector
+            ? t('返回时间轴', 'Back to timeline')
+            : (diffCount > 0 ? t('检视器（$diffCount 处变更）', 'Inspector ($diffCount diffs)') : t('打开检视器', 'Open inspector')),
+        false,
+      ),
+      ('sync', Icons.sync_rounded, t('刷新加密同步', 'Refresh encrypted sync'), false),
+      if (hasSession) ('checkpoints', Icons.history_rounded, t('回滚检查点', 'Rollback checkpoint'), false),
+      ('node_detail', Icons.dns_outlined, t('节点配置与更新', 'Node details & updates'), false),
+      if (hasSession || isRunning)
+        ('kill_switch', Icons.gpp_maybe_rounded, t('紧急急停 (Kill Switch)', 'Emergency Kill Switch'), true),
+    ];
+
+    final action = await showGeneralDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      barrierColor: Colors.transparent,
+      transitionDuration: MewMotion.duration(context, MewMotion.fast),
+      pageBuilder: (ctx, _, _) => _WorkHeaderMenu(items: menu),
+      transitionBuilder: (ctx, animation, _, child) {
+        final progress = animation.drive(CurveTween(curve: MewMotion.decelerate));
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(12, preferredSize.height + 2, 12, 12),
+            child: Align(
+              alignment: Alignment.topRight,
+              child: FadeTransition(
+                opacity: progress,
+                child: ScaleTransition(
+                  alignment: const Alignment(0.84, -1),
+                  scale: progress.drive(Tween(begin: 0.92, end: 1.0)),
+                  child: child,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+    if (context.mounted && action != null) onMenu(action);
+  }
+}
+
+class _WorkHeaderActionButton extends StatelessWidget {
+  const _WorkHeaderActionButton({super.key, required this.tooltip, required this.onTap, required this.child});
+
+  final String tooltip;
+  final VoidCallback? onTap;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+
+    return Semantics(
+      button: true,
+      enabled: onTap != null,
+      label: tooltip,
+      child: Tooltip(
+        message: tooltip,
+        child: MewPressScale(
+          onTap: onTap,
+          scale: 0.90,
+          child: Container(
+            width: 39,
+            height: 39,
+            decoration: BoxDecoration(
+              color: mew.glassSurface.withValues(alpha: dark ? 0.9 : 0.95),
+              shape: BoxShape.circle,
+              border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.85),
+              boxShadow: MewShadows.soft(context),
+            ),
+            child: Center(child: child),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _WorkHeaderMenu extends StatelessWidget {
+  const _WorkHeaderMenu({required this.items});
+
+  final List<(String, IconData, String, bool)> items;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    const radius = BorderRadius.all(Radius.circular(26));
+
+    return Semantics(
+      namesRoute: true,
+      label: MaterialLocalizations.of(context).popupMenuLabel,
+      child: Container(
+        key: const ValueKey('work-menu'),
+        width: 96 + MediaQuery.textScalerOf(context).scale(136),
+        decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
+        child: Material(
+          color: mew.elevatedSurface,
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(7),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (final (action, icon, label, destructive) in items) ...[
+                  if (destructive)
+                    Divider(height: 9, indent: 10, endIndent: 10, color: mew.cardBorder.withValues(alpha: 0.8)),
+                  InkWell(
+                    borderRadius: MewRadius.rSm,
+                    onTap: () => Navigator.pop(context, action),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 42),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 30,
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: (destructive ? colors.error : colors.primary).withValues(alpha: 0.11),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(icon, size: 16.5, color: destructive ? colors.error : colors.primary),
+                            ),
+                            const SizedBox(width: 11),
+                            Expanded(
+                              child: Text(
+                                label,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontSize: 13.5,
+                                  color: destructive ? colors.error : colors.onSurface,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

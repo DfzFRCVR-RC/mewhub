@@ -1,0 +1,346 @@
+package vault
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestEnvelopeSealOpenAndTamper(t *testing.T) {
+	nodePriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen node x25519: %v", err)
+	}
+	devPub, devPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen dev ed25519: %v", err)
+	}
+
+	plaintext := []byte(`{"keys":["sk-live-super-secret-9999"],"note":"hello mewhub"}`)
+	aad := "node-1:sync:v1"
+	env, err := SealEnvelope(plaintext, aad, "dev-ios-1", nodePriv.PublicKey(), devPriv)
+	if err != nil {
+		t.Fatalf("SealEnvelope: %v", err)
+	}
+	if env.V != 1 || env.DeviceID != "dev-ios-1" || env.AAD != aad {
+		t.Fatalf("unexpected envelope metadata: %+v", env)
+	}
+
+	got, err := OpenEnvelope(env, nodePriv, devPub)
+	if err != nil {
+		t.Fatalf("OpenEnvelope: %v", err)
+	}
+	if !bytes.Equal(got, plaintext) {
+		t.Fatalf("plaintext mismatch: got %q, want %q", got, plaintext)
+	}
+
+	// Verify standard-padded base64 inputs also open cleanly (cross-platform tolerance).
+	reEncodeStd := func(rawURL string) string {
+		b, err := decodeBase64Flex(rawURL)
+		if err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return base64.StdEncoding.EncodeToString(b)
+	}
+	stdEnv := env
+	stdEnv.EphemeralPub = reEncodeStd(env.EphemeralPub)
+	stdEnv.Nonce = reEncodeStd(env.Nonce)
+	stdEnv.Ciphertext = reEncodeStd(env.Ciphertext)
+	// Re-sign over the std-encoded UTF-8 fields.
+	digest := envelopeSignDigest(stdEnv)
+	stdEnv.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(devPriv, digest[:]))
+	gotStd, err := OpenEnvelope(stdEnv, nodePriv, devPub)
+	if err != nil || !bytes.Equal(gotStd, plaintext) {
+		t.Fatalf("OpenEnvelope with StdEncoding failed: err=%v got=%q", err, gotStd)
+	}
+
+	// Tampered AAD must fail signature check.
+	tampered := env
+	tampered.AAD = "node-1:sync:v2"
+	if _, err := OpenEnvelope(tampered, nodePriv, devPub); err == nil {
+		t.Fatal("expected error for tampered AAD")
+	}
+
+	// Wrong device public key must fail.
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := OpenEnvelope(env, nodePriv, otherPub); err == nil {
+		t.Fatal("expected error for wrong device Ed25519 key")
+	}
+
+	// Wrong node private key must fail decryption.
+	otherNode, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	if _, err := OpenEnvelope(env, otherNode, devPub); err == nil {
+		t.Fatal("expected error for wrong node X25519 key")
+	}
+}
+
+func TestStoreMachineSealedPersistenceConflictsAndWipe(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	rawKey := "sk-prod-very-secret-key-88421"
+	p1 := ProviderEntry{
+		ID:              "openai-main",
+		Kind:            "openai",
+		Name:            "OpenAI Main",
+		BaseURL:         "https://api.openai.com/v1",
+		UseResponsesAPI: true,
+		Keys:            []string{rawKey},
+		SecretHeaders:   map[string]string{"X-Custom-Auth": "Bearer tok-secret-header-777"},
+		Models:          []ModelEntry{{ID: "gpt-5", DisplayName: "GPT-5", ContextLength: 200000}},
+	}
+	m1 := MCPEntry{
+		ID:            "github-mcp",
+		Name:          "GitHub",
+		URL:           "https://mcp.example.com/github",
+		Transport:     "streamableHttp",
+		Enabled:       true,
+		DisabledTools: []string{"delete_repo"},
+		Headers:       map[string]string{"Authorization": "Bearer ghp_supersecrettoken12345"},
+	}
+	s1 := SearchEntry{ID: "tavily", Type: "tavily", APIKey: "tvly-secret-search-5555", MaxResults: 5}
+	sk1 := SkillEntry{ID: "skill-1", Slug: "code-review", Title: "Review", Content: "Be strict."}
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	rev, err := store.ApplySnapshot([]SyncEntity{
+		{EntityID: "provider:openai-main", Kind: "provider", HLC: "2026-12-26T01:00:00Z#1", WriterDevice: "dev-a", Payload: mustJSON(p1)},
+		{EntityID: "mcp:github-mcp", Kind: "mcp", HLC: "2026-12-26T01:00:00Z#2", WriterDevice: "dev-a", Payload: mustJSON(m1)},
+		{EntityID: "search:tavily", Kind: "search", HLC: "2026-12-26T01:00:00Z#3", WriterDevice: "dev-a", Payload: mustJSON(s1)},
+		{EntityID: "skill:skill-1", Kind: "skill", HLC: "2026-12-26T01:00:00Z#4", WriterDevice: "dev-a", Payload: mustJSON(sk1)},
+	})
+	if err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	if rev != 1 {
+		t.Fatalf("expected revision 1, got %d", rev)
+	}
+
+	// Verify encrypted file on disk does NOT contain plaintext secret and has 0600 perms.
+	encBytes, err := os.ReadFile(filepath.Join(dir, vaultFileName))
+	if err != nil {
+		t.Fatalf("read encrypted vault: %v", err)
+	}
+	if bytes.Contains(encBytes, []byte(rawKey)) {
+		t.Fatal("plaintext secret leaked into secrets.vault.enc")
+	}
+	vmkInfo, err := os.Stat(filepath.Join(dir, vmkFileName))
+	if err != nil {
+		t.Fatalf("stat vmk: %v", err)
+	}
+	if vmkInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected VMK mode 0600, got %o", vmkInfo.Mode().Perm())
+	}
+
+	// Re-open store from disk and verify reload.
+	reloaded, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	sum := reloaded.Summary()
+	if sum.ProviderCount != 1 || sum.MCPCount != 1 || sum.SearchCount != 1 || sum.SkillCount != 1 {
+		t.Fatalf("unexpected reloaded summary: %+v", sum)
+	}
+	gotP, ok := reloaded.GetProvider("openai-main")
+	if !ok || len(gotP.Keys) != 1 || gotP.Keys[0] != rawKey {
+		t.Fatalf("unexpected reloaded provider: %+v ok=%v", gotP, ok)
+	}
+
+	// AllActiveSecrets must collect all secrets + stripped Bearer values.
+	secrets := reloaded.AllActiveSecrets()
+	joined := strings.Join(secrets, "\n")
+	for _, mustContain := range []string{rawKey, "tok-secret-header-777", "ghp_supersecrettoken12345", "tvly-secret-search-5555"} {
+		if !strings.Contains(joined, mustContain) {
+			t.Fatalf("AllActiveSecrets missing %q; got %v", mustContain, secrets)
+		}
+	}
+
+	// Multi-device conflict detection on stale BaseHash from dev-b.
+	p1Conflict := p1
+	p1Conflict.Keys = []string{"sk-prod-conflict-key-99999"}
+	_, conflicts, err := reloaded.ApplyDelta([]SyncEntity{
+		{
+			EntityID:     "provider:openai-main",
+			Kind:         "provider",
+			HLC:          "2026-12-26T02:00:00Z#1",
+			BaseHash:     "stale-base-hash",
+			WriterDevice: "dev-b",
+			Payload:      mustJSON(p1Conflict),
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyDelta conflict: %v", err)
+	}
+	if len(conflicts) != 1 {
+		t.Fatalf("expected 1 conflict, got %d", len(conflicts))
+	}
+	if strings.Contains(conflicts[0].ExistingMask, rawKey) || strings.Contains(conflicts[0].IncomingMask, "sk-prod-conflict-key-99999") {
+		t.Fatalf("conflict mask leaked raw secret: %+v", conflicts[0])
+	}
+	if err := reloaded.ResolveConflict("provider:openai-main", "keep_incoming"); err != nil {
+		t.Fatalf("ResolveConflict: %v", err)
+	}
+	gotP2, _ := reloaded.GetProvider("openai-main")
+	if gotP2.Keys[0] != "sk-prod-conflict-key-99999" {
+		t.Fatalf("expected incoming key after resolution, got %v", gotP2.Keys)
+	}
+
+	// Revoke one entity.
+	if err := reloaded.RevokeEntities([]string{"mcp:github-mcp"}); err != nil {
+		t.Fatalf("RevokeEntities: %v", err)
+	}
+	if _, ok := reloaded.GetMCP("github-mcp"); ok {
+		t.Fatal("expected github-mcp to be revoked")
+	}
+
+	// Signed wipe clears memory and removes disk files.
+	nodePub, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	receipt, err := reloaded.Wipe(nodePriv)
+	if err != nil {
+		t.Fatalf("Wipe: %v", err)
+	}
+	if receipt.EntitiesCleared != 3 || receipt.Sig == "" {
+		t.Fatalf("unexpected wipe receipt: %+v", receipt)
+	}
+	sigBytes, err := decodeBase64Flex(receipt.Sig)
+	if err != nil {
+		t.Fatalf("decode wipe sig: %v", err)
+	}
+	msg := "mewhub-wipe-v1:" + string(mustFormatWipeMsg(receipt))
+	if !ed25519.Verify(nodePub, []byte(msg), sigBytes) {
+		t.Fatal("wipe receipt signature verification failed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, vaultFileName)); !os.IsNotExist(err) {
+		t.Fatal("expected secrets.vault.enc to be removed after wipe")
+	}
+}
+
+func mustFormatWipeMsg(r WipeReceipt) []byte {
+	b, _ := json.Marshal(r.WipedAt)
+	c, _ := json.Marshal(r.EntitiesCleared)
+	return []byte(string(b) + ":" + string(c) + ":" + r.Mode)
+}
+
+func TestStoreRAMOnlyZeroDisk(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore ram_only: %v", err)
+	}
+	payload, _ := json.Marshal(ProviderEntry{ID: "p1", Kind: "openai", Name: "P1", BaseURL: "https://example.com", Keys: []string{"sk-ram-only-123456"}})
+	if _, err := store.ApplySnapshot([]SyncEntity{{EntityID: "p1", Kind: "provider", Payload: payload}}); err != nil {
+		t.Fatalf("ApplySnapshot ram_only: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("ram_only mode wrote files to disk: %v", entries)
+	}
+}
+
+func TestTokenManagerBudgetAndRevocation(t *testing.T) {
+	tm := NewTokenManager()
+	tok, err := tm.Mint(TokenScope{
+		SessionID:        "sess-1",
+		WorkspaceID:      "ws-1",
+		AllowedProviders: []string{"openai-main"},
+		Budget: BudgetPolicy{
+			MaxTurnTokens: 1000,
+			MaxTurnUSD:    0.50,
+			MaxDailyUSD:   1.00,
+		},
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	if !strings.HasPrefix(tok, "mht_v1.sess-1.") {
+		t.Fatalf("unexpected token format: %q", tok)
+	}
+	scope, ok := tm.Validate(tok)
+	if !ok || scope.SessionID != "sess-1" {
+		t.Fatalf("Validate failed: ok=%v scope=%+v", ok, scope)
+	}
+
+	if err := tm.RecordUsage("sess-1", 400, 100, 200, 0.30); err != nil {
+		t.Fatalf("expected within budget, got %v", err)
+	}
+	if err := tm.RecordUsage("sess-1", 100, 0, 100, 0.30); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded on turn USD, got %v", err)
+	}
+
+	// TopUpTurnUSD raises turn budget so CheckBudget passes again.
+	tm.TopUpTurnUSD("sess-1", 0.50)
+	if err := tm.CheckBudget("sess-1"); err != nil {
+		t.Fatalf("expected CheckBudget to pass after TopUpTurnUSD, got %v", err)
+	}
+	snap := tm.UsageOf("sess-1")
+	if snap.TotalTokens != 800 || snap.ExtraTurnUSD != 0.50 {
+		t.Fatalf("unexpected usage snapshot: %+v", snap)
+	}
+
+	tm.RevokeSession("sess-1")
+	if _, ok := tm.Validate(tok); ok {
+		t.Fatal("expected revoked token to fail validation")
+	}
+}
+
+func TestScrubberVariantsAndCrossChunkSplitting(t *testing.T) {
+	secret := "sk-live/abc+123&xyz=987654"
+	sc := NewScrubber([]string{secret})
+
+	b64 := base64.StdEncoding.EncodeToString([]byte(secret))
+	urlEsc := url.QueryEscape(secret)
+	jsonEsc := strings.ReplaceAll(secret, "/", `\/`)
+
+	payload := "raw=" + secret + " b64=" + b64 + " url=" + urlEsc + " json=" + jsonEsc + " end"
+
+	// Test stateless ScrubBytes.
+	cleaned := string(sc.ScrubBytes([]byte(payload)))
+	for _, needle := range []string{secret, b64, urlEsc, jsonEsc} {
+		if strings.Contains(cleaned, needle) {
+			t.Fatalf("ScrubBytes leaked variant %q in %q", needle, cleaned)
+		}
+	}
+
+	// Test streaming 1-byte-at-a-time chunking (worst-case split boundary).
+	var out bytes.Buffer
+	for i := 0; i < len(payload); i++ {
+		if part := sc.ScrubChunk([]byte{payload[i]}); len(part) > 0 {
+			out.Write(part)
+		}
+	}
+	if tail := sc.Flush(); len(tail) > 0 {
+		out.Write(tail)
+	}
+	streamed := out.String()
+	for _, needle := range []string{secret, b64, urlEsc, jsonEsc} {
+		if strings.Contains(streamed, needle) {
+			t.Fatalf("streaming ScrubChunk leaked variant %q in %q", needle, streamed)
+		}
+	}
+	if !strings.HasPrefix(streamed, "raw=[REDACTED]") || !strings.HasSuffix(streamed, " end") {
+		t.Fatalf("unexpected streamed output: %q", streamed)
+	}
+}

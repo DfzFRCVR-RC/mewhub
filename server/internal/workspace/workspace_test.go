@@ -1,0 +1,277 @@
+package workspace
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func TestResolveBeneathBlocksEscapeAndSymlinks(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("top-secret"), 0o600)
+
+	// Create symlink inside workspace pointing outside.
+	linkPath := filepath.Join(ws, "escape-link")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := ResolveBeneath(ws, "../etc/passwd"); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("expected ErrPathEscape for .. traversal, got %v", err)
+	}
+	if _, err := ResolveBeneath(ws, "escape-link/secret.txt"); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("expected ErrPathEscape for symlink escape, got %v", err)
+	}
+	if _, err := ResolveBeneath(ws, "escape-link/new-file.txt"); !errors.Is(err, ErrPathEscape) {
+		t.Fatalf("expected ErrPathEscape for non-existent target under escaping symlink, got %v", err)
+	}
+
+	// Legitimate nested new file path succeeds.
+	okPath, err := ResolveBeneath(ws, "src/app/main.go")
+	if err != nil {
+		t.Fatalf("expected valid nested path, got %v", err)
+	}
+	if !strings.HasSuffix(okPath, filepath.Join("src", "app", "main.go")) {
+		t.Fatalf("unexpected resolved path: %s", okPath)
+	}
+
+	// Protected .git write must be rejected.
+	if _, err := WriteFileOptimistic(ws, ".git/config", []byte("evil"), ""); !errors.Is(err, ErrProtectedPath) {
+		t.Fatalf("expected ErrProtectedPath for .git/config, got %v", err)
+	}
+}
+
+func TestOptimisticWriteRangeReadAndChunkUpload(t *testing.T) {
+	ws := t.TempDir()
+	staging := t.TempDir()
+
+	etag1, err := WriteFileOptimistic(ws, "notes.txt", []byte("hello world"), "")
+	if err != nil {
+		t.Fatalf("WriteFileOptimistic: %v", err)
+	}
+	// Wrong ETag fails with ErrConflict.
+	if _, err := WriteFileOptimistic(ws, "notes.txt", []byte("overwrite"), "bad-etag"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict, got %v", err)
+	}
+	// Matching ETag succeeds.
+	etag2, err := WriteFileOptimistic(ws, "notes.txt", []byte("0123456789abcdef"), etag1)
+	if err != nil || etag2 == etag1 {
+		t.Fatalf("expected updated etag, got %s err=%v", etag2, err)
+	}
+
+	// Range read bytes [4..9] -> "456789".
+	rr, err := ReadFileRange(ws, "notes.txt", 4, 9)
+	if err != nil {
+		t.Fatalf("ReadFileRange: %v", err)
+	}
+	if string(rr.Data) != "456789" || rr.ETag != etag2 || !rr.Truncated {
+		t.Fatalf("unexpected range result: data=%q truncated=%v", string(rr.Data), rr.Truncated)
+	}
+
+	// Chunked upload with SHA-256 verification.
+	fullPayload := []byte("chunk-one-and-chunk-two")
+	sum := sha256.Sum256(fullPayload)
+	wantSHA := hex.EncodeToString(sum[:])
+
+	if _, err := UploadChunk(ws, staging, "uploads/data.bin", "up1", 0, fullPayload[:10], false, ""); err != nil {
+		t.Fatalf("UploadChunk 1: %v", err)
+	}
+	res, err := UploadChunk(ws, staging, "uploads/data.bin", "up1", 10, fullPayload[10:], true, wantSHA)
+	if err != nil || !res.Complete || res.SHA256 != wantSHA {
+		t.Fatalf("UploadChunk final: res=%+v err=%v", res, err)
+	}
+	got, err := os.ReadFile(filepath.Join(ws, "uploads", "data.bin"))
+	if err != nil || string(got) != string(fullPayload) {
+		t.Fatalf("uploaded content mismatch: %q err=%v", string(got), err)
+	}
+}
+
+func TestShadowGitSnapshotZeroHistoryPollutionAndRollback(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+
+	git("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "app.txt"), []byte("line1\nline2\nline3\n"), 0o644)
+	git("add", "app.txt")
+	git("commit", "-m", "initial commit")
+
+	headBefore := strings.TrimSpace(git("rev-parse", "HEAD"))
+
+	// Make a pre-turn dirty edit + untracked file (simulating user's work before agent runs).
+	_ = os.WriteFile(filepath.Join(repo, "app.txt"), []byte("line1\nuser-edit\nline3\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "keep-me.txt"), []byte("user untracked"), 0o644)
+	// Stage nothing — verify .git/index remains unstaged after shadow checkpoint!
+	stagedBefore := strings.TrimSpace(git("diff", "--cached", "--name-only"))
+
+	cp, err := CreateShadowCheckpoint(ctx, repo, "trn_001")
+	if err != nil {
+		t.Fatalf("CreateShadowCheckpoint: %v", err)
+	}
+	if cp.RefName != ShadowRefPrefix+"trn_001" || cp.TreeOID == "" {
+		t.Fatalf("unexpected checkpoint: %+v", cp)
+	}
+
+	// Verify ZERO pollution to HEAD commit history and real .git/index!
+	if headAfter := strings.TrimSpace(git("rev-parse", "HEAD")); headAfter != headBefore {
+		t.Fatalf("HEAD changed! before=%s after=%s", headBefore, headAfter)
+	}
+	if stagedAfter := strings.TrimSpace(git("diff", "--cached", "--name-only")); stagedAfter != stagedBefore {
+		t.Fatalf("real staging index was polluted! before=%q after=%q", stagedBefore, stagedAfter)
+	}
+	if logCnt := len(strings.Split(strings.TrimSpace(git("log", "--oneline")), "\n")); logCnt != 1 {
+		t.Fatalf("expected exactly 1 commit in real history, got %d", logCnt)
+	}
+
+	// Simulate an agent wrecking app.txt and creating garbage.txt.
+	_ = os.WriteFile(filepath.Join(repo, "app.txt"), []byte("BROKEN BY AGENT\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "garbage.txt"), []byte("temp junk"), 0o644)
+
+	// One-click rollback to shadow checkpoint restores exact pre-turn state!
+	if err := RollbackShadowCheckpoint(ctx, repo, "trn_001"); err != nil {
+		t.Fatalf("RollbackShadowCheckpoint: %v", err)
+	}
+	gotApp, _ := os.ReadFile(filepath.Join(repo, "app.txt"))
+	if string(gotApp) != "line1\nuser-edit\nline3\n" {
+		t.Fatalf("app.txt not restored: %q", string(gotApp))
+	}
+	gotKeep, _ := os.ReadFile(filepath.Join(repo, "keep-me.txt"))
+	if string(gotKeep) != "user untracked" {
+		t.Fatalf("keep-me.txt not preserved: %q", string(gotKeep))
+	}
+	if _, err := os.Stat(filepath.Join(repo, "garbage.txt")); !os.IsNotExist(err) {
+		t.Fatalf("garbage.txt should have been removed on rollback")
+	}
+
+	// Also verify GitDiff and RevertHunk work cleanly.
+	diffRes, err := GitDiff(ctx, repo, "app.txt")
+	if err != nil || len(diffRes.Files) != 1 || len(diffRes.Files[0].Hunks) != 1 {
+		t.Fatalf("unexpected GitDiff: %+v err=%v", diffRes, err)
+	}
+	if err := RevertHunk(ctx, repo, "app.txt", 0); err != nil {
+		t.Fatalf("RevertHunk: %v", err)
+	}
+	gotReverted, _ := os.ReadFile(filepath.Join(repo, "app.txt"))
+	if string(gotReverted) != "line1\nline2\nline3\n" {
+		t.Fatalf("hunk revert failed, got: %q", string(gotReverted))
+	}
+}
+
+func TestPreviewProxyStripsAuthBlocksReservedAndUpgradesWS(t *testing.T) {
+	// Start a mock local dev server supporting both HTTP and WebSocket (HMR).
+	var sawAuthHeader, sawDPoP, sawPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuthHeader = r.Header.Get("Authorization")
+		sawDPoP = r.Header.Get("X-MewHub-DPoP")
+		sawPath = r.URL.Path
+
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			c, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer c.CloseNow()
+			typ, msg, err := c.Read(r.Context())
+			if err == nil {
+				_ = c.Write(r.Context(), typ, append([]byte("hmr:"), msg...))
+			}
+			_ = c.Close(websocket.StatusNormalClosure, "ok")
+			return
+		}
+		_, _ = io.WriteString(w, "dev-server-ok")
+	}))
+	defer upstream.Close()
+
+	_, portStr, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	var upPort int
+	for _, c := range portStr {
+		upPort = upPort*10 + int(c-'0')
+	}
+
+	pm := NewPreviewManager(8443, 41901)
+	if _, err := pm.Register("ws1", 8443, "daemon", time.Minute); !errors.Is(err, ErrPortForbidden) {
+		t.Fatalf("expected daemon port 8443 forbidden, got %v", err)
+	}
+	if _, err := pm.Register("ws1", 41901, "vault", time.Minute); !errors.Is(err, ErrPortForbidden) {
+		t.Fatalf("expected vault port 41901 forbidden, got %v", err)
+	}
+	if _, err := pm.Register("ws1", 80, "priv", time.Minute); !errors.Is(err, ErrPortForbidden) {
+		t.Fatalf("expected privileged port 80 forbidden, got %v", err)
+	}
+
+	entry, err := pm.Register("ws1", upPort, "vite", time.Minute)
+	if err != nil {
+		t.Fatalf("Register preview: %v", err)
+	}
+
+	proxySrv := httptest.NewServer(pm)
+	defer proxySrv.Close()
+
+	// HTTP request with Daemon auth headers -> headers MUST be stripped before reaching upstream!
+	req, _ := http.NewRequest(http.MethodGet, proxySrv.URL+entry.PreviewPath+"index.html", nil)
+	req.Header.Set("Authorization", "Bearer secret-daemon-token")
+	req.Header.Set("X-MewHub-DPoP", "secret-dpop")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("HTTP preview request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "dev-server-ok" {
+		t.Fatalf("unexpected preview response: %d %q", resp.StatusCode, string(body))
+	}
+	if sawAuthHeader != "" || sawDPoP != "" {
+		t.Fatalf("daemon auth headers leaked to preview upstream! auth=%q dpop=%q", sawAuthHeader, sawDPoP)
+	}
+	if sawPath != "/index.html" {
+		t.Fatalf("unexpected rewritten path: %q", sawPath)
+	}
+
+	// WebSocket Upgrade through /p/{token}/__vite_hmr must succeed.
+	wsURL := "ws" + strings.TrimPrefix(proxySrv.URL, "http") + entry.PreviewPath + "__vite_hmr"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("WebSocket HMR dial through preview proxy failed: %v", err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(ctx, websocket.MessageText, []byte("ping")); err != nil {
+		t.Fatalf("ws write: %v", err)
+	}
+	_, reply, err := conn.Read(ctx)
+	if err != nil || string(reply) != "hmr:ping" {
+		t.Fatalf("ws HMR reply mismatch: %q err=%v", string(reply), err)
+	}
+}

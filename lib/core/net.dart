@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
@@ -87,46 +88,63 @@ class Net {
       ..connectionTimeout = NetConfig.connectTimeout
       ..idleTimeout = const Duration(seconds: 30);
     if (proxyUrl.isNotEmpty) {
-      final endpoint = ProxyEndpoint.parse(proxyUrl);
-      if (endpoint.protocol == ProxyProtocol.http) {
-        hc.findProxy = (_) => 'PROXY ${endpoint.node}';
-        if (endpoint.hasCredentials) {
-          hc.authenticateProxy = (host, port, scheme, realm) async {
-            if (host != endpoint.host || port != endpoint.port || scheme.toLowerCase() != 'basic') return false;
-            hc.addProxyCredentials(
-              host,
-              port,
-              realm ?? '',
-              HttpClientBasicCredentials(endpoint.username, endpoint.password),
-            );
-            return true;
-          };
-        }
-      } else {
-        hc.findProxy = (_) => 'DIRECT';
-        hc.connectionFactory = (uri, _, _) async {
-          final socket = await Socket.connect(endpoint.host, endpoint.port, timeout: NetConfig.connectTimeout);
-          try {
-            final reader = _SocketReader(socket);
-            await _socks5Connect(reader, socket, endpoint, uri.host, uri.port).timeout(NetConfig.connectTimeout);
-            if (uri.scheme == 'https') {
-              reader.pause();
-              // SecureSocket.secure takes ownership of this socket while upgrading it to TLS.
-              // ignore: close_sinks
-              final secure = await SecureSocket.secure(socket, host: uri.host).timeout(NetConfig.connectTimeout);
-              return ConnectionTask.fromSocket<Socket>(Future<Socket>.value(secure), socket.destroy);
-            }
-            final wrapped = _SocksSocket(socket, reader);
-            reader.forwardTo(wrapped.incoming);
-            return ConnectionTask.fromSocket<Socket>(Future<Socket>.value(wrapped), wrapped.destroy);
-          } catch (_) {
-            socket.destroy();
-            rethrow;
-          }
-        };
-      }
+      _applyProxy(hc, proxyUrl, timeout: NetConfig.connectTimeout);
     }
     return IOClient(hc);
+  }
+
+  static void _applyProxy(
+    HttpClient hc,
+    String proxyUrl, {
+    SecurityContext? securityContext,
+    bool Function(X509Certificate cert, String host, int port)? badCertificateCallback,
+    required Duration timeout,
+  }) {
+    final endpoint = ProxyEndpoint.parse(proxyUrl);
+    if (endpoint.protocol == ProxyProtocol.http) {
+      hc.findProxy = (_) => 'PROXY ${endpoint.node}';
+      if (endpoint.hasCredentials) {
+        hc.authenticateProxy = (host, port, scheme, realm) async {
+          if (host != endpoint.host || port != endpoint.port || scheme.toLowerCase() != 'basic') return false;
+          hc.addProxyCredentials(
+            host,
+            port,
+            realm ?? '',
+            HttpClientBasicCredentials(endpoint.username, endpoint.password),
+          );
+          return true;
+        };
+      }
+      return;
+    }
+    hc.findProxy = (_) => 'DIRECT';
+    hc.connectionFactory = (uri, _, _) async {
+      final socket = await Socket.connect(endpoint.host, endpoint.port, timeout: timeout);
+      try {
+        final reader = _SocketReader(socket);
+        await _socks5Connect(reader, socket, endpoint, uri.host, uri.port).timeout(timeout);
+        if (uri.scheme == 'https' || uri.scheme == 'wss') {
+          reader.pause();
+          // SecureSocket.secure takes ownership of this socket while upgrading it to TLS.
+          // ignore: close_sinks
+          final secure = await SecureSocket.secure(
+            socket,
+            host: uri.host,
+            context: securityContext,
+            onBadCertificate: badCertificateCallback == null
+                ? null
+                : (cert) => badCertificateCallback(cert, uri.host, uri.port),
+          ).timeout(timeout);
+          return ConnectionTask.fromSocket<Socket>(Future<Socket>.value(secure), socket.destroy);
+        }
+        final wrapped = _SocksSocket(socket, reader);
+        reader.forwardTo(wrapped.incoming);
+        return ConnectionTask.fromSocket<Socket>(Future<Socket>.value(wrapped), wrapped.destroy);
+      } catch (_) {
+        socket.destroy();
+        rethrow;
+      }
+    };
   }
 
   static Map<String, String> _withUa(Map<String, String> h) {
@@ -547,4 +565,191 @@ String extractErrorMessage(String body, String? fallback) {
   final trimmed = body.trim();
   if (trimmed.isEmpty) return fallback ?? 'Request failed';
   return trimmed.length > 500 ? '${trimmed.substring(0, 500)}...' : trimmed;
+}
+
+// ------------------------------------------------------------ Work TLS / SPKI
+
+/// Normalizes an SPKI SHA-256 pin to unpadded base64url (stripping optional
+/// `sha256/` or `sha256:` prefixes and padding).
+String normalizeSpkiPin(String pin) {
+  var value = pin.trim();
+  final lower = value.toLowerCase();
+  if (lower.startsWith('sha256/') || lower.startsWith('sha256:')) {
+    value = value.substring(7).trim();
+  }
+  return value.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
+}
+
+/// Constant-time equality check between two SPKI SHA-256 pins.
+bool spkiPinsEqual(String a, String b) {
+  final left = normalizeSpkiPin(a);
+  final right = normalizeSpkiPin(b);
+  if (left.isEmpty || left.length != right.length) return false;
+  var diff = 0;
+  for (var i = 0; i < left.length; i++) {
+    diff |= left.codeUnitAt(i) ^ right.codeUnitAt(i);
+  }
+  return diff == 0;
+}
+
+/// Extracts the raw DER-encoded SubjectPublicKeyInfo TLV from an X.509
+/// certificate in DER format.
+Uint8List extractSpkiDer(Uint8List der) {
+  final cert = _readDerElement(der, 0, der.length);
+  if (cert.tag != 0x30) throw const FormatException('Invalid X.509 certificate: expected outer SEQUENCE');
+
+  final tbs = _readDerElement(der, cert.contentStart, cert.end);
+  if (tbs.tag != 0x30) throw const FormatException('Invalid X.509 certificate: expected TBSCertificate SEQUENCE');
+
+  var offset = tbs.contentStart;
+  final first = _readDerElement(der, offset, tbs.end);
+  // Skip optional explicit [0] version tag (present on v2/v3 certificates).
+  if (first.tag == 0xa0) {
+    offset = first.end;
+  }
+
+  // Skip serialNumber, signature, issuer, validity, subject (5 fields).
+  for (var i = 0; i < 5; i++) {
+    final field = _readDerElement(der, offset, tbs.end);
+    offset = field.end;
+  }
+
+  final spki = _readDerElement(der, offset, tbs.end);
+  if (spki.tag != 0x30) {
+    throw const FormatException('Invalid X.509 certificate: expected SubjectPublicKeyInfo SEQUENCE');
+  }
+  return Uint8List.sublistView(der, spki.start, spki.end);
+}
+
+/// Extracts the SubjectPublicKeyInfo from a DER-encoded X.509 certificate and
+/// returns its SHA-256 digest encoded as unpadded base64url.
+String extractSpkiSha256(Uint8List der) {
+  final spki = extractSpkiDer(der);
+  final digest = Sha256().toSync().hashSync(spki).bytes;
+  return base64UrlEncode(digest).replaceAll('=', '');
+}
+
+/// Formats an SPKI SHA-256 pin (base64url or `sha256/...`) into a concise
+/// human-verifiable fingerprint such as `A1B2-C3D4-E5F6-7890`.
+String formatShortFingerprint(String spkiBase64Url) {
+  final normalized = normalizeSpkiPin(spkiBase64Url);
+  if (normalized.isEmpty) return '';
+  List<int> bytes;
+  try {
+    bytes = base64Url.decode(base64Url.normalize(normalized));
+  } on FormatException {
+    bytes = Sha256().toSync().hashSync(utf8.encode(normalized)).bytes;
+  }
+  final take = bytes.length < 8 ? bytes.length : 8;
+  final hex = StringBuffer();
+  for (var i = 0; i < take; i++) {
+    hex.write(bytes[i].toRadixString(16).padLeft(2, '0').toUpperCase());
+  }
+  final raw = hex.toString();
+  final groups = <String>[];
+  for (var i = 0; i < raw.length; i += 4) {
+    final end = i + 4 > raw.length ? raw.length : i + 4;
+    groups.add(raw.substring(i, end));
+  }
+  return groups.join('-');
+}
+
+/// Creates a dedicated [HttpClient] for Work Mode HTTPS/WSS connections with
+/// optional SPKI SHA-256 certificate pinning, TOFU probing, and per-node proxy
+/// routing (including SOCKS5 TLS `onBadCertificate` forwarding).
+HttpClient createWorkHttpClient({
+  String? expectedSpkiPin,
+  bool allowTofuProbe = false,
+  void Function(String spkiPin)? onCertificateObserved,
+  ProxyConfig? proxy,
+  bool direct = false,
+  Duration? connectTimeout,
+}) {
+  final timeout = connectTimeout ?? NetConfig.connectTimeout;
+  final normalizedExpected = expectedSpkiPin == null ? '' : normalizeSpkiPin(expectedSpkiPin);
+  final useCustomContext = normalizedExpected.isNotEmpty || allowTofuProbe;
+  final securityContext = useCustomContext ? SecurityContext(withTrustedRoots: false) : null;
+
+  bool handleBadCertificate(X509Certificate cert, String host, int port) {
+    final String observed;
+    try {
+      observed = extractSpkiSha256(cert.der);
+    } catch (_) {
+      return false;
+    }
+    onCertificateObserved?.call(observed);
+    if (normalizedExpected.isNotEmpty) {
+      return spkiPinsEqual(observed, normalizedExpected);
+    }
+    return allowTofuProbe;
+  }
+
+  final hc = securityContext == null ? HttpClient() : HttpClient(context: securityContext);
+  hc.connectionTimeout = timeout;
+  hc.idleTimeout = const Duration(seconds: 30);
+  hc.badCertificateCallback = handleBadCertificate;
+
+  final proxyUrl = proxy?.url.trim() ?? '';
+  if (proxyUrl.isNotEmpty) {
+    Net._applyProxy(
+      hc,
+      proxyUrl,
+      securityContext: securityContext,
+      badCertificateCallback: handleBadCertificate,
+      timeout: timeout,
+    );
+  } else if (direct) {
+    hc.findProxy = (_) => 'DIRECT';
+  }
+
+  return hc;
+}
+
+class _DerElement {
+  const _DerElement({required this.tag, required this.start, required this.contentStart, required this.end});
+
+  final int tag;
+  final int start;
+  final int contentStart;
+  final int end;
+}
+
+_DerElement _readDerElement(Uint8List bytes, int offset, int limit) {
+  if (offset < 0 || offset >= limit) {
+    throw const FormatException('Unexpected end of ASN.1 DER input');
+  }
+  final start = offset;
+  final tag = bytes[offset++];
+  if ((tag & 0x1f) == 0x1f) {
+    // High-tag-number form.
+    while (offset < limit && (bytes[offset] & 0x80) != 0) {
+      offset++;
+    }
+    if (offset >= limit) throw const FormatException('Truncated ASN.1 DER tag');
+    offset++;
+  }
+  if (offset >= limit) throw const FormatException('Truncated ASN.1 DER length');
+  final firstLen = bytes[offset++];
+  final int length;
+  if (firstLen < 0x80) {
+    length = firstLen;
+  } else if (firstLen == 0x80) {
+    throw const FormatException('Indefinite ASN.1 length is invalid in DER');
+  } else {
+    final count = firstLen & 0x7f;
+    if (count > 4 || offset + count > limit) {
+      throw const FormatException('Invalid ASN.1 DER length');
+    }
+    var acc = 0;
+    for (var i = 0; i < count; i++) {
+      acc = (acc << 8) | bytes[offset++];
+    }
+    length = acc;
+  }
+  final contentStart = offset;
+  final end = contentStart + length;
+  if (end > limit) {
+    throw const FormatException('ASN.1 DER element exceeds buffer bounds');
+  }
+  return _DerElement(tag: tag, start: start, contentStart: contentStart, end: end);
 }

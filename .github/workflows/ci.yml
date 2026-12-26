@@ -141,3 +141,48 @@ jobs:
           name: ios-unsigned-${{ github.sha }}
           path: MewHub-unsigned.ipa
           retention-days: 7
+
+  server-test:
+    name: Go server test & cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
+
+      - name: Validate install script & JSON schemas
+        run: |
+          bash -n server/scripts/install-work.sh
+          jq . server/codex-pins.json > /dev/null
+          jq . server/pricing/model-pricing.json > /dev/null
+          jq . shared/schemas/work-protocol-v1.json > /dev/null
+
+      - name: Go vet
+        working-directory: server
+        run: go vet ./...
+
+      - name: Go unit & race tests
+        working-directory: server
+        run: go test -race -count=1 ./...
+
+      - name: Cross-compile static WorkPack binaries
+        working-directory: server
+        shell: bash
+        run: |
+          mkdir -p dist-check
+          for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building ${os}/${arch}..."
+            for bin in mewhubd mewhubctl mewhub-watchdog; do
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+                go build -trimpath -ldflags="-s -w" \
+                -o "dist-check/${bin}-${os}-${arch}" "./cmd/${bin}"
+            done
+          done
+          ls -lh dist-check
+

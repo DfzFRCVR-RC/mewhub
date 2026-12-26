@@ -1,0 +1,153 @@
+package vault
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// EnvelopeV1 is the end-to-end encrypted sync envelope exchanged between the
+// MewHub Flutter client and mewhubd.
+type EnvelopeV1 struct {
+	V            int    `json:"v"`
+	EphemeralPub string `json:"ephemeral_pub"`
+	Nonce        string `json:"nonce"`
+	Ciphertext   string `json:"ciphertext"`
+	AAD          string `json:"aad"`
+	DeviceID     string `json:"device_id"`
+	Sig          string `json:"sig"`
+}
+
+// ModelEntry describes an individual model under a synced provider.
+type ModelEntry struct {
+	ID            string            `json:"id"`
+	DisplayName   string            `json:"display_name,omitempty"`
+	ContextLength int               `json:"context_length,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	CustomBodies  map[string]any    `json:"custom_bodies,omitempty"`
+}
+
+// ProviderEntry describes a synced upstream LLM provider configuration and its
+// secrets. It never leaves the daemon / vault process.
+type ProviderEntry struct {
+	ID                      string            `json:"id"`
+	Kind                    string            `json:"kind"`
+	Name                    string            `json:"name"`
+	BaseURL                 string            `json:"base_url"`
+	ChatPath                string            `json:"chat_path,omitempty"`
+	ResponsesPath           string            `json:"responses_path,omitempty"`
+	UseResponsesAPI         bool              `json:"use_responses_api,omitempty"`
+	IncludeHistoryReasoning bool              `json:"include_history_reasoning,omitempty"`
+	PromptCaching           bool              `json:"prompt_caching,omitempty"`
+	Vertex                  bool              `json:"vertex,omitempty"`
+	Headers                 map[string]string `json:"headers,omitempty"`
+	SecretHeaders           map[string]string `json:"secret_headers,omitempty"`
+	Keys                    []string          `json:"keys,omitempty"`
+	Models                  []ModelEntry      `json:"models,omitempty"`
+	CustomBodies            map[string]any    `json:"custom_bodies,omitempty"`
+	UpstreamProxy           string            `json:"upstream_proxy,omitempty"`
+}
+
+// MCPEntry describes a synced remote MCP server and its per-tool policy.
+type MCPEntry struct {
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	URL           string            `json:"url"`
+	Transport     string            `json:"transport,omitempty"`
+	Enabled       bool              `json:"enabled"`
+	DisabledTools []string          `json:"disabled_tools,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+}
+
+// SearchEntry describes a synced search engine configuration.
+type SearchEntry struct {
+	ID         string `json:"id"`
+	Type       string `json:"type"`
+	URL        string `json:"url,omitempty"`
+	APIKey     string `json:"api_key,omitempty"`
+	MaxResults int    `json:"max_results,omitempty"`
+}
+
+// SkillEntry describes a synced prompt/skill template available to agents.
+type SkillEntry struct {
+	ID      string `json:"id"`
+	Slug    string `json:"slug"`
+	Title   string `json:"title"`
+	Content string `json:"content"`
+}
+
+// SyncEntity is an atomic unit in snapshot and delta sync payloads.
+type SyncEntity struct {
+	EntityID     string          `json:"entity_id"`
+	Kind         string          `json:"kind"`
+	HLC          string          `json:"hlc,omitempty"`
+	BaseHash     string          `json:"base_hash,omitempty"`
+	ContentHash  string          `json:"content_hash,omitempty"`
+	WriterDevice string          `json:"writer_device,omitempty"`
+	Deleted      bool            `json:"deleted,omitempty"`
+	Payload      json.RawMessage `json:"payload,omitempty"`
+}
+
+// SyncConflict captures a multi-device write conflict with masked values so
+// secrets are never echoed back in clear text.
+type SyncConflict struct {
+	EntityID       string `json:"entity_id"`
+	Kind           string `json:"kind"`
+	ExistingMask   string `json:"existing_mask"`
+	IncomingMask   string `json:"incoming_mask"`
+	ExistingDevice string `json:"existing_device"`
+	IncomingDevice string `json:"incoming_device"`
+	DetectedAt     int64  `json:"detected_at"`
+}
+
+// VaultSummary exposes non-sensitive metadata about the current vault state.
+type VaultSummary struct {
+	Mode          string `json:"mode"`
+	Locked        bool   `json:"locked"`
+	Revision      int64  `json:"revision"`
+	ProviderCount int    `json:"provider_count"`
+	MCPCount      int    `json:"mcp_count"`
+	SearchCount   int    `json:"search_count"`
+	SkillCount    int    `json:"skill_count"`
+	ConflictCount int    `json:"conflict_count"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// WipeReceipt is a signed confirmation returned by Store.Wipe.
+type WipeReceipt struct {
+	WipedAt         int64  `json:"wiped_at"`
+	EntitiesCleared int    `json:"entities_cleared"`
+	Mode            string `json:"mode"`
+	Sig             string `json:"sig,omitempty"`
+}
+
+// BudgetPolicy defines per-turn and daily spending/loop ceilings enforced by
+// TokenManager and the bridge proxy.
+type BudgetPolicy struct {
+	MaxTurnTokens   int64   `json:"max_turn_tokens"`
+	MaxTurnUSD      float64 `json:"max_turn_usd"`
+	MaxDailyUSD     float64 `json:"max_daily_usd"`
+	MaxLoopFailures int     `json:"max_loop_failures"`
+}
+
+// TokenScope constrains what a minted short-lived capability token can access.
+type TokenScope struct {
+	SessionID        string       `json:"session_id"`
+	WorkspaceID      string       `json:"workspace_id"`
+	AllowedProviders []string     `json:"allowed_providers,omitempty"`
+	Budget           BudgetPolicy `json:"budget"`
+	ExpiresAt        time.Time    `json:"expires_at"`
+}
+
+// UsageSnapshot summarizes recorded token and cost usage for a session.
+type UsageSnapshot struct {
+	SessionID    string  `json:"session_id"`
+	InputTokens  int64   `json:"input_tokens"`
+	CachedTokens int64   `json:"cached_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	TotalTokens  int64   `json:"total_tokens"`
+	TurnUSD      float64 `json:"turn_usd"`
+	DailyUSD     float64 `json:"daily_usd"`
+	ExtraTurnUSD float64 `json:"extra_turn_usd"`
+	LoopFailures int     `json:"loop_failures"`
+	UpdatedAt    int64   `json:"updated_at"`
+}

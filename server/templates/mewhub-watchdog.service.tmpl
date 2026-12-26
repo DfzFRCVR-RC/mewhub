@@ -1,0 +1,19 @@
+[Unit]
+Description=MewHub Work Mode Safe-Mode Watchdog (mewhub-watchdog)
+Documentation=https://github.com/mizaawa/mewhub/blob/main/docs/work-mode.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{.ServiceUser}}
+Environment="MEWHUB_HOME={{.HomeDir}}"
+Environment="NO_PROXY=127.0.0.1,localhost,::1"
+ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+OOMScoreAdjust=-600
+
+[Install]
+WantedBy=multi-user.target

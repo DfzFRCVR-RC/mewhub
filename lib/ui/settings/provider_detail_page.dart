@@ -18,11 +18,16 @@ import '../../core/net.dart';
 import '../../core/util.dart';
 import '../../data/provider_branding.dart';
 import '../../data/proxy_config.dart';
+import '../../data/settings.dart';
 import '../../state/settings_store.dart';
+import '../../work/work_models.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
 import '../widgets/provider_logo.dart';
+import '../work/work_install_guide_card.dart';
+import '../work/work_nodes_page.dart';
+import '../work/work_sync_overview_page.dart';
 import 'model_edit_sheet.dart';
 import 'providers_page.dart';
 import 'qr_pages.dart';
@@ -664,9 +669,95 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                 ),
               ],
             ),
+            _workSyncSection(context, settings),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _workSyncSection(BuildContext context, AppSettings settings) {
+    final work = maybeWatchWorkState(context);
+    final nodes = work?.nodes ?? const <WorkNode>[];
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    if (nodes.isEmpty) {
+      return SettingsGroup(
+        index: 4,
+        title: t('远端工作同步', 'Remote work sync'),
+        children: [
+          ListTile(
+            key: const ValueKey('provider-work-setup-cta'),
+            leading: const IconBadge(Icons.terminal_rounded),
+            title: Text(t('前往配置远端工作节点 →', 'Set up remote work nodes →')),
+            subtitle: Text(
+              t('连接公网服务器后，改完接口和密钥可一键加密同步给远端 Codex', 'Connect a server to E2EE-sync this provider to remote Codex'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            trailing: Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant.withValues(alpha: 0.65)),
+            onTap: () => Navigator.of(context).push(MewPageRoute<void>(builder: (_) => const WorkNodesPage())),
+          ),
+        ],
+      );
+    }
+
+    return SettingsGroup(
+      index: 4,
+      title: t('远端工作同步', 'Remote work sync'),
+      trailing: TextButton(
+        onPressed: () => Navigator.of(context).push(MewPageRoute<void>(builder: (_) => const WorkSyncOverviewPage())),
+        child: Text(t('同步总览', 'Sync overview')),
+      ),
+      footer: t(
+        '勾选后将此供应商的 Base URL 与 API Key 经端到端加密同步到对应服务器节点。',
+        'Checked nodes receive this provider Base URL & API key via E2EE sync.',
+      ),
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final node in nodes)
+                  FilterChip(
+                    key: ValueKey('provider-work-sync-chip-${node.id}'),
+                    selected: settings.work.syncedProvidersFor(node.id).contains(_p.id),
+                    avatar: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: (work!.connectionStateFor(node.id) == WorkConnectionState.connected || node.online)
+                            ? mew.success
+                            : scheme.onSurfaceVariant.withValues(alpha: 0.45),
+                      ),
+                    ),
+                    label: Text(node.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onSelected: (selected) {
+                      _saveFields();
+                      _store.update((s) {
+                        final map = Map<String, List<String>>.from(s.work.syncedProvidersByNode);
+                        final list = List<String>.from(map[node.id] ?? const <String>[]);
+                        if (selected) {
+                          if (!list.contains(_p.id)) list.add(_p.id);
+                        } else {
+                          list.remove(_p.id);
+                        }
+                        map[node.id] = list;
+                        return s.copyWith(work: s.work.copyWith(syncedProvidersByNode: map));
+                      });
+                    },
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 

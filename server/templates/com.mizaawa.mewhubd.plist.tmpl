@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mizaawa.mewhubd</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{{.HomeDir}}/current/bin/mewhub-watchdog</string>
+    <string>--home</string>
+    <string>{{.HomeDir}}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MEWHUB_HOME</key>
+    <string>{{.HomeDir}}</string>
+    <key>NO_PROXY</key>
+    <string>127.0.0.1,localhost,::1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{{.HomeDir}}/logs/watchdog.stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>{{.HomeDir}}/logs/watchdog.stderr.log</string>
+</dict>
+</plist>

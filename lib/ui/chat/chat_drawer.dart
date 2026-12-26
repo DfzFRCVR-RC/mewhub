@@ -12,9 +12,12 @@ import '../../data/chat_folder.dart';
 import '../../data/database.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
+import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import '../work/work_drawer_panel.dart';
+import '../work/workspace_shell.dart';
 import 'bookmarks_page.dart';
 import 'compact_popover.dart';
 import 'profile_header.dart';
@@ -36,16 +39,31 @@ class ChatDrawer extends StatefulWidget {
 class _ChatDrawerState extends State<ChatDrawer> {
   String? _selectedFolderId;
   String? _menuOpenId;
+  AppWorkspaceMode? _pendingDrawerMode;
+  WorkAppState? _workRef;
   final _historyScroll = ScrollController();
 
   @override
   void dispose() {
+    final pending = _pendingDrawerMode;
+    final work = _workRef;
+    if (!widget.embedded && pending != null && work != null && work.mode != pending) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        work.setMode(pending);
+      });
+    }
     _historyScroll.dispose();
     super.dispose();
   }
 
   void _close() {
     FocusManager.instance.primaryFocus?.unfocus();
+    final pending = _pendingDrawerMode;
+    final work = _workRef;
+    if (!widget.embedded && pending != null && work != null && work.mode != pending) {
+      _pendingDrawerMode = null;
+      work.setMode(pending);
+    }
     if (!widget.embedded) Navigator.of(context).maybePop();
   }
 
@@ -256,6 +274,12 @@ class _ChatDrawerState extends State<ChatDrawer> {
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final s = context.watch<SettingsStore>().value;
+    final work = maybeWatchWorkState(context);
+    _workRef = work;
+    final effectiveMode = work == null
+        ? AppWorkspaceMode.chat
+        : (widget.embedded ? work.mode : (_pendingDrawerMode ?? work.mode));
+    final isWork = effectiveMode == AppWorkspaceMode.work;
     final scheme = Theme.of(context).colorScheme;
     final current = app.chat.conversation.id;
     final folders = s.chatFolders.where((f) => f.assistantId == s.currentAssistantId).toList();
@@ -305,36 +329,54 @@ class _ChatDrawerState extends State<ChatDrawer> {
           ),
           SidebarReleaseNotice(releaseUpdate: widget.releaseUpdate),
           const SidebarTodayUsage(),
-          SidebarChatToolbar(
-            folders: folders,
-            selectedFolderId: _selectedFolderId,
-            sortByCreation: s.display.conversationSortByCreation,
-            onNewFolder: () => _createFolder(app),
-            onSelectFolder: (id) {
-              setState(() => _selectedFolderId = id);
-              _scrollToTop();
-            },
-            onRenameFolder: (folder) => _renameFolder(app, folder),
-            onDeleteFolder: (folder) => _deleteFolder(app, folder),
-            onSortChanged: (created) {
-              context.read<SettingsStore>().update(
-                (s) => s.copyWith(display: s.display.copyWith(conversationSortByCreation: created)),
-              );
-              _scrollToTop();
-            },
-          ),
-          Expanded(
-            child: items.isEmpty
-                ? EmptyState(icon: Icons.forum_outlined, title: t('还没有对话', 'No chats yet'))
-                : ListView(
-                    controller: _historyScroll,
-                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                    children: items,
-                  ),
-          ),
-          Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
-          _AssistantHeader(onChanged: () => setState(() {})),
+          if (work != null)
+            SidebarModeToggle(
+              mode: effectiveMode,
+              runningCount: work.runningSessionCount,
+              pendingApprovals: work.totalPendingApprovals,
+              onChanged: (next) {
+                FocusManager.instance.primaryFocus?.unfocus();
+                if (widget.embedded) {
+                  work.setMode(next);
+                } else {
+                  setState(() => _pendingDrawerMode = next);
+                }
+              },
+            ),
+          if (work != null && isWork)
+            Expanded(child: WorkDrawerPanel(onClose: _close))
+          else ...[
+            SidebarChatToolbar(
+              folders: folders,
+              selectedFolderId: _selectedFolderId,
+              sortByCreation: s.display.conversationSortByCreation,
+              onNewFolder: () => _createFolder(app),
+              onSelectFolder: (id) {
+                setState(() => _selectedFolderId = id);
+                _scrollToTop();
+              },
+              onRenameFolder: (folder) => _renameFolder(app, folder),
+              onDeleteFolder: (folder) => _deleteFolder(app, folder),
+              onSortChanged: (created) {
+                context.read<SettingsStore>().update(
+                  (s) => s.copyWith(display: s.display.copyWith(conversationSortByCreation: created)),
+                );
+                _scrollToTop();
+              },
+            ),
+            Expanded(
+              child: items.isEmpty
+                  ? EmptyState(icon: Icons.forum_outlined, title: t('还没有对话', 'No chats yet'))
+                  : ListView(
+                      controller: _historyScroll,
+                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                      children: items,
+                    ),
+            ),
+            Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
+            _AssistantHeader(onChanged: () => setState(() {})),
+          ],
           SidebarBottomActions(onNavigate: _navigate, bookmarksCount: app.bookmarkedCount),
         ],
       ),

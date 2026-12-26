@@ -190,6 +190,149 @@ class TtsSettings {
   Map<String, dynamic> toJson() => {'rate': rate, 'pitch': pitch, 'language': language, 'onlyQuoted': onlyQuoted};
 }
 
+/// Global webhook notification settings for remote Work Mode alerts.
+class WorkWebhookSettings {
+  const WorkWebhookSettings({
+    this.enabled = false,
+    this.provider = 'bark',
+    this.url = '',
+    this.token = '',
+    this.chatId = '',
+  });
+
+  static const supportedProviders = ['bark', 'ntfy', 'gotify', 'telegram', 'pushdeer', 'custom'];
+
+  final bool enabled;
+
+  /// One of: `'bark'`, `'ntfy'`, `'gotify'`, `'telegram'`, `'pushdeer'`, `'custom'`.
+  final String provider;
+  final String url;
+  final String token;
+  final String chatId;
+
+  bool get configured =>
+      enabled &&
+      (url.trim().isNotEmpty || (provider == 'telegram' && token.trim().isNotEmpty && chatId.trim().isNotEmpty));
+
+  WorkWebhookSettings copyWith({bool? enabled, String? provider, String? url, String? token, String? chatId}) =>
+      WorkWebhookSettings(
+        enabled: enabled ?? this.enabled,
+        provider: provider ?? this.provider,
+        url: url ?? this.url,
+        token: token ?? this.token,
+        chatId: chatId ?? this.chatId,
+      );
+
+  factory WorkWebhookSettings.fromJson(Map<String, dynamic> j) {
+    final raw = asStr(j['provider'], 'bark').trim().toLowerCase();
+    return WorkWebhookSettings(
+      enabled: asBool(j['enabled']),
+      provider: supportedProviders.contains(raw) ? raw : 'bark',
+      url: asStr(j['url']),
+      token: asStr(j['token']),
+      chatId: asStr(j['chatId']),
+    );
+  }
+
+  Map<String, dynamic> toJson({bool withSecrets = true}) => {
+    'enabled': enabled,
+    'provider': provider,
+    'url': url,
+    'token': withSecrets ? token : '',
+    'chatId': chatId,
+  };
+}
+
+/// Persisted Work Mode preferences, including per-node sync allowlists.
+class WorkPreferences {
+  const WorkPreferences({
+    this.showHeaderSwitch = true,
+    this.defaultApprovalPolicy = 'ask',
+    this.globalWebhook = const WorkWebhookSettings(),
+    this.syncedProvidersByNode = const {},
+    this.syncedMcpByNode = const {},
+    this.syncSearchByNode = const {},
+    this.syncPromptsByNode = const {},
+    this.preferredMirrorPrefix = '',
+  });
+
+  static const supportedPolicies = ['plan', 'ask', 'sandbox_auto'];
+
+  final bool showHeaderSwitch;
+
+  /// One of: `'plan'`, `'ask'`, `'sandbox_auto'`.
+  final String defaultApprovalPolicy;
+  final WorkWebhookSettings globalWebhook;
+  final Map<String, List<String>> syncedProvidersByNode;
+  final Map<String, List<String>> syncedMcpByNode;
+  final Map<String, bool> syncSearchByNode;
+  final Map<String, bool> syncPromptsByNode;
+  final String preferredMirrorPrefix;
+
+  List<String> syncedProvidersFor(String nodeId) => syncedProvidersByNode[nodeId] ?? const [];
+  List<String> syncedMcpFor(String nodeId) => syncedMcpByNode[nodeId] ?? const [];
+  bool syncSearchFor(String nodeId) => syncSearchByNode[nodeId] ?? false;
+  bool syncPromptsFor(String nodeId) => syncPromptsByNode[nodeId] ?? false;
+
+  WorkPreferences copyWith({
+    bool? showHeaderSwitch,
+    String? defaultApprovalPolicy,
+    WorkWebhookSettings? globalWebhook,
+    Map<String, List<String>>? syncedProvidersByNode,
+    Map<String, List<String>>? syncedMcpByNode,
+    Map<String, bool>? syncSearchByNode,
+    Map<String, bool>? syncPromptsByNode,
+    String? preferredMirrorPrefix,
+  }) => WorkPreferences(
+    showHeaderSwitch: showHeaderSwitch ?? this.showHeaderSwitch,
+    defaultApprovalPolicy: defaultApprovalPolicy ?? this.defaultApprovalPolicy,
+    globalWebhook: globalWebhook ?? this.globalWebhook,
+    syncedProvidersByNode: syncedProvidersByNode ?? this.syncedProvidersByNode,
+    syncedMcpByNode: syncedMcpByNode ?? this.syncedMcpByNode,
+    syncSearchByNode: syncSearchByNode ?? this.syncSearchByNode,
+    syncPromptsByNode: syncPromptsByNode ?? this.syncPromptsByNode,
+    preferredMirrorPrefix: preferredMirrorPrefix ?? this.preferredMirrorPrefix,
+  );
+
+  factory WorkPreferences.fromJson(Map<String, dynamic> j) {
+    final rawPolicy = asStr(j['defaultApprovalPolicy'], 'ask').trim().toLowerCase();
+    return WorkPreferences(
+      showHeaderSwitch: asBool(j['showHeaderSwitch'], true),
+      defaultApprovalPolicy: supportedPolicies.contains(rawPolicy) ? rawPolicy : 'ask',
+      globalWebhook: WorkWebhookSettings.fromJson(asMap(j['globalWebhook'])),
+      syncedProvidersByNode: _parseStringListMap(j['syncedProvidersByNode']),
+      syncedMcpByNode: _parseStringListMap(j['syncedMcpByNode']),
+      syncSearchByNode: _parseBoolMap(j['syncSearchByNode']),
+      syncPromptsByNode: _parseBoolMap(j['syncPromptsByNode']),
+      preferredMirrorPrefix: asStr(j['preferredMirrorPrefix']),
+    );
+  }
+
+  Map<String, dynamic> toJson({bool withSecrets = true}) => {
+    'showHeaderSwitch': showHeaderSwitch,
+    'defaultApprovalPolicy': defaultApprovalPolicy,
+    'globalWebhook': globalWebhook.toJson(withSecrets: withSecrets),
+    'syncedProvidersByNode': syncedProvidersByNode,
+    'syncedMcpByNode': syncedMcpByNode,
+    'syncSearchByNode': syncSearchByNode,
+    'syncPromptsByNode': syncPromptsByNode,
+    'preferredMirrorPrefix': preferredMirrorPrefix,
+  };
+
+  static Map<String, List<String>> _parseStringListMap(dynamic raw) {
+    final map = asMap(raw);
+    return {
+      for (final entry in map.entries)
+        entry.key: asList(entry.value).map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
+    };
+  }
+
+  static Map<String, bool> _parseBoolMap(dynamic raw) {
+    final map = asMap(raw);
+    return {for (final entry in map.entries) entry.key: asBool(entry.value)};
+  }
+}
+
 /// Reusable prompt snippet shown in the composer quick-prompt library and `/` bar.
 class PromptTemplate {
   PromptTemplate({
@@ -344,6 +487,7 @@ class AppSettings {
     this.lastBackupAt,
     this.lastChatModelId,
     this.lastReasoning,
+    this.work = const WorkPreferences(),
   });
 
   final ThemeModePref themeMode;
@@ -396,6 +540,7 @@ class AppSettings {
   /// them; picking a default in settings or on an assistant clears them.
   final String? lastChatModelId;
   final ReasoningLevel? lastReasoning;
+  final WorkPreferences work;
 
   /// User custom templates followed by the curated built-in starter prompts.
   List<PromptTemplate> get allPromptTemplates => [...customPromptTemplates, ...builtInPromptTemplates()];
@@ -481,6 +626,7 @@ class AppSettings {
     DateTime? lastBackupAt,
     Object? lastChatModelId = _keep,
     Object? lastReasoning = _keep,
+    WorkPreferences? work,
   }) => AppSettings(
     themeMode: themeMode ?? this.themeMode,
     language: language ?? this.language,
@@ -531,6 +677,7 @@ class AppSettings {
     lastBackupAt: lastBackupAt ?? this.lastBackupAt,
     lastChatModelId: identical(lastChatModelId, _keep) ? this.lastChatModelId : lastChatModelId as String?,
     lastReasoning: identical(lastReasoning, _keep) ? this.lastReasoning : lastReasoning as ReasoningLevel?,
+    work: work ?? this.work,
   );
 
   factory AppSettings.fromJson(Map<String, dynamic> j) {
@@ -602,6 +749,7 @@ class AppSettings {
       lastBackupAt: dateFromMsOrNull(j['lastBackupAt']),
       lastChatModelId: asStrOrNull(j['lastChatModelId']),
       lastReasoning: j['lastReasoning'] == null ? null : ReasoningLevel.fromName(j['lastReasoning']),
+      work: WorkPreferences.fromJson(asMap(j['work'])),
     );
   }
 
@@ -657,6 +805,7 @@ class AppSettings {
     'lastBackupAt': lastBackupAt?.millisecondsSinceEpoch,
     'lastChatModelId': lastChatModelId,
     'lastReasoning': lastReasoning?.name,
+    'work': work.toJson(withSecrets: withSecrets),
   };
 }
 

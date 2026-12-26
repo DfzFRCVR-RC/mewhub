@@ -10,11 +10,12 @@ abstract final class BackgroundGeneration {
   static Future<void> stop(String conversationId) => _invoke('stop', conversationId);
 
   static Future<void> _invoke(String method, String conversationId) async {
-    if (defaultTargetPlatform != TargetPlatform.android) return;
+    if (kIsWeb) return;
+    if (defaultTargetPlatform != TargetPlatform.android && defaultTargetPlatform != TargetPlatform.iOS) return;
     try {
       await _channel.invokeMethod<void>(method, {'conversationId': conversationId});
     } on MissingPluginException {
-      debugPrint('Android chat background service is unavailable.');
+      debugPrint('Background generation service is unavailable.');
     } on PlatformException catch (error) {
       debugPrint('Unable to $method background generation: ${error.message}');
     }

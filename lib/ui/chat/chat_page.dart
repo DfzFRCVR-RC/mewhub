@@ -19,9 +19,11 @@ import '../../data/conversation.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
 import '../../state/tts.dart';
+import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import '../work/workspace_shell.dart';
 import 'chat_drawer.dart';
 import 'chat_export_sheet.dart';
 import 'chat_header.dart';
@@ -782,6 +784,8 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   PreferredSizeWidget _appBar(BuildContext context, ChatController c, bool wide, {bool inMap = false}) {
     final conv = c.conversation;
     final model = c.resolvedModel;
+    final work = maybeWatchWorkState(context);
+    final showWorkSwitch = work != null && context.read<SettingsStore>().value.work.showHeaderSwitch;
     return ChatHeader(
       title: conv.title,
       assistant: c.assistant.name,
@@ -790,6 +794,15 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
       inMap: inMap,
       focusReading: _focusReading,
       hasMessages: !conv.isEmpty,
+      onSwitchToWork: showWorkSwitch
+          ? () {
+              _dismissFocus();
+              work.setMode(AppWorkspaceMode.work);
+            }
+          : null,
+      workBadgeCount: work?.totalPendingApprovals ?? 0,
+      workRunning: (work?.runningSessionCount ?? 0) > 0,
+      enableWorkHandoff: work != null,
       onDrawer: wide
           ? null
           : () {
@@ -813,11 +826,47 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     );
   }
 
+  Future<void> _handoffToWork(ChatController c) async {
+    final work = maybeReadWorkState(context);
+    if (work == null) return;
+    final conv = c.conversation;
+    final messages = conv.currentMessages;
+    if (messages.isEmpty) return;
+
+    final recent = messages.length <= 6 ? messages : messages.sublist(messages.length - 6);
+    final buf = StringBuffer();
+    if (conv.title.trim().isNotEmpty) {
+      buf.writeln('${t('来自聊天', 'From chat')}: ${conv.title.trim()}');
+      buf.writeln();
+    }
+    for (final m in recent) {
+      final text = m.text.trim();
+      if (text.isEmpty) continue;
+      final roleLabel = m.role == Role.user ? 'User' : 'Assistant';
+      buf.writeln('[$roleLabel]');
+      buf.writeln(text.length > 900 ? '${text.substring(0, 900)}…' : text);
+      buf.writeln();
+    }
+    final contextText = buf.toString().trim();
+    if (contextText.isEmpty) return;
+
+    await work.handoffFromChat(
+      contextText,
+      title: conv.title.trim().isEmpty ? null : conv.title.trim(),
+      autoSend: false,
+    );
+    if (mounted) {
+      toast(context, t('已将对话上下文带入工作区', 'Chat context sent to Work Mode'));
+    }
+  }
+
   Future<void> _menuAction(ChatController c, String v) async {
     _dismissFocus();
     final app = context.read<AppState>();
     final conv = c.conversation;
     switch (v) {
+      case 'handoff_work':
+        await _handoffToWork(c);
       case 'style':
         await showResponseStyleSheet(context, c);
       case 'focus':

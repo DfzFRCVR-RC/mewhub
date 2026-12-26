@@ -16,6 +16,7 @@ import '../data/provider_branding.dart';
 import '../data/models_misc.dart';
 import '../data/proxy_config.dart';
 import '../data/settings.dart';
+import '../work/work_models.dart';
 
 /// Holds [AppSettings] and persists them.
 ///
@@ -23,17 +24,23 @@ import '../data/settings.dart';
 /// keys, passwords, auth headers) are split out and kept in the platform
 /// keystore (iOS Keychain, Android Keystore-backed storage).
 class SettingsStore extends ChangeNotifier {
-  SettingsStore._(this._settings);
+  SettingsStore._(this._settings, {Map<String, WorkNodeSecrets>? workNodeSecrets, String? persistedWorkWebhookToken})
+    : _workNodeSecrets = workNodeSecrets ?? <String, WorkNodeSecrets>{},
+      _persistedWorkWebhookToken = persistedWorkWebhookToken ?? '';
 
   static const _secretsKey = 'mewhub.secrets.v1';
+  static const _workSecretsKey = 'mewhub.work.secrets.v1';
   static const _secure = FlutterSecureStorage(
     iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
   );
 
   AppSettings _settings;
   AppSettings get value => _settings;
+  final Map<String, WorkNodeSecrets> _workNodeSecrets;
+  String _persistedWorkWebhookToken;
   Timer? _saveTimer;
   Future<void> _flushQueue = Future<void>.value();
+  Future<void> _workSecretsQueue = Future<void>.value();
 
   static Future<SettingsStore> load() async {
     final file = File(AppPaths.settingsPath);
@@ -51,8 +58,21 @@ class SettingsStore extends ChangeNotifier {
       final raw = await _secure.read(key: _secretsKey);
       if (raw != null) secrets = asMap(jsonDecode(raw));
     } catch (_) {}
-    final s = _injectSecrets(AppSettings.fromJson(json), secrets);
-    final store = SettingsStore._(s);
+
+    final workSecrets = await _readWorkSecretsPayload();
+    final rawNodes = asMap(workSecrets['nodes']);
+    final nodeSecrets = <String, WorkNodeSecrets>{
+      for (final entry in rawNodes.entries) entry.key: WorkNodeSecrets.fromJson(asMap(entry.value)),
+    };
+    final webhookToken = asStr(workSecrets['webhookToken']);
+
+    var s = _injectSecrets(AppSettings.fromJson(json), secrets);
+    if (webhookToken.isNotEmpty) {
+      s = s.copyWith(
+        work: s.work.copyWith(globalWebhook: s.work.globalWebhook.copyWith(token: webhookToken)),
+      );
+    }
+    final store = SettingsStore._(s, workNodeSecrets: nodeSecrets, persistedWorkWebhookToken: webhookToken);
     store._applyRuntime();
     return store;
   }
@@ -101,7 +121,10 @@ class SettingsStore extends ChangeNotifier {
   Future<void> flush() {
     _saveTimer?.cancel();
     final s = _settings;
-    final write = _flushQueue.then((_) => _writeSnapshot(s));
+    final write = _flushQueue.then((_) async {
+      await _writeSnapshot(s);
+      await _workSecretsQueue;
+    });
     _flushQueue = write.catchError((Object _) {});
     return write;
   }
@@ -117,6 +140,11 @@ class SettingsStore extends ChangeNotifier {
       await _secure.write(key: _secretsKey, value: jsonEncode(_extractSecrets(s)));
     } catch (e) {
       debugPrint('secure storage write failed: $e');
+    }
+    final token = s.work.globalWebhook.token;
+    if (token != _persistedWorkWebhookToken) {
+      _persistedWorkWebhookToken = token;
+      await _persistWorkSecrets();
     }
   }
 
@@ -154,6 +182,11 @@ class SettingsStore extends ChangeNotifier {
     for (final e in asList(json['proxies'])) {
       if (e is Map) e['url'] = '';
     }
+    final work = json['work'];
+    if (work is Map) {
+      final webhook = work['globalWebhook'];
+      if (webhook is Map) webhook['token'] = '';
+    }
   }
 
   static AppSettings _injectSecrets(AppSettings s, Map<String, dynamic> secrets) {
@@ -185,6 +218,90 @@ class SettingsStore extends ChangeNotifier {
       proxies: proxies,
       defaultProxyId: proxies.any((e) => e.id == defaultProxyId) ? defaultProxyId : '',
     );
+  }
+
+  // ------------------------------------------------------------- work secrets
+
+  static Future<Map<String, dynamic>> _readWorkSecretsPayload() async {
+    try {
+      final raw = await _secure.read(key: _workSecretsKey);
+      if (raw != null && raw.trim().isNotEmpty) return asMap(jsonDecode(raw));
+    } catch (_) {}
+    return <String, dynamic>{};
+  }
+
+  Future<void> _persistWorkSecrets() {
+    final payload = jsonEncode({
+      'webhookToken': _persistedWorkWebhookToken,
+      'nodes': {for (final entry in _workNodeSecrets.entries) entry.key: entry.value.toJson()},
+    });
+    final write = _workSecretsQueue.then((_) async {
+      try {
+        await _secure.write(key: _workSecretsKey, value: payload);
+      } catch (e) {
+        debugPrint('work secure storage write failed: $e');
+      }
+    });
+    _workSecretsQueue = write.catchError((Object _) {});
+    return write;
+  }
+
+  /// Reads sensitive credentials for a single remote Work node from `mewhub.work.secrets.v1`.
+  Future<WorkNodeSecrets?> getWorkNodeSecrets(String nodeId) async {
+    await _workSecretsQueue;
+    return _workNodeSecrets[nodeId];
+  }
+
+  /// Returns a snapshot of all persisted remote Work node credentials.
+  Future<Map<String, WorkNodeSecrets>> allWorkNodeSecrets() async {
+    await _workSecretsQueue;
+    return Map<String, WorkNodeSecrets>.unmodifiable(_workNodeSecrets);
+  }
+
+  /// Saves sensitive credentials for a single remote Work node into `mewhub.work.secrets.v1`.
+  Future<void> saveWorkNodeSecrets(String nodeId, WorkNodeSecrets secrets) {
+    _workNodeSecrets[nodeId] = secrets;
+    return _persistWorkSecrets();
+  }
+
+  /// Deletes stored credentials for a single remote Work node.
+  Future<void> deleteWorkNodeSecrets(String nodeId) {
+    _workNodeSecrets.remove(nodeId);
+    return _persistWorkSecrets();
+  }
+
+  /// Reads the global Work Mode webhook token from `mewhub.work.secrets.v1`.
+  Future<String> getWorkWebhookToken() async {
+    await _workSecretsQueue;
+    return _persistedWorkWebhookToken;
+  }
+
+  /// Persists the global Work Mode webhook token in `mewhub.work.secrets.v1`.
+  Future<void> saveWorkWebhookToken(String token) async {
+    _persistedWorkWebhookToken = token;
+    if (_settings.work.globalWebhook.token != token) {
+      _settings = _settings.copyWith(
+        work: _settings.work.copyWith(globalWebhook: _settings.work.globalWebhook.copyWith(token: token)),
+      );
+      notifyListeners();
+    }
+    await _persistWorkSecrets();
+  }
+
+  /// Clears the stored global Work Mode webhook token.
+  Future<void> deleteWorkWebhookToken() => saveWorkWebhookToken('');
+
+  /// Removes all Work Mode node credentials and webhook token from `mewhub.work.secrets.v1`.
+  Future<void> clearAllWorkSecrets() async {
+    _workNodeSecrets.clear();
+    _persistedWorkWebhookToken = '';
+    if (_settings.work.globalWebhook.token.isNotEmpty) {
+      _settings = _settings.copyWith(
+        work: _settings.work.copyWith(globalWebhook: _settings.work.globalWebhook.copyWith(token: '')),
+      );
+      notifyListeners();
+    }
+    await _persistWorkSecrets();
   }
 
   // ------------------------------------------------------------- conveniences

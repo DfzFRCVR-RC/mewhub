@@ -1,0 +1,966 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+
+import '../core/net.dart';
+import '../core/sse.dart';
+import '../core/util.dart';
+import '../data/proxy_config.dart';
+import 'work_crypto.dart';
+import 'work_models.dart';
+
+/// Result returned by [WorkTransportClient.probeAndConnect].
+class WorkConnectResult {
+  const WorkConnectResult({
+    this.requiresTofuConfirmation = false,
+    this.observedSpkiPin = '',
+    this.shortFingerprint = '',
+    this.latencyMs,
+    this.node,
+    this.secrets,
+    this.capabilities,
+  });
+
+  /// True when a self-signed certificate was encountered without an expected pin
+  /// and [allowTofuProbe] was false; the UI should display [shortFingerprint]
+  /// and retry with `expectedSpkiPin: observedSpkiPin` after user approval.
+  final bool requiresTofuConfirmation;
+  final String observedSpkiPin;
+  final String shortFingerprint;
+  final int? latencyMs;
+  final WorkNode? node;
+  final WorkNodeSecrets? secrets;
+  final WorkNodeCapabilities? capabilities;
+}
+
+/// Response from `POST /api/v1/sync/snapshot` or `POST /api/v1/sync/delta`.
+class WorkSyncResponse {
+  const WorkSyncResponse({required this.revision, this.conflicts = const []});
+
+  final int revision;
+  final List<WorkSyncConflict> conflicts;
+
+  factory WorkSyncResponse.fromJson(Map<String, dynamic> j) =>
+      WorkSyncResponse(revision: asInt(j['revision']), conflicts: mapList(j['conflicts'], WorkSyncConflict.fromJson));
+}
+
+/// Remote workspace file contents returned by [WorkTransportClient.readFile].
+class WorkFileContent {
+  const WorkFileContent({
+    required this.path,
+    required this.content,
+    this.size = 0,
+    this.etag = '',
+    this.mimeType = 'text/plain',
+    this.isBinary = false,
+    this.truncated = false,
+  });
+
+  final String path;
+  final String content;
+  final int size;
+  final String etag;
+  final String mimeType;
+  final bool isBinary;
+  final bool truncated;
+}
+
+/// Transport client for a single remote MewHub Work Daemon node.
+///
+/// Combines DPoP-authenticated REST endpoints, a persistent multiplexed WSS
+/// channel with 25-second heartbeat and exponential backoff reconnect, and
+/// automatic SSE (`lib/core/sse.dart`) + HTTP RPC fallback when WebSockets are
+/// blocked by middleboxes.
+class WorkTransportClient {
+  WorkTransportClient({
+    required this._node,
+    required this._secrets,
+    this._proxy,
+    this._direct = false,
+    this._onTokenRefreshed,
+    this._onLatencyMeasured,
+    this._onConnectionStateChanged,
+    this._pingInterval = const Duration(seconds: 25),
+    this._requestTimeout = const Duration(seconds: 20),
+  }) {
+    _rebuildHttpClient();
+  }
+
+  WorkNode _node;
+  WorkNodeSecrets _secrets;
+  final ProxyConfig? _proxy;
+  final bool _direct;
+  final Future<void> Function(String newToken)? _onTokenRefreshed;
+  final void Function(int latencyMs)? _onLatencyMeasured;
+  final void Function(WorkConnectionState state, String? error)? _onConnectionStateChanged;
+  final Duration _pingInterval;
+  final Duration _requestTimeout;
+
+  late HttpClient _rawHttp;
+  late IOClient _http;
+
+  final _eventsController = StreamController<WorkEvent>.broadcast();
+  final _pendingRpc = <String, Completer<Map<String, dynamic>>>{};
+  final _subscriptions = <String, int>{};
+
+  WebSocket? _ws;
+  StreamSubscription<dynamic>? _wsSub;
+  StreamSubscription<SseEvent>? _sseSub;
+  CancelToken? _sseCancel;
+  Timer? _pingTimer;
+  Timer? _reconnectTimer;
+  WorkConnectionState _connectionState = WorkConnectionState.disconnected;
+  int _reconnectAttempt = 0;
+  bool _closed = false;
+  bool _wantConnected = false;
+
+  WorkNode get node => _node;
+  WorkNodeSecrets get secrets => _secrets;
+  WorkConnectionState get connectionState => _connectionState;
+  bool get isConnected =>
+      _connectionState == WorkConnectionState.connected || _connectionState == WorkConnectionState.degradedSse;
+
+  /// Broadcast stream of normalized [WorkEvent] envelopes received over WSS or SSE.
+  Stream<WorkEvent> get events => _eventsController.stream;
+
+  void updateNodeAndSecrets(WorkNode node, WorkNodeSecrets secrets) {
+    final pinChanged = normalizeSpkiPin(_node.spkiPin) != normalizeSpkiPin(node.spkiPin);
+    _node = node;
+    _secrets = secrets;
+    if (pinChanged) {
+      _http.close();
+      _rebuildHttpClient();
+    }
+  }
+
+  void _rebuildHttpClient() {
+    final pin = _node.spkiPin.isNotEmpty ? _node.spkiPin : _secrets.spkiPin;
+    _rawHttp = createWorkHttpClient(
+      expectedSpkiPin: pin.isEmpty ? null : pin,
+      proxy: _proxy,
+      direct: _direct,
+      connectTimeout: _requestTimeout,
+    );
+    _http = IOClient(_rawHttp);
+  }
+
+  /// Probes TLS connectivity and SPKI fingerprint (TOFU) on [address] and, once
+  /// verified, binds this device via `POST /api/v1/auth/connect`.
+  static Future<WorkConnectResult> probeAndConnect(
+    String address,
+    String accessSecret, {
+    int port = 8443,
+    bool useTls = true,
+    String? expectedSpkiPin,
+    bool allowTofuProbe = false,
+    String? nodeName,
+    String? deviceName,
+    String? platform,
+    WorkDeviceKeys? existingKeys,
+    ProxyConfig? proxy,
+    bool direct = false,
+    void Function(String spkiPin)? onCertificateObserved,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final baseUri = _resolveBaseUri(address, port, useTls: useTls);
+    final normalizedExpected = expectedSpkiPin == null ? '' : normalizeSpkiPin(expectedSpkiPin);
+    String observedPin = '';
+
+    final probeHc = createWorkHttpClient(
+      expectedSpkiPin: normalizedExpected.isEmpty ? null : normalizedExpected,
+      allowTofuProbe: normalizedExpected.isEmpty,
+      onCertificateObserved: (pin) {
+        observedPin = pin;
+        onCertificateObserved?.call(pin);
+      },
+      proxy: proxy,
+      direct: direct,
+      connectTimeout: timeout,
+    );
+    final probeClient = IOClient(probeHc);
+    final sw = Stopwatch()..start();
+    try {
+      final healthUri = _joinPath(baseUri, '/healthz');
+      final probeResp = await probeClient.get(healthUri).timeout(timeout);
+      sw.stop();
+      if (probeResp.statusCode >= 500) {
+        throw ApiException('Remote node health check failed', status: probeResp.statusCode, body: probeResp.body);
+      }
+
+      // Enforce TOFU confirmation before transmitting accessSecret over an
+      // unpinned self-signed certificate.
+      if (useTls && normalizedExpected.isEmpty && observedPin.isNotEmpty && !allowTofuProbe) {
+        return WorkConnectResult(
+          requiresTofuConfirmation: true,
+          observedSpkiPin: observedPin,
+          shortFingerprint: formatShortFingerprint(observedPin),
+          latencyMs: sw.elapsedMilliseconds,
+        );
+      }
+
+      final keys = existingKeys ?? await generateDeviceKeys();
+      final connectUri = _joinPath(baseUri, '/api/v1/auth/connect');
+      final body = jsonEncode({
+        'access_secret': accessSecret.trim(),
+        'device_id': keys.deviceId,
+        'name': (deviceName != null && deviceName.trim().isNotEmpty) ? deviceName.trim() : Platform.localHostname,
+        'platform': (platform != null && platform.trim().isNotEmpty) ? platform.trim() : Platform.operatingSystem,
+        'ed25519_pub': keys.ed25519PubB64,
+        'x25519_pub': keys.x25519PubB64,
+      });
+
+      final connectResp = await probeClient
+          .post(connectUri, headers: const {'Content-Type': 'application/json'}, body: body)
+          .timeout(timeout);
+      if (connectResp.statusCode < 200 || connectResp.statusCode >= 300) {
+        throw ApiException(
+          extractErrorMessage(connectResp.body, connectResp.reasonPhrase),
+          status: connectResp.statusCode,
+          body: connectResp.body,
+        );
+      }
+
+      final json = asMap(jsonDecode(connectResp.body));
+      final pinFromServer = normalizeSpkiPin(asStr(json['cert_pin']));
+      final effectivePin = observedPin.isNotEmpty
+          ? observedPin
+          : (normalizedExpected.isNotEmpty ? normalizedExpected : pinFromServer);
+      final capsMap = asMap(json['capabilities']);
+      final caps = capsMap.isEmpty
+          ? WorkNodeCapabilities(
+              nodeId: asStr(json['node_id']),
+              nodeName: asStr(json['node_name']),
+              protocolVersion: asInt(json['protocol_version'], 1),
+            )
+          : WorkNodeCapabilities.fromJson({
+              ...capsMap,
+              if (capsMap['node_id'] == null) 'node_id': json['node_id'],
+              if (capsMap['node_name'] == null) 'node_name': json['node_name'],
+              if (capsMap['protocol_version'] == null) 'protocol_version': json['protocol_version'],
+            });
+
+      final resolvedNodeId = asStr(json['node_id'], newId());
+      final resolvedName = (nodeName != null && nodeName.trim().isNotEmpty)
+          ? nodeName.trim()
+          : asStr(json['node_name'], baseUri.host);
+
+      final node = WorkNode(
+        id: resolvedNodeId,
+        name: resolvedName,
+        address: baseUri.host,
+        port: baseUri.hasPort ? baseUri.port : (useTls ? 443 : 80),
+        useTls: baseUri.scheme == 'https',
+        spkiPin: effectivePin,
+        securityTier: caps.securityTier,
+        vaultMode: caps.vaultMode,
+        packVersion: caps.packVersion,
+        codexVersion: caps.codexVersion,
+        protocolVersion: asInt(json['protocol_version'], caps.protocolVersion),
+        online: true,
+        latencyMs: sw.elapsedMilliseconds,
+        availablePackVersion: caps.availablePackVersion,
+        defaultWorkspace: caps.workspaces.isEmpty
+            ? ''
+            : (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path),
+        lastSeenAt: DateTime.now(),
+      );
+
+      final secrets = WorkNodeSecrets(
+        accessSecret: accessSecret.trim(),
+        deviceId: asStr(json['device_id'], keys.deviceId),
+        deviceEd25519PrivB64: keys.ed25519PrivB64,
+        deviceEd25519PubB64: keys.ed25519PubB64,
+        deviceX25519PrivB64: keys.x25519PrivB64,
+        deviceX25519PubB64: keys.x25519PubB64,
+        nodeX25519PubB64: asStr(json['e2ee_pub']),
+        accessToken: asStr(json['access_token']),
+        spkiPin: effectivePin,
+      );
+
+      return WorkConnectResult(
+        requiresTofuConfirmation: false,
+        observedSpkiPin: effectivePin,
+        shortFingerprint: effectivePin.isEmpty ? asStr(json['cert_pin_short']) : formatShortFingerprint(effectivePin),
+        latencyMs: sw.elapsedMilliseconds,
+        node: node,
+        secrets: secrets,
+        capabilities: caps,
+      );
+    } finally {
+      probeClient.close();
+    }
+  }
+
+  // ------------------------------------------------------------- WSS & SSE
+
+  /// Starts the persistent WSS connection (with automatic SSE fallback and
+  /// exponential backoff reconnection).
+  Future<void> connect() async {
+    if (_closed) return;
+    _wantConnected = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _connectInternal();
+  }
+
+  /// Gracefully disconnects WSS/SSE without closing the reusable REST client.
+  Future<void> disconnect() async {
+    _wantConnected = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _teardownStreams();
+    _setConnectionState(WorkConnectionState.disconnected);
+  }
+
+  Future<void> _connectInternal() async {
+    if (_closed || !_wantConnected) return;
+    await _teardownStreams();
+    _setConnectionState(_reconnectAttempt == 0 ? WorkConnectionState.connecting : WorkConnectionState.reconnecting);
+
+    final wsUri = _node.wsUri;
+    try {
+      final headers = await _authHeaders('GET', wsUri.path);
+      final socket = await WebSocket.connect(
+        wsUri.toString(),
+        headers: headers,
+        customClient: _rawHttp,
+      ).timeout(_requestTimeout);
+      if (_closed || !_wantConnected) {
+        await socket.close();
+        return;
+      }
+      _ws = socket;
+      _reconnectAttempt = 0;
+      _setConnectionState(WorkConnectionState.connected);
+
+      _wsSub = socket.listen(
+        _handleWsFrame,
+        onError: (Object err) => _handleDisconnect('WebSocket error: $err'),
+        onDone: () => _handleDisconnect('WebSocket closed'),
+        cancelOnError: true,
+      );
+
+      _startPingLoop();
+      await _resubscribeAllOverWs();
+    } on WebSocketException catch (e) {
+      // Middlebox or reverse proxy blocked WebSocket upgrade -> fall back to SSE.
+      await _startSseFallback('WebSocket upgrade failed ($e), switching to SSE');
+    } on HttpException catch (e) {
+      await _startSseFallback('WebSocket HTTP error ($e), switching to SSE');
+    } catch (e) {
+      _handleDisconnect(e.toString());
+    }
+  }
+
+  Future<void> _startSseFallback(String reason) async {
+    if (_closed || !_wantConnected) return;
+    try {
+      final ssePath = '/api/v1/events/sse';
+      final query = <String, String>{};
+      if (_subscriptions.isNotEmpty) {
+        query['sessions'] = _subscriptions.entries.map((e) => '${e.key}:${e.value}').join(',');
+      }
+      final uri = _joinPath(_node.baseUri, ssePath).replace(queryParameters: query.isEmpty ? null : query);
+      final headers = await _authHeaders('GET', uri.path);
+      headers['Accept'] = 'text/event-stream';
+
+      final cancel = CancelToken();
+      _sseCancel = cancel;
+      final req = http.AbortableRequest('GET', uri, abortTrigger: cancel.future)..headers.addAll(headers);
+      final streamed = await _http.send(req).timeout(_requestTimeout);
+      if (streamed.statusCode == 401 && await _tryRefreshToken()) {
+        await _startSseFallback(reason);
+        return;
+      }
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        throw ApiException('SSE fallback failed', status: streamed.statusCode);
+      }
+
+      _reconnectAttempt = 0;
+      _setConnectionState(WorkConnectionState.degradedSse);
+
+      final safeByteStream = streamed.stream.handleError((Object err, StackTrace st) {
+        if (_closed || !_wantConnected || cancel.isCancelled) return;
+        _handleDisconnect('SSE stream error: $err');
+      }, test: (_) => _closed || !_wantConnected || cancel.isCancelled);
+
+      _sseSub = parseSse(safeByteStream).listen(
+        (sse) {
+          final raw = sse.data.trim();
+          if (raw.isEmpty || raw == '[DONE]') return;
+          final parsed = tryJsonDecode(raw);
+          if (parsed is Map) {
+            final ev = WorkEvent.fromJson(asMap(parsed));
+            _trackReceivedEvent(ev);
+            if (!_eventsController.isClosed) _eventsController.add(ev);
+          }
+        },
+        onError: (Object err) {
+          if (_closed || !_wantConnected || cancel.isCancelled) return;
+          _handleDisconnect('SSE error: $err');
+        },
+        onDone: () {
+          if (_closed || !_wantConnected || cancel.isCancelled) return;
+          _handleDisconnect('SSE stream closed');
+        },
+        cancelOnError: true,
+      );
+    } catch (e) {
+      if (_closed || !_wantConnected) return;
+      _handleDisconnect('$reason; SSE fallback failed: $e');
+    }
+  }
+
+  void _startPingLoop() {
+    _pingTimer?.cancel();
+    _pingTimer = Timer.periodic(_pingInterval, (_) {
+      unawaited(_sendPing());
+    });
+  }
+
+  Future<void> _sendPing() async {
+    if (_ws == null || _closed) return;
+    final sw = Stopwatch()..start();
+    try {
+      await sendRpc('ping', const {});
+      sw.stop();
+      _onLatencyMeasured?.call(sw.elapsedMilliseconds);
+    } catch (_) {
+      // Failure will trigger reconnect via socket error/close.
+    }
+  }
+
+  void _handleWsFrame(dynamic raw) {
+    if (raw is! String) return;
+    final decoded = tryJsonDecode(raw);
+    if (decoded is! Map) return;
+    final map = asMap(decoded);
+    final type = asStr(map['type']);
+    if (type == 'rpc.result' || type == 'pong') {
+      final id = asStr(map['id']);
+      final pending = _pendingRpc.remove(id);
+      if (pending != null && !pending.isCompleted) {
+        if (asBool(map['ok'], true)) {
+          pending.complete(asMap(map['result']));
+        } else {
+          pending.completeError(ApiException(asStr(map['error'], 'RPC call failed')));
+        }
+      }
+      return;
+    }
+
+    if (type.isNotEmpty) {
+      final ev = WorkEvent.fromJson(map);
+      _trackReceivedEvent(ev);
+      if (!_eventsController.isClosed) _eventsController.add(ev);
+    }
+  }
+
+  void _trackReceivedEvent(WorkEvent ev) {
+    if (ev.sessionId.isNotEmpty && ev.sessionId != '_node') {
+      final prev = _subscriptions[ev.sessionId] ?? 0;
+      if (ev.seq > prev) _subscriptions[ev.sessionId] = ev.seq;
+    }
+  }
+
+  Future<void> _resubscribeAllOverWs() async {
+    for (final entry in _subscriptions.entries.toList()) {
+      try {
+        await sendRpc('session.subscribe', {'session_id': entry.key, 'last_seq': entry.value});
+      } catch (_) {}
+    }
+  }
+
+  void _handleDisconnect(String reason) {
+    if (_closed) return;
+    unawaited(_teardownStreams());
+    if (!_wantConnected) {
+      _setConnectionState(WorkConnectionState.disconnected);
+      return;
+    }
+    _setConnectionState(WorkConnectionState.reconnecting, reason);
+    final backoffSec = min(30, 1 << min(_reconnectAttempt, 5));
+    _reconnectAttempt++;
+    final jitterMs = Random().nextInt(400);
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: backoffSec, milliseconds: jitterMs), () {
+      unawaited(_connectInternal());
+    });
+  }
+
+  Future<void> _teardownStreams() async {
+    _pingTimer?.cancel();
+    _pingTimer = null;
+    final sseCancel = _sseCancel;
+    _sseCancel = null;
+    sseCancel?.cancel();
+    try {
+      await _sseSub?.cancel();
+    } catch (_) {}
+    _sseSub = null;
+    try {
+      await _wsSub?.cancel();
+    } catch (_) {}
+    _wsSub = null;
+    final ws = _ws;
+    _ws = null;
+    if (ws != null) {
+      try {
+        await ws.close();
+      } catch (_) {}
+    }
+    for (final completer in _pendingRpc.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(ApiException('Connection closed'));
+      }
+    }
+    _pendingRpc.clear();
+  }
+
+  void _setConnectionState(WorkConnectionState next, [String? error]) {
+    if (_connectionState == next && error == null) return;
+    _connectionState = next;
+    _onConnectionStateChanged?.call(next, error);
+  }
+
+  /// Subscribes to live + replay events for [sessionId] starting after [lastSeq].
+  Future<void> subscribeSession(String sessionId, {int lastSeq = 0}) async {
+    _subscriptions[sessionId] = lastSeq;
+    if (_ws != null) {
+      await sendRpc('session.subscribe', {'session_id': sessionId, 'last_seq': lastSeq});
+    } else if (_connectionState == WorkConnectionState.degradedSse) {
+      // Refresh SSE stream with updated subscription cursor list.
+      await _startSseFallback('Updating SSE subscriptions');
+    }
+  }
+
+  /// Unsubscribes from events for [sessionId].
+  Future<void> unsubscribeSession(String sessionId) async {
+    _subscriptions.remove(sessionId);
+    if (_ws != null) {
+      try {
+        await sendRpc('session.unsubscribe', {'session_id': sessionId});
+      } catch (_) {}
+    }
+  }
+
+  /// Sends a `stream.ack` cursor update so the daemon cancels pending push webhooks.
+  Future<void> sendAck(String sessionId, int seq) async {
+    final prev = _subscriptions[sessionId] ?? 0;
+    if (seq > prev) _subscriptions[sessionId] = seq;
+    try {
+      await sendRpc('stream.ack', {'session_id': sessionId, 'seq': seq});
+    } catch (_) {}
+  }
+
+  /// Sends an RPC control frame over active WSS, falling back to `POST /api/v1/rpc`.
+  Future<Map<String, dynamic>> sendRpc(String method, Map<String, dynamic> params, {String? clientMsgId}) async {
+    final id = newId();
+    final frame = <String, dynamic>{
+      'id': id,
+      if (clientMsgId != null && clientMsgId.isNotEmpty) 'client_msg_id': clientMsgId,
+      'method': method,
+      'params': params,
+    };
+
+    final ws = _ws;
+    if (ws != null && ws.readyState == WebSocket.open) {
+      final completer = Completer<Map<String, dynamic>>();
+      _pendingRpc[id] = completer;
+      ws.add(jsonEncode(frame));
+      return completer.future.timeout(
+        _requestTimeout,
+        onTimeout: () {
+          _pendingRpc.remove(id);
+          throw TimeoutException('RPC "$method" timed out', _requestTimeout);
+        },
+      );
+    }
+
+    // Fallback to HTTP POST /api/v1/rpc.
+    final decoded = await _requestJson('POST', '/api/v1/rpc', body: frame);
+    if (decoded is Map) {
+      final map = asMap(decoded);
+      if (map.containsKey('ok') && !asBool(map['ok'])) {
+        throw ApiException(asStr(map['error'], 'RPC "$method" failed'));
+      }
+      return asMap(map['result'] ?? map);
+    }
+    return <String, dynamic>{};
+  }
+
+  // ------------------------------------------------------------- REST APIs
+
+  Future<WorkNodeCapabilities> fetchCapabilities() async {
+    final data = await _requestJson('GET', '/api/v1/node/capabilities');
+    return WorkNodeCapabilities.fromJson(asMap(data));
+  }
+
+  Future<WorkSyncResponse> syncSnapshot(WorkEnvelopeV1 envelope) async {
+    final data = await _requestJson('POST', '/api/v1/sync/snapshot', body: envelope.toJson());
+    return WorkSyncResponse.fromJson(asMap(data));
+  }
+
+  Future<WorkSyncResponse> syncDelta(WorkEnvelopeV1 envelope) async {
+    final data = await _requestJson('POST', '/api/v1/sync/delta', body: envelope.toJson());
+    return WorkSyncResponse.fromJson(asMap(data));
+  }
+
+  Future<void> revokeSync(List<String> entityIds) async {
+    await _requestJson('POST', '/api/v1/sync/revoke', body: {'entity_ids': entityIds});
+  }
+
+  Future<List<WorkSyncConflict>> listSyncConflicts() async {
+    final data = await _requestJson('GET', '/api/v1/sync/conflicts');
+    if (data is List) return mapList(data, WorkSyncConflict.fromJson);
+    return mapList(asMap(data)['conflicts'], WorkSyncConflict.fromJson);
+  }
+
+  Future<void> resolveSyncConflict(String entityId, String resolution) async {
+    await _requestJson(
+      'POST',
+      '/api/v1/sync/conflicts/resolve',
+      body: {'entity_id': entityId, 'resolution': resolution},
+    );
+  }
+
+  Future<List<WorkWorkspaceInfo>> listWorkspaces() async {
+    final data = await _requestJson('GET', '/api/v1/workspaces');
+    if (data is List) return mapList(data, WorkWorkspaceInfo.fromJson);
+    return mapList(asMap(data)['workspaces'], WorkWorkspaceInfo.fromJson);
+  }
+
+  Future<List<WorkFileEntry>> listFiles(String workspaceId, {String path = '', int depth = 2}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/workspaces/$wid/tree',
+      query: {if (path.isNotEmpty) 'path': path, 'depth': '$depth'},
+    );
+    if (data is List) return mapList(data, WorkFileEntry.fromJson);
+    final map = asMap(data);
+    return mapList(map['entries'] ?? map['files'], WorkFileEntry.fromJson);
+  }
+
+  Future<WorkFileContent> readFile(String workspaceId, String path, {int? start, int? end}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final query = <String, String>{'path': path};
+    final extraHeaders = <String, String>{};
+    if (start != null) {
+      extraHeaders['Range'] = 'bytes=$start-${end ?? ''}';
+    }
+    final resp = await _requestRaw('GET', '/api/v1/workspaces/$wid/file', query: query, extraHeaders: extraHeaders);
+    final contentType = resp.headers['content-type'] ?? 'text/plain';
+    if (contentType.contains('application/json')) {
+      final map = asMap(tryJsonDecode(resp.body));
+      final rawContent = asStr(map['content']);
+      return WorkFileContent(
+        path: asStr(map['path'], path),
+        content: rawContent,
+        size: asInt(map['size'], resp.bodyBytes.length),
+        etag: asStr(map['etag'], resp.headers['etag'] ?? ''),
+        mimeType: asStr(map['mime_type'], contentType),
+        isBinary: asBool(map['is_binary']),
+        truncated: asBool(map['truncated']),
+      );
+    }
+    return WorkFileContent(
+      path: path,
+      content: utf8.decode(resp.bodyBytes, allowMalformed: true),
+      size: resp.bodyBytes.length,
+      etag: resp.headers['etag'] ?? '',
+      mimeType: contentType,
+      isBinary: contentType.startsWith('application/octet-stream'),
+    );
+  }
+
+  Future<WorkGitStatus> gitStatus(String workspaceId) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson('GET', '/api/v1/workspaces/$wid/git/status');
+    return WorkGitStatus.fromJson(asMap(data));
+  }
+
+  Future<List<WorkDiffFile>> gitDiff(String workspaceId, {String? path}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/workspaces/$wid/git/diff',
+      query: {if (path != null && path.isNotEmpty) 'path': path},
+    );
+    if (data is List) return mapList(data, WorkDiffFile.fromJson);
+    return mapList(asMap(data)['files'], WorkDiffFile.fromJson);
+  }
+
+  Future<void> rollbackCheckpoint(String workspaceId, String checkpointId) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$wid/git/rollback',
+      body: {'checkpoint_id': checkpointId, 'turn_id': checkpointId},
+    );
+  }
+
+  Future<void> revertHunk(String workspaceId, {required String path, required int hunkIndex}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$wid/git/revert-hunk',
+      body: {'path': path, 'hunk_index': hunkIndex},
+    );
+  }
+
+  Future<WorkPackStatus> checkWorkPackUpdate({String? mirrorPrefix}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/pack/status',
+      query: {'check': '1', if (mirrorPrefix != null && mirrorPrefix.trim().isNotEmpty) 'mirror': mirrorPrefix.trim()},
+    );
+    return WorkPackStatus.fromJson(asMap(data));
+  }
+
+  Future<void> triggerRemoteUpgrade({String? channel, String? mirrorPrefix, bool force = false}) async {
+    await _requestJson(
+      'POST',
+      '/api/v1/admin/upgrade',
+      body: {
+        if (channel != null && channel.isNotEmpty) 'channel': channel,
+        if (mirrorPrefix != null && mirrorPrefix.trim().isNotEmpty) 'mirror': mirrorPrefix.trim(),
+        'force': force,
+      },
+    );
+  }
+
+  /// Uploads a WorkPack `.tar.gz` bundle in resumable chunks for air-gapped
+  /// servers without direct GitHub access, matching Go `updater.HandleChunkUpload`.
+  Future<WorkPackStatus> uploadWorkPackChunked(
+    Stream<List<int>> byteStream, {
+    required int totalSize,
+    required String expectedSha256,
+    String? manifestJson,
+    String? manifestSigB64,
+    int chunkSize = 1024 * 1024,
+    void Function(double progress, int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final uploadId = 'up-${DateTime.now().millisecondsSinceEpoch}-${randomHex(4)}';
+    final effectiveChunkSize = chunkSize.clamp(64 * 1024, 4 * 1024 * 1024);
+    final buffer = BytesBuilder(copy: false);
+    var offset = 0;
+    Map<String, dynamic> lastResponse = const {};
+
+    Future<void> sendChunk(Uint8List chunk, {required bool finalize}) async {
+      final extraHeaders = <String, String>{
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Id': uploadId,
+        'X-Chunk-Offset': '$offset',
+        'X-Total-Size': '$totalSize',
+        'X-Expected-SHA256': expectedSha256.trim().toLowerCase(),
+        if (finalize) 'X-Finalize': '1',
+        if (finalize && manifestJson != null && manifestJson.isNotEmpty)
+          'X-Manifest-Base64': encodeBase64UrlNoPad(utf8.encode(manifestJson)),
+        if (finalize && manifestSigB64 != null && manifestSigB64.isNotEmpty) 'X-Manifest-Sig': manifestSigB64.trim(),
+      };
+      final resp = await _requestRaw('PUT', '/api/v1/admin/upgrade/upload', extraHeaders: extraHeaders, rawBody: chunk);
+      lastResponse = asMap(tryJsonDecode(resp.body));
+      offset += chunk.length;
+      final progress = totalSize > 0 ? (offset / totalSize).clamp(0.0, 1.0) : (finalize ? 1.0 : 0.5);
+      onProgress?.call(progress, offset, totalSize);
+    }
+
+    await for (final part in byteStream) {
+      buffer.add(part);
+      while (buffer.length >= effectiveChunkSize) {
+        final all = buffer.takeBytes();
+        final chunk = Uint8List.sublistView(all, 0, effectiveChunkSize);
+        final remaining = Uint8List.sublistView(all, effectiveChunkSize);
+        if (remaining.isNotEmpty) buffer.add(remaining);
+        final isLast = totalSize > 0 && offset + chunk.length >= totalSize && buffer.isEmpty;
+        await sendChunk(chunk, finalize: isLast);
+      }
+    }
+
+    if (buffer.isNotEmpty || offset == 0) {
+      await sendChunk(buffer.takeBytes(), finalize: true);
+    }
+
+    final statusJson = asMap(lastResponse['pack_status']);
+    return statusJson.isEmpty ? WorkPackStatus.fromJson(lastResponse) : WorkPackStatus.fromJson(statusJson);
+  }
+
+  Future<WorkPackStatus> rollbackWorkPack() async {
+    final data = await _requestJson('POST', '/api/v1/admin/rollback', body: const <String, dynamic>{});
+    final map = asMap(data);
+    final statusJson = asMap(map['pack_status']);
+    return statusJson.isEmpty ? WorkPackStatus.fromJson(map) : WorkPackStatus.fromJson(statusJson);
+  }
+
+  Future<Map<String, dynamic>> sendTestWebhook({WorkWebhookConfig? webhook}) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/notify/test',
+      body: webhook == null ? const <String, dynamic>{} : {'webhook': webhook.toJson(withSecrets: true)},
+    );
+    return asMap(data);
+  }
+
+  Future<Map<String, dynamic>> remoteWipe({String scope = 'secrets_only'}) async {
+    final data = await _requestJson('POST', '/api/v1/admin/wipe', body: {'scope': scope});
+    return asMap(data);
+  }
+
+  Future<List<WorkSession>> listRemoteSessions() async {
+    final data = await _requestJson('GET', '/api/v1/sessions');
+    final rawList = data is List ? data : asList(asMap(data)['sessions']);
+    return rawList.whereType<Map<dynamic, dynamic>>().map((raw) {
+      final map = asMap(raw);
+      return WorkSession.fromJson({...map, if (asStr(map['node_id'] ?? map['nodeId']).isEmpty) 'node_id': _node.id});
+    }).toList();
+  }
+
+  Future<WorkSession> createRemoteSession({
+    required String workspaceId,
+    String? title,
+    String? modelRef,
+    WorkApprovalPolicy? approvalPolicy,
+    String? engineId,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions',
+      body: {
+        'workspace_id': workspaceId,
+        if (title != null && title.isNotEmpty) 'title': title,
+        if (modelRef != null && modelRef.isNotEmpty) 'model_ref': modelRef,
+        if (approvalPolicy != null) 'approval_policy': approvalPolicy.wire,
+        if (engineId != null && engineId.isNotEmpty) 'engine_id': engineId,
+      },
+    );
+    final map = asMap(data);
+    return WorkSession.fromJson({
+      ...map,
+      if (asStr(map['node_id'] ?? map['nodeId']).isEmpty) 'node_id': _node.id,
+      if (map['workspace_path'] == null && map['workspace_id'] == null && map['workspacePath'] == null)
+        'workspace_path': workspaceId,
+    });
+  }
+
+  // ------------------------------------------------------------- internals
+
+  Future<dynamic> _requestJson(String method, String path, {Map<String, String>? query, Object? body}) async {
+    final resp = await _requestRaw(
+      method,
+      path,
+      query: query,
+      extraHeaders: body == null ? const {} : const {'Content-Type': 'application/json'},
+      rawBody: body == null ? null : utf8.encode(body is String ? body : jsonEncode(body)),
+    );
+    if (resp.body.trim().isEmpty) return null;
+    return jsonDecode(resp.body);
+  }
+
+  Future<http.Response> _requestRaw(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Map<String, String> extraHeaders = const {},
+    List<int>? rawBody,
+    bool allowRefreshRetry = true,
+  }) async {
+    final uri = _joinPath(_node.baseUri, path).replace(queryParameters: query == null || query.isEmpty ? null : query);
+    final headers = await _authHeaders(method, uri.path);
+    headers.addAll(extraHeaders);
+
+    final req = http.Request(method, uri)..headers.addAll(headers);
+    if (rawBody != null) req.bodyBytes = rawBody;
+    final streamed = await _http.send(req).timeout(_requestTimeout);
+    final resp = await http.Response.fromStream(streamed).timeout(_requestTimeout);
+
+    if (resp.statusCode == 401 && allowRefreshRetry && await _tryRefreshToken()) {
+      return _requestRaw(
+        method,
+        path,
+        query: query,
+        extraHeaders: extraHeaders,
+        rawBody: rawBody,
+        allowRefreshRetry: false,
+      );
+    }
+
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw ApiException(
+        extractErrorMessage(resp.body, resp.reasonPhrase),
+        status: resp.statusCode,
+        body: resp.body,
+        retryAfter: parseRetryAfter(resp.headers['retry-after']),
+      );
+    }
+    return resp;
+  }
+
+  Future<bool> _tryRefreshToken() async {
+    if (_secrets.deviceId.isEmpty || _secrets.deviceEd25519PrivB64.isEmpty) return false;
+    try {
+      final uri = _joinPath(_node.baseUri, '/api/v1/auth/refresh');
+      final dpop = await buildDpopHeader(_secrets.deviceId, _secrets.deviceEd25519PrivB64, 'POST', uri.path);
+      final resp = await _http
+          .post(uri, headers: {'X-MewHub-DPoP': dpop, 'Content-Type': 'application/json'})
+          .timeout(_requestTimeout);
+      if (resp.statusCode < 200 || resp.statusCode >= 300) return false;
+      final map = asMap(jsonDecode(resp.body));
+      final token = asStr(map['access_token']);
+      if (token.isEmpty) return false;
+      _secrets = _secrets.copyWith(accessToken: token);
+      await _onTokenRefreshed?.call(token);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<Map<String, String>> _authHeaders(String method, String path) async {
+    final headers = <String, String>{};
+    if (_secrets.accessToken.isNotEmpty) {
+      headers['Authorization'] = 'Bearer ${_secrets.accessToken}';
+    }
+    if (_secrets.deviceId.isNotEmpty && _secrets.deviceEd25519PrivB64.isNotEmpty) {
+      headers['X-MewHub-DPoP'] = await buildDpopHeader(_secrets.deviceId, _secrets.deviceEd25519PrivB64, method, path);
+    }
+    return headers;
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    _wantConnected = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    await _teardownStreams();
+    _http.close();
+    await _eventsController.close();
+  }
+}
+
+Uri _resolveBaseUri(String rawAddress, int port, {required bool useTls}) {
+  final trimmed = rawAddress.trim().replaceAll(RegExp(r'/+$'), '');
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    final parsed = Uri.parse(trimmed);
+    if (!parsed.hasPort && port > 0 && port != (parsed.scheme == 'https' ? 443 : 80)) {
+      return parsed.replace(port: port);
+    }
+    return parsed;
+  }
+  final scheme = useTls ? 'https' : 'http';
+  final host = trimmed.contains(':') && !trimmed.startsWith('[') ? '[$trimmed]' : trimmed;
+  final parsed = Uri.parse('$scheme://$host');
+  return parsed.hasPort ? parsed : parsed.replace(port: port);
+}
+
+Uri _joinPath(Uri base, String suffix) {
+  final cleanBase = base.path.endsWith('/') ? base.path.substring(0, base.path.length - 1) : base.path;
+  final cleanSuffix = suffix.startsWith('/') ? suffix : '/$suffix';
+  return base.replace(path: '$cleanBase$cleanSuffix');
+}

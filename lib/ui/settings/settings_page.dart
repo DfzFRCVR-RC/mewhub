@@ -5,10 +5,12 @@ import '../../core/i18n.dart';
 import '../../core/util.dart';
 import '../../data/settings.dart';
 import '../../state/settings_store.dart';
+import '../../work/work_models.dart';
 import '../chat/prompt_templates_sheet.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import '../work/work_install_guide_card.dart';
 import 'accent_color_picker.dart';
 
 export 'accent_color_picker.dart' show CollapsibleAccentColorPicker;
@@ -20,6 +22,7 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final store = context.watch<SettingsStore>();
     final s = store.value;
+    final work = maybeWatchWorkState(context);
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final enabledProviders = s.providers.where((p) => p.enabled).length;
@@ -28,6 +31,43 @@ class SettingsPage extends StatelessWidget {
     final chatModel = s.findModel(s.chatModelId);
     final defaultProxy = s.proxies.where((e) => e.id == s.defaultProxyId).firstOrNull;
     final promptCount = s.allPromptTemplates.length;
+
+    // Remote Work dynamic status readouts (safe when WorkAppState is absent).
+    final workNodes = work?.nodes ?? const <WorkNode>[];
+    var onlineWorkNodes = 0;
+    int? bestWorkLatency;
+    var workConflictCount = 0;
+    if (work != null) {
+      for (final node in workNodes) {
+        final st = work.connectionStateFor(node.id);
+        final isOnline = st == WorkConnectionState.connected || st == WorkConnectionState.degradedSse || node.online;
+        if (isOnline) {
+          onlineWorkNodes++;
+          final ms = work.latencyFor(node.id);
+          if (ms != null && (bestWorkLatency == null || ms < bestWorkLatency)) {
+            bestWorkLatency = ms;
+          }
+        }
+        workConflictCount += work.conflictsFor(node.id).length;
+      }
+    }
+    final syncedProviderIds = <String>{for (final ids in s.work.syncedProvidersByNode.values) ...ids};
+    final workNodesSubtitle = workNodes.isEmpty
+        ? t('连接公网服务器，随时远程编程', 'Connect a remote server for coding')
+        : onlineWorkNodes > 0
+        ? t(
+            '$onlineWorkNodes/${workNodes.length} 在线${bestWorkLatency != null ? ' · ${bestWorkLatency}ms' : ''}',
+            '$onlineWorkNodes/${workNodes.length} online${bestWorkLatency != null ? ' · ${bestWorkLatency}ms' : ''}',
+          )
+        : t('${workNodes.length} 个节点 · 当前离线', '${workNodes.length} nodes · offline');
+    final workSyncSubtitle = workConflictCount > 0
+        ? t('$workConflictCount 项密钥冲突待解决', '$workConflictCount secret conflict(s)')
+        : syncedProviderIds.isNotEmpty
+        ? t('已授权同步 ${syncedProviderIds.length} 个供应商', '${syncedProviderIds.length} provider(s) authorized')
+        : t('按节点加密同步供应商与 MCP', 'E2EE sync for providers & MCP');
+    final workPrefSubtitle =
+        '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · '
+        '${s.work.globalWebhook.configured ? t('Webhook 已开启', 'Webhook on') : t('Webhook 未开启', 'Webhook off')}';
 
     // Harmonized category tints calibrated for both milk-light and espresso-dark palettes.
     Color tint(Color light, Color night) => dark ? night : light;
@@ -228,6 +268,33 @@ class SettingsPage extends StatelessWidget {
               ),
               SettingsGroup(
                 index: 3,
+                title: t('远端工作', 'Remote Work'),
+                children: [
+                  nav(
+                    Icons.dns_outlined,
+                    t('工作节点', 'Work nodes'),
+                    '/work/nodes',
+                    color: cTeal,
+                    subtitle: workNodesSubtitle,
+                  ),
+                  nav(
+                    Icons.vpn_key_outlined,
+                    t('密钥与配置同步', 'Secrets & config sync'),
+                    '/work/sync',
+                    color: cIndigo,
+                    subtitle: workSyncSubtitle,
+                  ),
+                  nav(
+                    Icons.tune_rounded,
+                    t('工作偏好与提醒', 'Work preferences & alerts'),
+                    '/work/preferences',
+                    color: cAmber,
+                    subtitle: workPrefSubtitle,
+                  ),
+                ],
+              ),
+              SettingsGroup(
+                index: 4,
                 title: t('扩展', 'Extensions'),
                 children: [
                   nav(
@@ -276,7 +343,7 @@ class SettingsPage extends StatelessWidget {
                 ],
               ),
               SettingsGroup(
-                index: 4,
+                index: 5,
                 title: t('数据', 'Data'),
                 children: [
                   nav(
@@ -308,7 +375,7 @@ class SettingsPage extends StatelessWidget {
                 ],
               ),
               SettingsGroup(
-                index: 5,
+                index: 6,
                 children: [
                   nav(
                     Icons.info_outline_rounded,

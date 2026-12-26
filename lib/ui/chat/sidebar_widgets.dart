@@ -9,10 +9,16 @@ import '../../core/release_update.dart';
 import '../../data/chat_folder.dart';
 import '../../data/usage_statistics.dart';
 import '../../state/app_state.dart';
+import '../../work/work.dart';
 import '../theme.dart';
+import '../widgets/motion.dart';
+import '../work/work_node_detail_page.dart';
+import '../work/workspace_shell.dart';
 import 'compact_popover.dart';
 
 /// A compact update card in the gap between the profile and today's usage.
+/// Also surfaces a gentle remote WorkPack update reminder when any paired
+/// node reports a newer WorkPack release.
 class SidebarReleaseNotice extends StatefulWidget {
   const SidebarReleaseNotice({super.key, this.releaseUpdate});
 
@@ -41,66 +47,298 @@ class _SidebarReleaseNoticeState extends State<SidebarReleaseNotice> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<ReleaseUpdate?>(
-    future: _future,
-    builder: (context, snapshot) {
-      final update = snapshot.data;
-      if (update == null) return const SizedBox.shrink();
-      final scheme = Theme.of(context).colorScheme;
-      final version = update.version.startsWith('v') ? update.version : 'v${update.version}';
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-        child: Material(
-          color: scheme.secondaryContainer,
-          shape: RoundedRectangleBorder(
-            borderRadius: MewRadius.rMd,
-            side: BorderSide(color: scheme.primary.withValues(alpha: 0.22), width: 0.8),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            key: const ValueKey('release-update-notice'),
-            borderRadius: MewRadius.rMd,
-            onTap: () async {
-              try {
-                await launchUrl(update.url, mode: LaunchMode.externalApplication);
-              } catch (_) {
-                // Keep the drawer usable if no browser is available.
-              }
-            },
-            child: SizedBox(
-              height: 52,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Row(
-                  children: [
-                    Icon(Icons.new_releases_rounded, size: 20, color: scheme.primary),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        t('有新版本 $version', 'New version $version'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleSmall
-                            ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSecondaryContainer),
+  Widget build(BuildContext context) {
+    final work = maybeWatchWorkState(context);
+    final packNodes = work?.nodesWithPackUpdate ?? const <WorkNode>[];
+
+    return FutureBuilder<ReleaseUpdate?>(
+      future: _future,
+      builder: (context, snapshot) {
+        final update = snapshot.data;
+        if (update == null && packNodes.isEmpty) return const SizedBox.shrink();
+        final scheme = Theme.of(context).colorScheme;
+
+        Widget? appCard;
+        if (update != null) {
+          final version = update.version.startsWith('v') ? update.version : 'v${update.version}';
+          appCard = Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+            child: Material(
+              color: scheme.secondaryContainer,
+              shape: RoundedRectangleBorder(
+                borderRadius: MewRadius.rMd,
+                side: BorderSide(color: scheme.primary.withValues(alpha: 0.22), width: 0.8),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('release-update-notice'),
+                borderRadius: MewRadius.rMd,
+                onTap: () async {
+                  try {
+                    await launchUrl(update.url, mode: LaunchMode.externalApplication);
+                  } catch (_) {
+                    // Keep the drawer usable if no browser is available.
+                  }
+                },
+                child: SizedBox(
+                  height: 52,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    child: Row(
+                      children: [
+                        Icon(Icons.new_releases_rounded, size: 20, color: scheme.primary),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            t('有新版本 $version', 'New version $version'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.titleSmall
+                                ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSecondaryContainer),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          t('查看', 'View'),
+                          style: Theme.of(context).textTheme.labelMedium
+                              ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(Icons.chevron_right_rounded, size: 17, color: scheme.primary),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
+        if (packNodes.isEmpty) return appCard!;
+
+        final targetNode = packNodes.first;
+        final nextVer = targetNode.availablePackVersion ?? work?.packStatusFor(targetNode.id)?.availableVersion ?? '';
+        final packCard = Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+          child: Material(
+            color: scheme.tertiaryContainer.withValues(alpha: 0.65),
+            shape: RoundedRectangleBorder(
+              borderRadius: MewRadius.rMd,
+              side: BorderSide(color: scheme.tertiary.withValues(alpha: 0.28), width: 0.8),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: const ValueKey('work-pack-update-notice'),
+              borderRadius: MewRadius.rMd,
+              onTap: () {
+                FocusManager.instance.primaryFocus?.unfocus();
+                unawaited(
+                  Navigator.of(context)
+                      .push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: targetNode.id))),
+                );
+              },
+              child: SizedBox(
+                height: 52,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  child: Row(
+                    children: [
+                      Icon(Icons.system_update_alt_rounded, size: 19, color: scheme.tertiary),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              nextVer.isNotEmpty
+                                  ? t('节点拓展包可更新 $nextVer', 'WorkPack update $nextVer')
+                                  : t('节点拓展包有新版本', 'WorkPack update available'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onTertiaryContainer),
+                            ),
+                            Text(
+                              packNodes.length == 1
+                                  ? targetNode.name
+                                  : t(
+                                      '${targetNode.name} 等 ${packNodes.length} 台节点',
+                                      '${targetNode.name} +${packNodes.length - 1} more',
+                                    ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(color: scheme.onTertiaryContainer.withValues(alpha: 0.8)),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      t('查看', 'View'),
-                      style: Theme.of(context).textTheme.labelMedium
-                          ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(width: 2),
-                    Icon(Icons.chevron_right_rounded, size: 17, color: scheme.primary),
-                  ],
+                      const SizedBox(width: 6),
+                      Text(
+                        t('热更', 'Update'),
+                        style: Theme.of(context).textTheme.labelMedium
+                            ?.copyWith(color: scheme.tertiary, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(Icons.chevron_right_rounded, size: 17, color: scheme.tertiary),
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
+        );
+
+        if (appCard == null) return packCard;
+        return Column(mainAxisSize: MainAxisSize.min, children: [appCard, packCard]);
+      },
+    );
+  }
+}
+
+/// Dual-mode segmented capsule placed beneath [SidebarTodayUsage] for toggling
+/// smoothly between Chat Mode and Remote Work Mode.
+class SidebarModeToggle extends StatelessWidget {
+  const SidebarModeToggle({
+    super.key,
+    required this.mode,
+    required this.onChanged,
+    this.runningCount = 0,
+    this.pendingApprovals = 0,
+  });
+
+  final AppWorkspaceMode mode;
+  final ValueChanged<AppWorkspaceMode> onChanged;
+  final int runningCount;
+  final int pendingApprovals;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final isWork = mode == AppWorkspaceMode.work;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+      child: Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.72 : 0.82),
+          borderRadius: MewRadius.rPill,
+          border: Border.all(color: mew.cardBorder.withValues(alpha: 0.75), width: 0.8),
         ),
-      );
-    },
-  );
+        child: Row(
+          children: [
+            Expanded(
+              child: _ModeSegment(
+                key: const ValueKey('sidebar-mode-chat'),
+                selected: !isWork,
+                icon: Icons.chat_bubble_outline_rounded,
+                label: t('聊天', 'Chat'),
+                onTap: () => onChanged(AppWorkspaceMode.chat),
+              ),
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: _ModeSegment(
+                key: const ValueKey('sidebar-mode-work'),
+                selected: isWork,
+                icon: Icons.bolt_rounded,
+                label: t('工作', 'Work'),
+                badgeCount: pendingApprovals,
+                runningDot: pendingApprovals == 0 && runningCount > 0,
+                onTap: () => onChanged(AppWorkspaceMode.work),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ModeSegment extends StatelessWidget {
+  const _ModeSegment({
+    super.key,
+    required this.selected,
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.badgeCount = 0,
+    this.runningDot = false,
+  });
+
+  final bool selected;
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final int badgeCount;
+  final bool runningDot;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: MewRadius.rPill,
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: MewMotion.duration(context, MewMotion.fast),
+          curve: MewMotion.decelerate,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            color: selected ? mew.elevatedSurface : Colors.transparent,
+            borderRadius: MewRadius.rPill,
+            boxShadow: selected ? MewShadows.soft(context) : null,
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15.5, color: selected ? scheme.primary : scheme.onSurfaceVariant),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: theme.textTheme.labelLarge?.copyWith(
+                  fontSize: 13,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                  color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                ),
+              ),
+              if (badgeCount > 0) ...[
+                const SizedBox(width: 5),
+                Container(
+                  constraints: const BoxConstraints(minWidth: 16),
+                  height: 16,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(color: scheme.error, borderRadius: MewRadius.rPill),
+                  child: Text(
+                    badgeCount > 9 ? '9+' : '$badgeCount',
+                    style: TextStyle(color: scheme.onError, fontSize: 9.5, fontWeight: FontWeight.w800, height: 1),
+                  ),
+                ),
+              ] else if (runningDot) ...[
+                const SizedBox(width: 6),
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class SidebarQuickLinks extends StatelessWidget {

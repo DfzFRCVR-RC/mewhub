@@ -1,0 +1,470 @@
+package config
+
+import (
+	"bufio"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+const (
+	// LowMemoryThresholdBytes is 2 GiB; hosts below this automatically enable LowMemoryProfile.
+	LowMemoryThresholdBytes uint64 = 2 * 1024 * 1024 * 1024
+
+	DefaultListenAddr     = "0.0.0.0"
+	DefaultListenPort     = 8443
+	DefaultVaultMode      = "machine_sealed"
+	DefaultApprovalPolicy = "ask"
+	DefaultUpdateChannel  = "stable"
+	DefaultApprovalSec    = 1800
+	DefaultIdleSleepSec   = 900
+)
+
+// Paths holds all resolved filesystem locations for a MewHub node.
+type Paths struct {
+	HomeDir      string
+	DataDir      string
+	ConfigFile   string
+	DBFile       string
+	VaultDir     string
+	BlobsDir     string
+	RuntimesDir  string
+	ReleasesDir  string
+	StagingDir   string
+	StateDir     string
+	CertsDir     string
+	SkillsDir    string
+	CurrentLink  string
+	PreviousLink string
+}
+
+// ResolvePaths resolves installation and data paths according to MEWHUB_HOME and privileges.
+//   - If MEWHUB_HOME is set: both install and data directories live under $MEWHUB_HOME.
+//   - Else on Linux as root (euid == 0): HomeDir=/opt/mewhub, DataDir=/var/lib/mewhub.
+//   - Else (non-root Linux, macOS, etc.): ~/.local/share/mewhub.
+func ResolvePaths() Paths {
+	return ResolvePathsWithEnv(os.Getenv("MEWHUB_HOME"), runtime.GOOS, os.Geteuid())
+}
+
+// ResolvePathsWithEnv resolves paths deterministically given explicit environment inputs.
+func ResolvePathsWithEnv(envHome, goos string, euid int) Paths {
+	var homeDir, dataDir string
+	if strings.TrimSpace(envHome) != "" {
+		homeDir = filepath.Clean(envHome)
+		dataDir = filepath.Join(homeDir, "data")
+	} else if goos == "linux" && euid == 0 {
+		homeDir = "/opt/mewhub"
+		dataDir = "/var/lib/mewhub"
+	} else {
+		userHome, err := os.UserHomeDir()
+		if err != nil || userHome == "" {
+			userHome = "."
+		}
+		homeDir = filepath.Join(userHome, ".local", "share", "mewhub")
+		dataDir = filepath.Join(homeDir, "data")
+	}
+
+	return Paths{
+		HomeDir:      homeDir,
+		DataDir:      dataDir,
+		ConfigFile:   filepath.Join(dataDir, "config.json"),
+		DBFile:       filepath.Join(dataDir, "mewhub.db"),
+		VaultDir:     filepath.Join(dataDir, "vault"),
+		BlobsDir:     filepath.Join(dataDir, "blobs"),
+		RuntimesDir:  filepath.Join(dataDir, "runtimes"),
+		ReleasesDir:  filepath.Join(homeDir, "releases"),
+		StagingDir:   filepath.Join(homeDir, "staging"),
+		StateDir:     filepath.Join(homeDir, "state"),
+		CertsDir:     filepath.Join(dataDir, "certs"),
+		SkillsDir:    filepath.Join(dataDir, "skills"),
+		CurrentLink:  filepath.Join(homeDir, "current"),
+		PreviousLink: filepath.Join(homeDir, "previous"),
+	}
+}
+
+// EnsureDirs creates all required directories with least-privilege permissions.
+func (p Paths) EnsureDirs() error {
+	publicDirs := []string{
+		p.HomeDir,
+		p.DataDir,
+		p.ReleasesDir,
+		p.StagingDir,
+		p.SkillsDir,
+		p.RuntimesDir,
+		p.BlobsDir,
+	}
+	for _, dir := range publicDirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create dir %s: %w", dir, err)
+		}
+	}
+	privateDirs := []string{
+		p.VaultDir,
+		p.CertsDir,
+		p.StateDir,
+	}
+	for _, dir := range privateDirs {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create private dir %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// WebhookConfig configures an asynchronous notification webhook.
+type WebhookConfig struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name,omitempty"`
+	Provider string   `json:"provider"` // bark | ntfy | gotify | telegram | pushdeer | custom
+	URL      string   `json:"url"`
+	Token    string   `json:"token,omitempty"`
+	ChatID   string   `json:"chat_id,omitempty"`
+	Enabled  bool     `json:"enabled"`
+	Events   []string `json:"events,omitempty"`
+}
+
+// WorkspaceConfig defines a registered local project workspace on the node.
+type WorkspaceConfig struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Path           string `json:"path"`
+	DefaultEngine  string `json:"default_engine,omitempty"`
+	DefaultModel   string `json:"default_model,omitempty"`
+	ApprovalPolicy string `json:"approval_policy,omitempty"`
+	SandboxNetwork bool   `json:"sandbox_network,omitempty"`
+}
+
+// MemoryProfile defines resource limits derived from system memory.
+type MemoryProfile struct {
+	LowMemory          bool
+	MaxConcurrentTurns int
+	MaxBlobCacheBytes  int64
+	MaxReplayEvents    int
+	MaxDeltaBuffer     int
+}
+
+// ServerConfig is the persistent configuration for mewhubd.
+type ServerConfig struct {
+	NodeID                string            `json:"node_id"`
+	NodeName              string            `json:"node_name"`
+	ListenAddr            string            `json:"listen_addr"`
+	ListenPort            int               `json:"listen_port"`
+	Domain                string            `json:"domain,omitempty"`
+	PublicIP              string            `json:"public_ip,omitempty"`
+	BehindProxy           bool              `json:"behind_proxy,omitempty"`
+	CustomCertFile        string            `json:"custom_cert_file,omitempty"`
+	CustomKeyFile         string            `json:"custom_key_file,omitempty"`
+	ACMEEnabled           bool              `json:"acme_enabled,omitempty"`
+	ACMEEmail             string            `json:"acme_email,omitempty"`
+	AccessSecretHash      string            `json:"access_secret_hash"`
+	NodeEd25519Priv       string            `json:"node_ed25519_priv"`
+	NodeEd25519Pub        string            `json:"node_ed25519_pub"`
+	NodeX25519Priv        string            `json:"node_x25519_priv"`
+	NodeX25519Pub         string            `json:"node_x25519_pub"`
+	VaultMode             string            `json:"vault_mode"`
+	DefaultApprovalPolicy string            `json:"default_approval_policy"`
+	LowMemoryMode         bool              `json:"low_memory_mode"`
+	MaxConcurrentTurns    int               `json:"max_concurrent_turns"`
+	ApprovalTimeoutSec    int               `json:"approval_timeout_sec"`
+	IdleSleepSec          int               `json:"idle_sleep_sec"`
+	UpdateChannel         string            `json:"update_channel"`
+	MirrorPrefix          string            `json:"mirror_prefix,omitempty"`
+	UpstreamProxy         string            `json:"upstream_proxy,omitempty"`
+	PinnedUpdatePubKey    string            `json:"pinned_update_pub_key,omitempty"`
+	Webhooks              []WebhookConfig   `json:"webhooks,omitempty"`
+	Workspaces            []WorkspaceConfig `json:"workspaces,omitempty"`
+}
+
+// DefaultConfig creates a sensible default ServerConfig and applies automatic memory profiling.
+func DefaultConfig() *ServerConfig {
+	hostname, _ := os.Hostname()
+	if hostname == "" {
+		hostname = "mewhub-node"
+	}
+	cfg := &ServerConfig{
+		NodeName:              hostname,
+		ListenAddr:            DefaultListenAddr,
+		ListenPort:            DefaultListenPort,
+		VaultMode:             DefaultVaultMode,
+		DefaultApprovalPolicy: DefaultApprovalPolicy,
+		MaxConcurrentTurns:    3,
+		ApprovalTimeoutSec:    DefaultApprovalSec,
+		IdleSleepSec:          DefaultIdleSleepSec,
+		UpdateChannel:         DefaultUpdateChannel,
+		Workspaces:            []WorkspaceConfig{},
+		Webhooks:              []WebhookConfig{},
+	}
+	if DetectLowMemoryProfile() {
+		ApplyLowMemoryProfile(cfg)
+	}
+	return cfg
+}
+
+// ApplyLowMemoryProfile tunes ServerConfig for <2GB RAM hosts (e.g., 1GB VPS / Raspberry Pi).
+func ApplyLowMemoryProfile(cfg *ServerConfig) {
+	if cfg == nil {
+		return
+	}
+	cfg.LowMemoryMode = true
+	if cfg.MaxConcurrentTurns <= 0 || cfg.MaxConcurrentTurns > 1 {
+		cfg.MaxConcurrentTurns = 1
+	}
+	if cfg.IdleSleepSec <= 0 || cfg.IdleSleepSec > 300 {
+		cfg.IdleSleepSec = 300
+	}
+}
+
+// MemoryProfile returns runtime tuning parameters derived from cfg.LowMemoryMode.
+func (c *ServerConfig) MemoryProfile() MemoryProfile {
+	if c.LowMemoryMode {
+		return MemoryProfile{
+			LowMemory:          true,
+			MaxConcurrentTurns: 1,
+			MaxBlobCacheBytes:  64 * 1024 * 1024,
+			MaxReplayEvents:    500,
+			MaxDeltaBuffer:     4096,
+		}
+	}
+	turns := c.MaxConcurrentTurns
+	if turns <= 0 {
+		turns = 3
+	}
+	return MemoryProfile{
+		LowMemory:          false,
+		MaxConcurrentTurns: turns,
+		MaxBlobCacheBytes:  256 * 1024 * 1024,
+		MaxReplayEvents:    2000,
+		MaxDeltaBuffer:     4096,
+	}
+}
+
+// ListenAddress returns the formatted host:port bind string.
+func (c *ServerConfig) ListenAddress() string {
+	addr := c.ListenAddr
+	if addr == "" {
+		addr = DefaultListenAddr
+	}
+	port := c.ListenPort
+	if port <= 0 {
+		port = DefaultListenPort
+	}
+	if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
+		return fmt.Sprintf("[%s]:%d", addr, port)
+	}
+	return fmt.Sprintf("%s:%d", addr, port)
+}
+
+// EnsureNodeKeys generates Ed25519 identity and X25519 E2EE keypairs if missing.
+func EnsureNodeKeys(cfg *ServerConfig) error {
+	if cfg.NodeEd25519Priv == "" || cfg.NodeEd25519Pub == "" {
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return fmt.Errorf("generate ed25519 key: %w", err)
+		}
+		cfg.NodeEd25519Priv = base64.RawURLEncoding.EncodeToString(priv)
+		cfg.NodeEd25519Pub = base64.RawURLEncoding.EncodeToString(pub)
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = "ed25519:" + cfg.NodeEd25519Pub
+	}
+	if cfg.NodeX25519Priv == "" || cfg.NodeX25519Pub == "" {
+		priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			return fmt.Errorf("generate x25519 key: %w", err)
+		}
+		cfg.NodeX25519Priv = base64.RawURLEncoding.EncodeToString(priv.Bytes())
+		cfg.NodeX25519Pub = base64.RawURLEncoding.EncodeToString(priv.PublicKey().Bytes())
+	}
+	return nil
+}
+
+// Ed25519PrivateKey decodes the node's Ed25519 private key.
+func (c *ServerConfig) Ed25519PrivateKey() (ed25519.PrivateKey, error) {
+	b, err := base64.RawURLEncoding.DecodeString(c.NodeEd25519Priv)
+	if err != nil {
+		return nil, fmt.Errorf("decode node ed25519 priv: %w", err)
+	}
+	if len(b) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("invalid ed25519 priv length %d", len(b))
+	}
+	return ed25519.PrivateKey(b), nil
+}
+
+// X25519PrivateKey decodes the node's X25519 private key.
+func (c *ServerConfig) X25519PrivateKey() (*ecdh.PrivateKey, error) {
+	b, err := base64.RawURLEncoding.DecodeString(c.NodeX25519Priv)
+	if err != nil {
+		return nil, fmt.Errorf("decode node x25519 priv: %w", err)
+	}
+	return ecdh.X25519().NewPrivateKey(b)
+}
+
+// Normalize fills in missing defaults on a loaded config.
+func (c *ServerConfig) Normalize() {
+	if c.ListenAddr == "" {
+		c.ListenAddr = DefaultListenAddr
+	}
+	if c.ListenPort <= 0 {
+		c.ListenPort = DefaultListenPort
+	}
+	if c.VaultMode == "" {
+		c.VaultMode = DefaultVaultMode
+	}
+	if c.DefaultApprovalPolicy == "" {
+		c.DefaultApprovalPolicy = DefaultApprovalPolicy
+	}
+	if c.ApprovalTimeoutSec <= 0 {
+		c.ApprovalTimeoutSec = DefaultApprovalSec
+	}
+	if c.IdleSleepSec <= 0 {
+		c.IdleSleepSec = DefaultIdleSleepSec
+	}
+	if c.UpdateChannel == "" {
+		c.UpdateChannel = DefaultUpdateChannel
+	}
+	if c.MaxConcurrentTurns <= 0 {
+		if c.LowMemoryMode {
+			c.MaxConcurrentTurns = 1
+		} else {
+			c.MaxConcurrentTurns = 3
+		}
+	}
+	if c.NodeName == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			c.NodeName = h
+		} else {
+			c.NodeName = "mewhub-node"
+		}
+	}
+}
+
+// Load reads and parses ServerConfig from disk.
+func Load(path string) (*ServerConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg ServerConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	cfg.Normalize()
+	return &cfg, nil
+}
+
+// Save atomically writes ServerConfig to disk with 0600 permissions.
+func Save(path string, cfg *ServerConfig) error {
+	if cfg == nil {
+		return errors.New("nil config")
+	}
+	cfg.Normalize()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	raw, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	raw = append(raw, '\n')
+
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open temp config: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename config: %w", err)
+	}
+	return nil
+}
+
+// DetectTotalMemoryBytes returns the host total RAM in bytes on Linux by reading /proc/meminfo.
+// On platforms without /proc/meminfo, returns (0, ErrMemoryUnavailable).
+var ErrMemoryUnavailable = errors.New("system memory info unavailable")
+
+func DetectTotalMemoryBytes() (uint64, error) {
+	f, err := os.Open("/proc/meminfo")
+	if err != nil {
+		return 0, ErrMemoryUnavailable
+	}
+	defer f.Close()
+	return ParseProcMeminfo(f)
+}
+
+// ParseProcMeminfo parses MemTotal from a Linux /proc/meminfo stream and returns bytes.
+func ParseProcMeminfo(r io.Reader) (uint64, error) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0, fmt.Errorf("malformed MemTotal line: %q", line)
+		}
+		val, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse MemTotal: %w", err)
+		}
+		unit := "kB"
+		if len(fields) >= 3 {
+			unit = strings.ToLower(fields[2])
+		}
+		switch unit {
+		case "kb", "kib":
+			return val * 1024, nil
+		case "mb", "mib":
+			return val * 1024 * 1024, nil
+		case "gb", "gib":
+			return val * 1024 * 1024 * 1024, nil
+		case "b":
+			return val, nil
+		default:
+			return val * 1024, nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, ErrMemoryUnavailable
+}
+
+// IsLowMemoryBytes returns true when totalBytes > 0 and below LowMemoryThresholdBytes (2 GiB).
+func IsLowMemoryBytes(totalBytes uint64) bool {
+	return totalBytes > 0 && totalBytes < LowMemoryThresholdBytes
+}
+
+// DetectLowMemoryProfile inspects system memory and returns true when RAM < 2 GiB.
+func DetectLowMemoryProfile() bool {
+	total, err := DetectTotalMemoryBytes()
+	if err != nil {
+		return false
+	}
+	return IsLowMemoryBytes(total)
+}
