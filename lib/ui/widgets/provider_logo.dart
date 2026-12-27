@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 
 import '../../ai/provider_config.dart';
-import '../../core/i18n.dart';
 import '../../data/provider_branding.dart';
 import '../theme.dart';
 

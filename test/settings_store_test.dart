@@ -26,7 +26,7 @@ void main() {
 
   test('secrets are kept out of settings.json and restored on load', () async {
     final store = await SettingsStore.load();
-    final p = ProviderConfig(id: 'test-gateway', name: 'Test Gateway', baseUrl: 'https://example.com/v1');
+    final p = ProviderConfig(kind: ProviderKind.openai, id: 'test-gateway', name: 'Test Gateway', baseUrl: 'https://example.com/v1');
     store.upsertProvider(p);
     store.upsertProvider(p.copyWith(apiKey: 'sk-super-secret', enabled: true));
     store.update(

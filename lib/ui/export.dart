@@ -23,7 +23,7 @@ class ConversationExport {
     for (final m in c.currentMessages) {
       final who = switch (m.role) {
         Role.user => 'User',
-        Role.assistant => '${m.modelName ?? 'Assistant'}',
+        Role.assistant => m.modelName ?? 'Assistant',
         _ => m.role.name,
       };
       b.writeln('### $who · ${formatDateTime(m.createdAt)}\n');

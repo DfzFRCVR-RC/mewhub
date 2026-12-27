@@ -391,7 +391,7 @@ void main() {
       addTearDown(() => HttpOverrides.global = prevOverrides);
 
       // Add a user provider with an API key so it is pre-selected in the initial sync dialog
-      store.upsertProvider(ProviderConfig(id: _fixtureProviderId, name: 'Fixture Gateway', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-zako-test-key'));
+      store.upsertProvider(ProviderConfig(kind: ProviderKind.openai, id: _fixtureProviderId, name: 'Fixture Gateway', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-zako-test-key'));
       await tester.runAsync(store.flush);
 
       var snapshotReceived = false;
