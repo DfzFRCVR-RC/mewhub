@@ -66,7 +66,7 @@ void main() {
     http.Client api(String tag, {int status = 200}) => MockClient(
       (_) async => http.Response(
         '{"tag_name":"$tag","body":"Fixes and improvements",'
-        '"html_url":"https://github.com/mizaawa/mewhub/releases/tag/$tag"}',
+        '"html_url":"https://github.com/DfzFRCVR-RC/mewhub/releases/tag/$tag"}',
         status,
       ),
     );
@@ -74,7 +74,7 @@ void main() {
     final next = await checkForReleaseUpdate(client: api('v1.2.1'), currentVersion: '1.2.0');
     expect(next?.version, 'v1.2.1');
     expect(next?.notes, 'Fixes and improvements');
-    expect(next?.url.path, '/mizaawa/mewhub/releases/tag/v1.2.1');
+    expect(next?.url.path, '/DfzFRCVR-RC/mewhub/releases/tag/v1.2.1');
     expect(await checkForReleaseUpdate(client: api('v1.2.0'), currentVersion: '1.2.0'), isNull);
     expect(await checkForReleaseUpdate(client: api('v1.1.9'), currentVersion: '1.2.0'), isNull);
     expect(await checkForReleaseUpdate(client: api('v1.3.0', status: 403), currentVersion: '1.2.0'), isNull);
@@ -124,7 +124,7 @@ void main() {
     final release = ReleaseUpdate(
       version: 'v1.3.0',
       notes: 'First\nSecond\nThird\nFourth\nFifth\nSixth',
-      url: Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v1.3.0'),
+      url: Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v1.3.0'),
       publishedAt: DateTime(2026, 12, 20),
     );
     await tester.pumpWidget(
@@ -157,7 +157,7 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey('release-update-copy-link')));
     await tester.pump();
-    expect(copiedText, 'https://github.com/mizaawa/mewhub/releases/tag/v1.3.0');
+    expect(copiedText, 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v1.3.0');
     await tester.pump(const Duration(seconds: 3));
     await tester.pumpAndSettle();
 
@@ -197,7 +197,7 @@ void main() {
         version: 'v2.0.1',
         title: 'MewHub 2.0.1',
         notes: '- Fixed update notice persistence\n- Added floating assistant switcher',
-        url: Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v2.0.1'),
+        url: Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1'),
         publishedAt: DateTime(2026, 12, 26),
       ),
     );

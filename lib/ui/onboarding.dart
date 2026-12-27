@@ -260,7 +260,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
       children: [
         EntranceFx(
           child: Text(
-            t('手动添加模型服务', 'Add a model service'),
+            t('已内置官方供应商', 'Official provider included'),
             style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
           ),
         ),
@@ -269,8 +269,8 @@ class _OnboardingPageState extends State<OnboardingPage> {
           index: 1,
           child: Text(
             t(
-              '本应用不提供任何预设供应商。进入 设置 → 供应商 自行添加 API 地址与密钥即可开始对话。',
-              'No providers are preconfigured. Go to Settings → Providers to add your own endpoint and API key.',
+              '已内置官方供应商 Miaowu（miaoapi.ciyo.kdns.fr），填写 API 密钥即可开始对话；也可以进入 设置 → 供应商 自行添加其他 API 地址。',
+              'The official Miaowu provider (miaoapi.ciyo.kdns.fr) is built in. Enter an API key to start, or add your own endpoints in Settings → Providers.',
             ),
             style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
           ),

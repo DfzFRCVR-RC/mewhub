@@ -31,10 +31,35 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
+      - name: Restore signing key
+        id: sign
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing Android signing secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
+          echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+
       - name: Build release APK (split per ABI, smaller packages)
+        env:
+          MEWHUB_KEYSTORE_PATH: ${{ steps.sign.outputs.path }}
+          MEWHUB_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          MEWHUB_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          MEWHUB_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           flutter build apk --release --split-per-abi \
-            --build-number=${{ github.run_number }} \
+            --build-name=2.3.1 --build-number=${{ github.run_number }} \
             --android-project-arg=force-version-code-ignoring-abi=true
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/MewHub-android-arm64-v8a.apk

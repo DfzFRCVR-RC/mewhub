@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # MewHub Work Mode One-Click Bootstrapper (Linux & macOS)
-# Docs: https://github.com/mizaawa/mewhub/blob/main/docs/work-mode.md
+# Docs: https://github.com/DfzFRCVR-RC/mewhub/blob/main/docs/work-mode.md
 set -euo pipefail
 
-REPO_OWNER="mizaawa"
+REPO_OWNER="DfzFRCVR-RC"
 REPO_NAME="mewhub"
 MANIFEST_BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/workpack-manifest.json"
 

@@ -154,7 +154,7 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
         final modelLabel = agent.modelRef.trim().isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef);
         final effortLabel = agent.reasoningEffort.trim().isEmpty
             ? ''
-            : WorkReasoningEffort.fromWire(agent.reasoningEffort).label.replaceFirst(RegExp(r'^✦\s*'), '');
+            : WorkReasoningEffort.fromWire(agent.reasoningEffort).label;
         final canRefresh = _connectedTransport != null && _sessionId.isNotEmpty;
 
         final reduced = _fetchedEvents.isEmpty ? const WorkReducedState() : WorkEventReducer.reduce(_fetchedEvents);

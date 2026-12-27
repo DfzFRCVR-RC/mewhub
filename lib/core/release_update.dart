@@ -11,9 +11,9 @@ import 'package:xml/xml.dart';
 import 'net.dart';
 import 'paths.dart';
 
-const latestReleaseApi = 'https://api.github.com/repos/mizaawa/mewhub/releases/latest';
-const latestReleaseWebUrl = 'https://github.com/mizaawa/mewhub/releases/latest';
-const releasesAtomUrl = 'https://github.com/mizaawa/mewhub/releases.atom';
+const latestReleaseApi = 'https://api.github.com/repos/DfzFRCVR-RC/mewhub/releases/latest';
+const latestReleaseWebUrl = 'https://github.com/DfzFRCVR-RC/mewhub/releases/latest';
+const releasesAtomUrl = 'https://github.com/DfzFRCVR-RC/mewhub/releases.atom';
 
 final _appReleaseTagPattern = RegExp(
   r'^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$',
@@ -24,7 +24,7 @@ final _lenientVersionPattern = RegExp(
   caseSensitive: false,
 );
 final _digitsOnlyPattern = RegExp(r'^\d+$');
-final _releaseTagPathPattern = RegExp(r'^/mizaawa/mewhub/releases/tag/([^/?#]+)/?$');
+final _releaseTagPathPattern = RegExp(r'^/DfzFRCVR-RC/mewhub/releases/tag/([^/?#]+)/?$');
 final _htmlCommentPattern = RegExp(r'<!--[\s\S]*?-->');
 final _htmlScriptStylePattern = RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
 final _htmlTablePattern = RegExp(r'<table\b[^>]*>[\s\S]*?</table>', caseSensitive: false);
@@ -361,7 +361,7 @@ Future<ReleaseCheckResult> fetchReleaseUpdate({
       }
       final atomLimit = timeout < const Duration(seconds: 6) ? timeout : const Duration(seconds: 6);
       final atom = await _fetchAtomEntry(tag: tag, send: send, timeout: atomLimit);
-      final tagUrl = Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/${Uri.encodeComponent(tag)}');
+      final tagUrl = Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/${Uri.encodeComponent(tag)}');
       return ReleaseCheckResult(
         status: ReleaseCheckStatus.updateAvailable,
         update: ReleaseUpdate(

@@ -1279,7 +1279,10 @@ class _Welcome extends StatelessWidget {
                 child: Text(
                   hasModel
                       ? t('今天想聊点什么？', 'What shall we talk about?')
-                      : t('先去设置里添加一个供应商吧', 'Add a provider in Settings to begin'),
+                      : t(
+                          '在设置里进入 Miaowu 供应商，填写 API 密钥后选择模型即可开始',
+                          'Open the Miaowu provider in Settings, save an API key and pick a model to begin',
+                        ),
                   style: theme.textTheme.bodyLarge?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ),
@@ -1343,7 +1346,7 @@ class _Welcome extends StatelessWidget {
                   child: FilledButton.icon(
                     onPressed: () => Navigator.of(context).pushNamed('/providers'),
                     icon: const Icon(Icons.hub_outlined),
-                    label: Text(t('添加供应商', 'Add a provider')),
+                    label: Text(t('前往供应商设置', 'Open provider settings')),
                   ),
                 ),
             ],

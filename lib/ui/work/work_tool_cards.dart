@@ -604,7 +604,7 @@ class WorkAssistantMessageCard extends StatelessWidget {
               if (effortLabel != null) ...[
                 const SizedBox(width: 6),
                 MewPillBadge(
-                  label: isUltraEffort ? effortLabel.replaceFirst(RegExp(r'^✦\s*'), '') : effortLabel,
+                  label: effortLabel,
                   icon: isUltraEffort ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
                   color: effortColor,
                   compact: true,

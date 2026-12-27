@@ -72,14 +72,14 @@ void main() {
 
   group('ReleaseUpdate', () {
     test('formats displayVersion consistently', () {
-      final url = Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v2.0.1');
+      final url = Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1');
       expect(ReleaseUpdate(version: 'v2.0.1', notes: '', url: url).displayVersion, 'v2.0.1');
       expect(ReleaseUpdate(version: 'V2.0.1', notes: '', url: url).displayVersion, 'v2.0.1');
       expect(ReleaseUpdate(version: '2.0.1', notes: '', url: url).displayVersion, 'v2.0.1');
     });
 
     test('extracts concise summaryLine skipping headers, tables, download sections, and HTML', () {
-      final url = Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v2.0.1');
+      final url = Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1');
       final update = ReleaseUpdate(
         version: 'v2.0.1',
         notes: '''
@@ -120,7 +120,7 @@ void main() {
       final original = ReleaseUpdate(
         version: 'v2.0.1',
         notes: '- Fix updater',
-        url: Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v2.0.1'),
+        url: Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1'),
         publishedAt: DateTime.utc(2026, 12, 26, 12, 0),
         title: 'MewHub 2.0.1',
       );
@@ -132,7 +132,7 @@ void main() {
         ReleaseUpdate.fromJson({
           'version': 'work-v2.0.1',
           'notes': 'bad tag',
-          'url': 'https://github.com/mizaawa/mewhub/releases/tag/work-v2.0.1',
+          'url': 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/work-v2.0.1',
         }),
         isNull,
       );
@@ -140,7 +140,7 @@ void main() {
         ReleaseUpdate.fromJson({
           'version': 'v2.0.1',
           'notes': 'insecure',
-          'url': 'http://github.com/mizaawa/mewhub/releases/tag/v2.0.1',
+          'url': 'http://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1',
         }),
         isNull,
       );
@@ -167,7 +167,7 @@ void main() {
             'tag_name': 'v2.0.1',
             'name': 'MewHub 2.0.1',
             'body': '## MewHub 2.0.1\n- Fixed update card',
-            'html_url': 'https://github.com/mizaawa/mewhub/releases/tag/v2.0.1',
+            'html_url': 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1',
             'published_at': '2026-12-26T10:00:00Z',
             'draft': false,
             'prerelease': false,
@@ -214,7 +214,7 @@ void main() {
           if (req.url.toString() == latestReleaseApi) {
             final body = jsonEncode({
               'tag_name': 'v2.1.0',
-              'html_url': 'https://github.com/mizaawa/mewhub/releases/tag/v2.1.0',
+              'html_url': 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.1.0',
               'body': 'Should be skipped',
               flag: true,
             });
@@ -225,7 +225,7 @@ void main() {
             return http.StreamedResponse(
               const Stream.empty(),
               302,
-              headers: {'location': '/mizaawa/mewhub/releases/tag/v2.0.1'},
+              headers: {'location': '/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1'},
             );
           }
           return http.StreamedResponse(const Stream.empty(), 404);
@@ -234,7 +234,7 @@ void main() {
         final result = await fetchReleaseUpdate(client: client, currentVersion: '2.0.0');
         expect(result.status, ReleaseCheckStatus.updateAvailable);
         expect(result.update?.version, 'v2.0.1');
-        expect(result.update?.url.toString(), 'https://github.com/mizaawa/mewhub/releases/tag/v2.0.1');
+        expect(result.update?.url.toString(), 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1');
         expect(seen, [latestReleaseApi, latestReleaseWebUrl, releasesAtomUrl]);
       }
     });
@@ -245,13 +245,13 @@ void main() {
   <entry>
     <title>Work Server work-v0.9.0</title>
     <updated>2026-12-26T20:00:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/mizaawa/mewhub/releases/tag/work-v0.9.0"/>
+    <link rel="alternate" type="text/html" href="https://github.com/DfzFRCVR-RC/mewhub/releases/tag/work-v0.9.0"/>
     <content type="html">&lt;p&gt;Wrong work server notes&lt;/p&gt;</content>
   </entry>
   <entry>
     <title>MewHub v2.0.1</title>
     <updated>2026-12-26T18:30:00Z</updated>
-    <link rel="alternate" type="text/html" href="https://github.com/mizaawa/mewhub/releases/tag/v2.0.1"/>
+    <link rel="alternate" type="text/html" href="https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1"/>
     <content type="html">&lt;h2&gt;MewHub 2.0.1&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Fixed &lt;strong&gt;proxy&lt;/strong&gt; &amp;amp; rate limits&lt;/li&gt;&lt;li&gt;Added &lt;code&gt;ETag&lt;/code&gt;&lt;/li&gt;&lt;/ul&gt;&lt;table&gt;&lt;tr&gt;&lt;td&gt;app.apk&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;</content>
   </entry>
 </feed>''';
@@ -265,7 +265,7 @@ void main() {
           return http.StreamedResponse(
             const Stream.empty(),
             302,
-            headers: {'location': 'https://github.com/mizaawa/mewhub/releases/tag/v2.0.1'},
+            headers: {'location': 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.1'},
           );
         }
         if (req.url.toString() == releasesAtomUrl) {
@@ -293,7 +293,7 @@ void main() {
           return http.StreamedResponse(
             const Stream.empty(),
             200,
-            request: http.Request('GET', Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/v2.0.2')),
+            request: http.Request('GET', Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.2')),
           );
         }
         return http.StreamedResponse(const Stream.empty(), 503);
@@ -303,7 +303,7 @@ void main() {
       expect(result.status, ReleaseCheckStatus.updateAvailable);
       expect(result.update?.version, 'v2.0.2');
       expect(result.update?.notes, isEmpty);
-      expect(result.update?.url.toString(), 'https://github.com/mizaawa/mewhub/releases/tag/v2.0.2');
+      expect(result.update?.url.toString(), 'https://github.com/DfzFRCVR-RC/mewhub/releases/tag/v2.0.2');
     });
 
     test('returns failed when both primary and fallback fail', () async {
@@ -329,7 +329,7 @@ void main() {
     ReleaseUpdate makeUpdate(String version) => ReleaseUpdate(
       version: version,
       notes: '- Notes for $version',
-      url: Uri.parse('https://github.com/mizaawa/mewhub/releases/tag/$version'),
+      url: Uri.parse('https://github.com/DfzFRCVR-RC/mewhub/releases/tag/$version'),
     );
 
     test('loads valid disk cache and drops stale cached version', () async {

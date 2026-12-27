@@ -1020,10 +1020,12 @@ class AboutPage extends StatelessWidget {
                 ListTile(
                   leading: const IconBadge(Icons.code_rounded),
                   title: const Text('GitHub'),
-                  subtitle: const Text('github.com/mizaawa/mewhub'),
+                  subtitle: const Text('github.com/DfzFRCVR-RC/mewhub'),
                   trailing: Icon(Icons.open_in_new_rounded, size: 18, color: scheme.onSurfaceVariant),
-                  onTap: () =>
-                      launchUrl(Uri.parse('https://github.com/mizaawa/mewhub'), mode: LaunchMode.externalApplication),
+                  onTap: () => launchUrl(
+                    Uri.parse('https://github.com/DfzFRCVR-RC/mewhub'),
+                    mode: LaunchMode.externalApplication,
+                  ),
                 ),
                 ListTile(
                   leading: IconBadge(Icons.shield_outlined, color: mew.success),

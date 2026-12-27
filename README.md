@@ -3,8 +3,8 @@
   <h1>MewHub</h1>
   <p>A warm, milk-white AI chat &amp; remote work client for Android, iOS, Windows, Linux, and macOS, built with Flutter.</p>
   <p>
-    <a href="https://github.com/mizaawa/mewhub/actions/workflows/ci.yml"><img src="https://github.com/mizaawa/mewhub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/mizaawa/mewhub/releases/latest"><img src="https://img.shields.io/github/v/release/mizaawa/mewhub?include_prereleases" alt="Release" /></a>
+    <a href="https://github.com/DfzFRCVR-RC/mewhub/actions/workflows/ci.yml"><img src="https://github.com/DfzFRCVR-RC/mewhub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/DfzFRCVR-RC/mewhub/releases/latest"><img src="https://img.shields.io/github/v/release/DfzFRCVR-RC/mewhub?include_prereleases" alt="Release" /></a>
   </p>
   <p><a href="#中文">中文</a> · <a href="#english">English</a></p>
 </div>
@@ -58,7 +58,7 @@ MewHub 是一个多供应商 AI 聊天客户端与远端代理式编程工作区
 
 ### 安装
 
-到 [Releases](https://github.com/mizaawa/mewhub/releases) 下载：
+到 [Releases](https://github.com/DfzFRCVR-RC/mewhub/releases) 下载：
 
 - **Android**：大多数手机选 `arm64-v8a.apk`，不确定就选 `universal.apk`
 - **iOS**：`ios-unsigned.ipa` 未签名，用 AltStore / SideStore / Sideloadly / TrollStore 安装（会用你自己的 Apple ID 重新签名）
@@ -68,7 +68,7 @@ MewHub 是一个多供应商 AI 聊天客户端与远端代理式编程工作区
 - **远端工作模式服务端（Linux / macOS）**：推荐在 App 内使用 **SSH 一键自动部署**，或在服务器执行一键安装脚本，详见 [docs/work-mode.md](docs/work-mode.md)：
 
 ```bash
-curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
+curl -fsSL https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
 ```
 
 ### 开发
@@ -122,7 +122,7 @@ MewHub is a multi-provider AI chat client and remote agentic coding workspace in
 
 **Privacy:** keys live in the OS Keychain / Android Keystore (non-data-protection keychain on unsigned macOS builds); data stays in the app sandbox; no analytics; requests go only to endpoints you configure.
 
-**Install:** download packages for Android (`.apk` / `.aab`), iOS (`ios-unsigned.ipa`), Windows (`windows-x64.zip`), Linux (`linux-x64.tar.gz`), and macOS (unsigned `macos.zip` — right-click → **Open** or `xattr -cr MewHub.app`) from [Releases](https://github.com/mizaawa/mewhub/releases), or deploy the Remote Work Mode server via SSH Auto-Deploy or `curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (see [docs/work-mode.md](docs/work-mode.md)).
+**Install:** download packages for Android (`.apk` / `.aab`), iOS (`ios-unsigned.ipa`), Windows (`windows-x64.zip`), Linux (`linux-x64.tar.gz`), and macOS (unsigned `macos.zip` — right-click → **Open** or `xattr -cr MewHub.app`) from [Releases](https://github.com/DfzFRCVR-RC/mewhub/releases), or deploy the Remote Work Mode server via SSH Auto-Deploy or `curl -fsSL https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (see [docs/work-mode.md](docs/work-mode.md)).
 
 **Build:** `flutter pub get && flutter test && flutter run` (Flutter 3.47+). Go server tests: `cd server && go test -race ./...`. Push a `vX.Y.Z` tag to release Android, iOS, Windows, Linux, macOS, and `MewHub-WorkPack` together (or `work-vX.Y.Z.N` for a standalone WorkPack hotfix with `--latest=false`).
 

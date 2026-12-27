@@ -1,11 +1,11 @@
 /// Constants and command builders for deploying the MewHub Work Daemon
 /// (`mewhubd`) on a remote Linux/macOS/WSL2 server directly from the in-app
 /// setup screen.
-const repoUrl = 'https://github.com/mizaawa/mewhub';
-const tutorialUrl = 'https://github.com/mizaawa/mewhub/blob/main/docs/work-mode.md';
-const releasesUrl = 'https://github.com/mizaawa/mewhub/releases';
-const installScriptUrl = 'https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh';
-const workPackManifestUrl = 'https://github.com/mizaawa/mewhub/releases/latest/download/workpack-manifest.json';
+const repoUrl = 'https://github.com/DfzFRCVR-RC/mewhub';
+const tutorialUrl = 'https://github.com/DfzFRCVR-RC/mewhub/blob/main/docs/work-mode.md';
+const releasesUrl = 'https://github.com/DfzFRCVR-RC/mewhub/releases';
+const installScriptUrl = 'https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh';
+const workPackManifestUrl = 'https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/workpack-manifest.json';
 
 /// Preset download mirror entry shown in the setup sheet.
 class WorkMirrorPreset {

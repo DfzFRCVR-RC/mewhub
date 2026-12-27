@@ -34,8 +34,8 @@ void main() {
     test('exposes canonical GitHub URLs and builds customizable install commands', () {
       expect(repoUrl, 'https://github.com/mizaawa/mewhub');
       expect(tutorialUrl, 'https://github.com/mizaawa/mewhub/blob/main/docs/work-mode.md');
-      expect(releasesUrl, 'https://github.com/mizaawa/mewhub/releases');
-      expect(installScriptUrl, 'https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh');
+      expect(releasesUrl, 'https://github.com/DfzFRCVR-RC/mewhub/releases');
+      expect(installScriptUrl, 'https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh');
 
       final basic = buildInstallCommand();
       expect(basic, 'curl -fsSL $installScriptUrl | bash -s -- --port 8443');

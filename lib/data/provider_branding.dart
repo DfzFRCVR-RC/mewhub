@@ -15,7 +15,7 @@ const providerIconAssets = {
   'p-volc': 'assets/providers/volc.png',
   'p-zhipu': 'assets/providers/zhipu.png',
   'p-xai': 'assets/providers/xai.png',
-  'p-miaowu': 'assets/providers/miaowu.svg',
+  'p-miaowu': 'assets/providers/miaowu.png',
 };
 
 /// How a bundled provider icon asset should be framed inside its circular badge.

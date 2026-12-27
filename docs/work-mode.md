@@ -44,13 +44,13 @@
 标准安装（海外服务器 / 直连 GitHub）：
 
 ```bash
-curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
+curl -fsSL https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
 ```
 
 国内网络镜像加速安装：
 
 ```bash
-curl -fsSL https://ghproxy.net/https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh \
+curl -fsSL https://ghproxy.net/https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh \
   | bash -s -- --port 8443 --mirror https://ghproxy.net/
 ```
 
@@ -261,7 +261,7 @@ mewhubctl rollback               # 立即回滚到上一可用 WorkPack 版本
 #### 1.2 Manual CLI Install (Fallback)
 
 ```bash
-curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
+curl -fsSL https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
 ```
 
 Optional flags: `--port <PORT>`, `--domain <DOMAIN>`, `--mirror <PREFIX>`, `--with-docker`, `--with-dev-tools`, `--bundle <FILE>`, `--home <DIR>`, and `--non-interactive`. The installer installs missing OS prerequisites (including the Ubuntu 24.04 AppArmor `bwrap` profile), verifies SHA-256 (and Ed25519 `.sig` when pinned), configures `systemd`/`launchd`, and prints a pairing QR code + connection card.

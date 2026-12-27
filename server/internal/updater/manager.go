@@ -29,8 +29,8 @@ import (
 )
 
 const (
-	defaultManifestURL      = "https://github.com/mizaawa/mewhub/releases/latest/download/workpack-manifest.json"
-	defaultReleaseBaseURL   = "https://github.com/mizaawa/mewhub"
+	defaultManifestURL      = "https://github.com/DfzFRCVR-RC/mewhub/releases/latest/download/workpack-manifest.json"
+	defaultReleaseBaseURL   = "https://github.com/DfzFRCVR-RC/mewhub"
 	defaultProtocolVer      = 1
 	tentativeCrashLimit     = 2
 	maxChunkSizeBytes       = 64 << 20
