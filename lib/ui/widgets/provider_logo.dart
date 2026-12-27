@@ -1,11 +1,7 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 
 import '../../ai/provider_config.dart';
 import '../../core/i18n.dart';
-import '../../core/site_icon.dart';
 import '../../data/provider_branding.dart';
 import '../theme.dart';
 
@@ -26,31 +22,14 @@ class ProviderLogo extends StatefulWidget {
 }
 
 class _ProviderLogoState extends State<ProviderLogo> {
-  http.Client? _client;
-  Future<Uint8List?>? _liveIcon;
-
   @override
   void initState() {
     super.initState();
-    _refresh();
   }
 
   @override
   void didUpdateWidget(ProviderLogo oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.provider.isZako != widget.provider.isZako) _refresh();
-  }
-
-  void _refresh() {
-    _client?.close();
-    _client = widget.provider.isZako ? http.Client() : null;
-    _liveIcon = _client == null ? null : loadSiteIcon(Uri.parse(zakoBaseUrl), client: _client);
-  }
-
-  @override
-  void dispose() {
-    _client?.close();
-    super.dispose();
   }
 
   @override
@@ -181,19 +160,7 @@ class _ProviderLogoState extends State<ProviderLogo> {
     final fit = style.surface == ProviderIconSurface.fullBleedArt ? BoxFit.cover : BoxFit.contain;
     Widget buildFallback() => Image.asset(asset, fit: fit, filterQuality: FilterQuality.high);
 
-    Widget image = _liveIcon == null
-        ? buildFallback()
-        : FutureBuilder<Uint8List?>(
-            future: _liveIcon,
-            builder: (context, snapshot) => snapshot.data == null
-                ? buildFallback()
-                : Image.memory(
-                    snapshot.data!,
-                    fit: fit,
-                    filterQuality: FilterQuality.high,
-                    errorBuilder: (_, _, _) => buildFallback(),
-                  ),
-          );
+    Widget image = buildFallback();
 
     if (dark && style.darkColorMatrix != null) {
       image = ColorFiltered(colorFilter: ColorFilter.matrix(style.darkColorMatrix!), child: image);
@@ -268,30 +235,3 @@ class _MonogramContent extends StatelessWidget {
   }
 }
 
-class OfficialProviderTag extends StatelessWidget {
-  const OfficialProviderTag({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-      decoration: BoxDecoration(
-        color: scheme.primaryContainer,
-        borderRadius: MewRadius.rPill,
-        border: Border.all(color: scheme.primary.withValues(alpha: 0.24), width: 0.8),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.verified_rounded, size: 11.5, color: scheme.primary),
-          const SizedBox(width: 3),
-          Text(
-            t('官方', 'Official'),
-            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: scheme.onPrimaryContainer),
-          ),
-        ],
-      ),
-    );
-  }
-}

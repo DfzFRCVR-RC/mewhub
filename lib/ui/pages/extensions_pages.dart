@@ -888,7 +888,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
           ? EmptyState(
               icon: Icons.favorite_border_rounded,
               title: t('还没有收藏', 'No favorites'),
-              subtitle: t('点回复下方的 ♡ 收藏', 'Tap ♡ under a reply to save it'),
+              subtitle: t('点回复下方的收藏按钮保存', 'Tap the bookmark button under a reply to save it'),
             )
           : ListView.separated(
               padding: const EdgeInsets.all(16),

@@ -22,8 +22,8 @@ class ConversationExport {
     b.writeln('> ${formatDateTime(c.createdAt)}\n');
     for (final m in c.currentMessages) {
       final who = switch (m.role) {
-        Role.user => '🧑 User',
-        Role.assistant => '🐱 ${m.modelName ?? 'Assistant'}',
+        Role.user => 'User',
+        Role.assistant => '${m.modelName ?? 'Assistant'}',
         _ => m.role.name,
       };
       b.writeln('### $who · ${formatDateTime(m.createdAt)}\n');
@@ -43,9 +43,9 @@ class ConversationExport {
             }
             b.writeln();
           case DocumentPart(:final fileName):
-            b.writeln('📎 $fileName\n');
+            b.writeln('[Attachment] $fileName\n');
           case ImagePart():
-            b.writeln('🖼️ (image)\n');
+            b.writeln('[Image]\n');
           default:
             break;
         }

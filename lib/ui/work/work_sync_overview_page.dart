@@ -382,12 +382,12 @@ class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
                           t(
                             '${settings.work.syncedProvidersFor(node.id).length} 供应商 · '
                                 '${settings.work.syncedMcpFor(node.id).length} MCP · '
-                                '${settings.work.syncSearchFor(node.id) ? '搜索✓' : '搜索-'} · '
-                                '${settings.work.syncPromptsFor(node.id) ? '技能✓' : '技能-'}',
+                                '${settings.work.syncSearchFor(node.id) ? 'Search on' : 'Search off'} · '
+                                '${settings.work.syncPromptsFor(node.id) ? 'Skills on' : 'Skills off'}',
                             '${settings.work.syncedProvidersFor(node.id).length} providers · '
                                 '${settings.work.syncedMcpFor(node.id).length} MCP · '
-                                '${settings.work.syncSearchFor(node.id) ? 'Search✓' : 'Search-'} · '
-                                '${settings.work.syncPromptsFor(node.id) ? 'Skills✓' : 'Skills-'}',
+                                '${settings.work.syncSearchFor(node.id) ? 'Search on' : 'Search off'} · '
+                                '${settings.work.syncPromptsFor(node.id) ? 'Skills on' : 'Skills off'}',
                           ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,

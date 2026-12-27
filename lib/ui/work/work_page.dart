@@ -2638,7 +2638,7 @@ class _WorkTelemetryBar extends StatelessWidget {
       WorkApprovalPolicy.fullBypass => _kTelemetryBypassTint,
     };
     final agentLabel = isUltra
-        ? (activeAgentCount > 0 ? t('✦ $activeAgentCount 智能体', '✦ $activeAgentCount agents') : t('✦ 智能体', '✦ Agents'))
+        ? (activeAgentCount > 0 ? t('$activeAgentCount 智能体', '$activeAgentCount agents') : t('智能体', 'Agents'))
         : (activeAgentCount > 0 ? t('智能体 ($activeAgentCount)', 'Agents ($activeAgentCount)') : t('智能体', 'Agents'));
     final showPulse = activeAgentCount > 0 || (isRunning && isUltra);
 

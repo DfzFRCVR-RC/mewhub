@@ -337,7 +337,7 @@ class ExportTranscript extends StatelessWidget {
                       style: theme.textTheme.bodySmall,
                     ),
                   ),
-                  DocumentPart() => Text('📎 ${part.fileName}'),
+                  DocumentPart() => Text('[Attachment] ${part.fileName}'),
                   ImagePart() => Image(
                     image: _attachment(part),
                     fit: BoxFit.contain,

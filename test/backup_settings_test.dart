@@ -120,11 +120,14 @@ void main() {
 
   test('sanitized backup excludes every credential and keeps local ones on restore', () {
     final initial = AppSettings.initial();
-    final provider = initial.providers.firstWhere((item) => item.id == 'p-openai');
+    final provider = ProviderConfig(
+      id: 'test-gateway',
+      name: 'Test Gateway',
+      baseUrl: 'https://example.com/v1',
+      apiKey: 'provider-secret',
+    );
     final current = initial.copyWith(
-      providers: [
-        for (final item in initial.providers) item.id == provider.id ? item.copyWith(apiKey: 'provider-secret') : item,
-      ],
+      providers: [provider],
       searchServices: [SearchServiceConfig(id: 'search-1', type: SearchServiceType.tavily, apiKey: 'search-secret')],
       mcpServers: [
         McpServerConfig(id: 'mcp-1', url: 'https://mcp.example', headers: {'Authorization': 'mcp-secret'}),

@@ -6,6 +6,7 @@ import '../../ai/provider_config.dart';
 import '../../chat/prompt_builder.dart';
 import '../../core/attachments.dart';
 import '../../core/i18n.dart';
+import '../../core/mew_icons.dart';
 import '../../data/assistant.dart';
 import '../../state/settings_store.dart';
 import '../chat/composer.dart';
@@ -58,32 +59,7 @@ class _AssistantEditPageState extends State<AssistantEditPage> with SingleTicker
     final choice = await showModalBottomSheet<String>(
       context: context,
       builder: (ctx) {
-        const emojis = [
-          '🐱',
-          '🐶',
-          '🦊',
-          '🐰',
-          '🐻',
-          '🐼',
-          '🐨',
-          '🦄',
-          '🐧',
-          '🦉',
-          '🌸',
-          '🍀',
-          '⭐',
-          '🔥',
-          '💡',
-          '📚',
-          '🎨',
-          '🎵',
-          '🧠',
-          '🤖',
-          '👩‍💻',
-          '🧑‍🏫',
-          '🧙',
-          '🌐',
-        ];
+        final icons = MewIcons.avatarChoices;
         final scheme = Theme.of(ctx).colorScheme;
         return SafeArea(
           child: Padding(
@@ -100,7 +76,7 @@ class _AssistantEditPageState extends State<AssistantEditPage> with SingleTicker
                   spacing: 8,
                   runSpacing: 8,
                   children: [
-                    for (final e in emojis)
+                    for (final e in icons)
                       Pressable(
                         onTap: () => Navigator.pop(ctx, e),
                         child: Container(
@@ -112,7 +88,7 @@ class _AssistantEditPageState extends State<AssistantEditPage> with SingleTicker
                             shape: BoxShape.circle,
                             border: _a.avatar == e ? Border.all(color: scheme.primary, width: 1.5) : null,
                           ),
-                          child: Text(e, style: const TextStyle(fontSize: 24)),
+                          child: MewIcons.icon(e, size: 26, color: scheme.onSurfaceVariant),
                         ),
                       ),
                   ],

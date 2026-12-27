@@ -21,8 +21,7 @@ class ProvidersPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final store = context.watch<SettingsStore>();
     final all = store.value.providers;
-    final official = all.where((p) => p.isZako).firstOrNull;
-    final list = all.where((p) => !p.isZako).toList();
+    final list = all;
     final enabledCount = all.where((p) => p.enabled).length;
     final readyCount = all.where((p) => p.enabled && p.keys.isNotEmpty).length;
     final totalModels = all.fold<int>(0, (sum, p) => sum + p.models.length);
@@ -69,19 +68,14 @@ class ProvidersPage extends StatelessWidget {
               totalModels: totalModels,
             ),
             const SizedBox(height: 12),
-            if (official != null)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
-                child: _ProviderCard(p: official),
-              ),
           ],
         ),
         itemCount: list.length,
         onReorderItem: (from, to) => store.update((s) {
-          final l = s.providers.where((p) => !p.isZako).toList();
+          final l = [...s.providers];
           final item = l.removeAt(from);
           l.insert(to, item);
-          return s.copyWith(providers: [?official, ...l]);
+          return s.copyWith(providers: l);
         }),
         proxyDecorator: (child, i, anim) => Material(
           color: Colors.transparent,
@@ -262,7 +256,6 @@ class _ProviderCard extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (p.isZako) ...[const SizedBox(width: 6), const OfficialProviderTag()],
                     ],
                   ),
                   const SizedBox(height: 5),
@@ -281,16 +274,10 @@ class _ProviderCard extends StatelessWidget {
                 ],
               ),
             ),
-            if (!p.isZako)
-              Switch(
-                value: p.enabled,
-                onChanged: (v) => store.upsertProvider(p.copyWith(enabled: v)),
-              )
-            else
-              Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
-              ),
+            Switch(
+              value: p.enabled,
+              onChanged: (v) => store.upsertProvider(p.copyWith(enabled: v)),
+            ),
           ],
         ),
       ),

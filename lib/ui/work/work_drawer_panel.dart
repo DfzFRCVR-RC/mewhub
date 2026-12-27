@@ -55,7 +55,7 @@ class _FolderGroup {
 }
 
 /// Work Mode sidebar content rendered inside [ChatDrawer] when the user toggles
-/// the dual-mode pill to Work (`⚡ 工作`).
+/// the dual-mode pill to Work (`Work`).
 ///
 /// Renders a Codex/Antigravity Desktop-style collapsible project folder tree
 /// scoped strictly to the single active cloud computer, with live status badges,

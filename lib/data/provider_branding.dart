@@ -2,14 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../ai/provider_config.dart';
 
-const zakoProviderId = 'p-zako';
-const zakoWebsiteHost = 'zakoapi.ai';
-const zakoBaseUrl = 'https://api.$zakoWebsiteHost';
-const zakoWebsite = 'https://$zakoWebsiteHost';
-
 /// Website icons bundled with the app; provenance is in assets/providers/SOURCES.json.
 const providerIconAssets = {
-  zakoProviderId: 'assets/providers/zako.png',
   'p-openai': 'assets/providers/openai.png',
   'p-anthropic': 'assets/providers/anthropic.png',
   'p-gemini': 'assets/providers/gemini.png',
@@ -92,17 +86,8 @@ class ProviderBrandStyle {
 }
 
 /// Tuned per-provider styling matching each bundled full-bleed 512×512 HD brand emblem
-/// (and untouched Zako AI artwork). All 12 render edge-to-edge with zero dark inversion.
+/// All 12 render edge-to-edge with zero dark inversion.
 const Map<String, ProviderBrandStyle> builtInProviderBrandStyles = {
-  zakoProviderId: ProviderBrandStyle(
-    accent: Color(0xFFB87B5A),
-    lightBgStart: Color(0xFFF6E7DC),
-    lightBgEnd: Color(0xFFEBD2C2),
-    darkBgStart: Color(0xFF33251D),
-    darkBgEnd: Color(0xFF261B15),
-    surface: ProviderIconSurface.fullBleedArt,
-    backdropTone: ProviderBackdropTone.vibrant,
-  ),
   'p-openai': ProviderBrandStyle(
     accent: Color(0xFF10A37F),
     lightBgStart: Color(0xFF16352F),
@@ -312,7 +297,6 @@ String providerMonogram(String name) {
 }
 
 extension ProviderBranding on ProviderConfig {
-  bool get isZako => id == zakoProviderId;
   String? get iconAsset => builtIn ? providerIconAssets[id] : null;
 
   ProviderBrandStyle get brandStyle {

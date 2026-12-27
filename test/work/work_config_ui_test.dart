@@ -7,9 +7,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mewhub/core/i18n.dart';
+import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/core/paths.dart';
 import 'package:mewhub/data/database.dart';
-import 'package:mewhub/data/provider_branding.dart';
+import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/state/settings_store.dart';
 import 'package:mewhub/ui/settings/provider_detail_page.dart';
 import 'package:mewhub/ui/settings/settings_page.dart';
@@ -23,6 +24,8 @@ import 'package:mewhub/work/work.dart';
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+const _fixtureProviderId = 'p-fixture-gateway';
 
 class _DirectHttpOverrides extends HttpOverrides {}
 
@@ -387,8 +390,8 @@ void main() {
       HttpOverrides.global = _DirectHttpOverrides();
       addTearDown(() => HttpOverrides.global = prevOverrides);
 
-      // Give Zako an API key so it is pre-selected in the initial sync dialog
-      store.upsertProvider(store.value.providers.first.copyWith(apiKey: 'sk-zako-test-key'));
+      // Add a user provider with an API key so it is pre-selected in the initial sync dialog
+      store.upsertProvider(ProviderConfig(id: _fixtureProviderId, name: 'Fixture Gateway', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-zako-test-key'));
       await tester.runAsync(store.flush);
 
       var snapshotReceived = false;
@@ -493,7 +496,7 @@ void main() {
       await _pumpUntil(tester, () => snapshotReceived);
       await _drain(tester, store.flush());
 
-      expect(store.value.work.syncedProvidersFor('node-tofu-1'), contains(zakoProviderId));
+      expect(store.value.work.syncedProvidersFor('node-tofu-1'), contains(_fixtureProviderId));
       expect(snapshotReceived, isTrue);
 
       await _drain(tester, work.disconnectNode('node-tofu-1'));
@@ -573,27 +576,27 @@ void main() {
       expect(find.text(_expectedShortFingerprint), findsOneWidget);
 
       // Section 2: Toggle provider sync switch
-      final providerSwitch = find.byKey(const ValueKey('node-provider-switch-$zakoProviderId'));
+      final providerSwitch = find.byKey(const ValueKey('node-provider-switch-$_fixtureProviderId'));
       await tester.scrollUntilVisible(providerSwitch, 250, scrollable: find.byType(Scrollable).first);
       await tester.ensureVisible(providerSwitch);
       await tester.pumpAndSettle();
       await tester.tap(providerSwitch);
       await tester.runAsync(store.flush);
       await tester.pumpAndSettle();
-      expect(store.value.work.syncedProvidersFor('node-detail-1'), contains(zakoProviderId));
+      expect(store.value.work.syncedProvidersFor('node-detail-1'), contains(_fixtureProviderId));
 
       // Edit Per-Node Base URL override
-      final overrideBtn = find.byKey(const ValueKey('node-provider-override-$zakoProviderId'));
+      final overrideBtn = find.byKey(const ValueKey('node-provider-override-$_fixtureProviderId'));
       await tester.tap(overrideBtn);
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const ValueKey('override-base-url-field')), 'https://mirror.internal/v1');
       await tester.tap(find.byKey(const ValueKey('override-save-btn')));
       await _pumpUntil(
         tester,
-        () => work.nodes.firstWhere((n) => n.id == 'node-detail-1').providerOverrides[zakoProviderId] != null,
+        () => work.nodes.firstWhere((n) => n.id == 'node-detail-1').providerOverrides[_fixtureProviderId] != null,
       );
       expect(
-        work.nodes.firstWhere((n) => n.id == 'node-detail-1').providerOverrides[zakoProviderId]?.baseUrl,
+        work.nodes.firstWhere((n) => n.id == 'node-detail-1').providerOverrides[_fixtureProviderId]?.baseUrl,
         'https://mirror.internal/v1',
       );
 
@@ -679,14 +682,14 @@ void main() {
       await tester.pumpWidget(wrapApp(const WorkSyncOverviewPage()));
       await tester.pumpAndSettle();
 
-      final chip = find.byKey(const ValueKey('sync-matrix-chip-$zakoProviderId-node-sync-1'));
+      final chip = find.byKey(const ValueKey('sync-matrix-chip-$_fixtureProviderId-node-sync-1'));
       expect(chip, findsOneWidget);
       await tester.tap(chip);
       await tester.runAsync(store.flush);
       await tester.pumpAndSettle();
-      expect(store.value.work.syncedProvidersFor('node-sync-1'), contains(zakoProviderId));
+      expect(store.value.work.syncedProvidersFor('node-sync-1'), contains(_fixtureProviderId));
 
-      final revokeBtn = find.byKey(const ValueKey('sync-overview-revoke-$zakoProviderId'));
+      final revokeBtn = find.byKey(const ValueKey('sync-overview-revoke-$_fixtureProviderId'));
       expect(revokeBtn, findsOneWidget);
       await tester.tap(revokeBtn);
       await tester.pumpAndSettle();
@@ -695,13 +698,13 @@ void main() {
       await _pumpUntil(
         tester,
         () =>
-            revokedEntityIds.isNotEmpty && !store.value.work.syncedProvidersFor('node-sync-1').contains(zakoProviderId),
+            revokedEntityIds.isNotEmpty && !store.value.work.syncedProvidersFor('node-sync-1').contains(_fixtureProviderId),
       );
       await tester.pump();
       await tester.runAsync(store.flush);
 
-      expect(revokedEntityIds, contains('provider:$zakoProviderId'));
-      expect(store.value.work.syncedProvidersFor('node-sync-1'), isNot(contains(zakoProviderId)));
+      expect(revokedEntityIds, contains('provider:$_fixtureProviderId'));
+      expect(store.value.work.syncedProvidersFor('node-sync-1'), isNot(contains(_fixtureProviderId)));
 
       await tester.pump(const Duration(seconds: 25));
       await tester.pumpWidget(const SizedBox.shrink());
@@ -788,7 +791,7 @@ void main() {
         (s) => s.copyWith(
           work: s.work.copyWith(
             syncedProvidersByNode: const {
-              'node-s1': [zakoProviderId],
+              'node-s1': [_fixtureProviderId],
             },
           ),
         ),
@@ -814,7 +817,7 @@ void main() {
       addTearDown(tester.view.reset);
 
       // Without WorkAppState
-      await tester.pumpWidget(wrapApp(const ProviderDetailPage(providerId: zakoProviderId), includeWork: false));
+      await tester.pumpWidget(wrapApp(const ProviderDetailPage(providerId: _fixtureProviderId), includeWork: false));
       await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byKey(const ValueKey('provider-work-setup-cta')),
@@ -828,7 +831,7 @@ void main() {
       await tester.runAsync(
         () => work.saveNode(WorkNode(id: 'node-p1', name: 'GPU Rig', address: 'gpu.example.com', online: true)),
       );
-      await tester.pumpWidget(wrapApp(const ProviderDetailPage(providerId: zakoProviderId), includeWork: true));
+      await tester.pumpWidget(wrapApp(const ProviderDetailPage(providerId: _fixtureProviderId), includeWork: true));
       await tester.pumpAndSettle();
       final chip = find.byKey(const ValueKey('provider-work-sync-chip-node-p1'));
       await tester.scrollUntilVisible(chip, 300, scrollable: find.byType(Scrollable).first);
@@ -838,7 +841,7 @@ void main() {
       await tester.tap(chip);
       await tester.runAsync(store.flush);
       await tester.pumpAndSettle();
-      expect(store.value.work.syncedProvidersFor('node-p1'), contains(zakoProviderId));
+      expect(store.value.work.syncedProvidersFor('node-p1'), contains(_fixtureProviderId));
       expect(tester.takeException(), isNull);
 
       await tester.pumpWidget(const SizedBox.shrink());

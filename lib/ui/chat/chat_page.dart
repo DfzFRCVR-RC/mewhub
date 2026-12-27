@@ -14,6 +14,7 @@ import '../../ai/message.dart';
 import '../../chat/chat_controller.dart';
 import '../../chat/helpers.dart';
 import '../../core/i18n.dart';
+import '../../core/mew_icons.dart';
 import '../../core/paths.dart';
 import '../../data/conversation.dart';
 import '../../state/app_state.dart';
@@ -1260,7 +1261,7 @@ class _Welcome extends StatelessWidget {
                         ),
                       ],
                     ),
-                    child: AvatarView(value: a.avatar.isEmpty ? '🐱' : a.avatar, fallback: a.name, size: 74),
+                    child: AvatarView(value: a.avatar.isEmpty ? MewIcons.cat : a.avatar, fallback: a.name, size: 74),
                   ),
                 ),
               ),
