@@ -681,12 +681,14 @@ class SidebarModeToggle extends StatelessWidget {
     required this.onChanged,
     this.runningCount = 0,
     this.pendingApprovals = 0,
+    this.unreadCompletedCount = 0,
   });
 
   final AppWorkspaceMode mode;
   final ValueChanged<AppWorkspaceMode> onChanged;
   final int runningCount;
   final int pendingApprovals;
+  final int unreadCompletedCount;
 
   @override
   Widget build(BuildContext context) {
@@ -731,7 +733,8 @@ class SidebarModeToggle extends StatelessWidget {
                 icon: Icons.bolt_rounded,
                 label: t('工作', 'Work'),
                 badgeCount: pendingApprovals,
-                runningDot: pendingApprovals == 0 && runningCount > 0,
+                unreadCompletedCount: pendingApprovals == 0 ? unreadCompletedCount : 0,
+                runningDot: pendingApprovals == 0 && unreadCompletedCount == 0 && runningCount > 0,
                 onTap: () => onChanged(AppWorkspaceMode.work),
               ),
             ),
@@ -750,6 +753,7 @@ class _ModeSegment extends StatelessWidget {
     required this.label,
     required this.onTap,
     this.badgeCount = 0,
+    this.unreadCompletedCount = 0,
     this.runningDot = false,
   });
 
@@ -758,6 +762,7 @@ class _ModeSegment extends StatelessWidget {
   final String label;
   final VoidCallback onTap;
   final int badgeCount;
+  final int unreadCompletedCount;
   final bool runningDot;
 
   @override
@@ -791,12 +796,16 @@ class _ModeSegment extends StatelessWidget {
             children: [
               Icon(icon, size: 15.5, color: selected ? scheme.primary : scheme.onSurfaceVariant),
               const SizedBox(width: 5),
-              Text(
-                label,
-                style: theme.textTheme.labelLarge?.copyWith(
-                  fontSize: 13,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                  color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    fontSize: 13,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                    color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                  ),
                 ),
               ),
               if (badgeCount > 0) ...[
@@ -810,6 +819,20 @@ class _ModeSegment extends StatelessWidget {
                   child: Text(
                     badgeCount > 9 ? '9+' : '$badgeCount',
                     style: TextStyle(color: scheme.onError, fontSize: 9.5, fontWeight: FontWeight.w800, height: 1),
+                  ),
+                ),
+              ] else if (unreadCompletedCount > 0) ...[
+                const SizedBox(width: 5),
+                Container(
+                  key: const ValueKey('sidebar-mode-work-unread'),
+                  constraints: const BoxConstraints(minWidth: 16),
+                  height: 16,
+                  padding: const EdgeInsets.symmetric(horizontal: 4.5),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(color: mew.success, borderRadius: MewRadius.rPill),
+                  child: Text(
+                    unreadCompletedCount > 9 ? '9+' : '$unreadCompletedCount',
+                    style: const TextStyle(color: Colors.white, fontSize: 9.5, fontWeight: FontWeight.w800, height: 1),
                   ),
                 ),
               ] else if (runningDot) ...[

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../core/i18n.dart';
+import '../../core/net.dart';
 import '../../core/util.dart';
 import '../../data/database.dart';
 import '../../data/storage_manager.dart';
@@ -15,6 +16,20 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../work/work_node_detail_page.dart';
+import '../work/work_project_sheets.dart';
+
+/// Top-level storage scope separating remote cloud computer storage from local
+/// device storage.
+enum StorageScope { remote, local }
+
+/// Optional route arguments accepted by `/settings/storage`.
+class DataManagementRouteArgs {
+  const DataManagementRouteArgs({this.scope, this.initialTab = 0, this.nodeId});
+
+  final StorageScope? scope;
+  final int initialTab;
+  final String? nodeId;
+}
 
 const _kCacheCategoryPresets = <String>[
   'node_modules',
@@ -30,6 +45,23 @@ bool _isRemoteNotFoundError(String? err) {
   if (err == null) return false;
   final lower = err.toLowerCase();
   return lower.contains('404') || lower.contains('not found') || lower.contains('server outdated');
+}
+
+String _normWsKey(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  if (RegExp(r'^/+$').hasMatch(trimmed)) return '/';
+  return trimmed.replaceAll(RegExp(r'/+$'), '');
+}
+
+String _labelFromPath(String rawPath) {
+  final last = rawPath.split('/').where((e) => e.isNotEmpty).lastOrNull;
+  return (last != null && last.isNotEmpty) ? last : rawPath;
+}
+
+bool _looksLikeDirectoryPath(String rawPath) {
+  final trimmed = rawPath.trim();
+  return trimmed.startsWith('/') || trimmed.startsWith('~/') || trimmed.contains('/');
 }
 
 AppState? _maybeReadAppState(BuildContext context) {
@@ -56,22 +88,28 @@ WorkAppState? _maybeReadWorkState(BuildContext context) {
   }
 }
 
-/// Unified storage and data management console covering remote Workspaces,
-/// the `_none` scratch cache, and local/remote chat & session maintenance.
+/// Storage and data management console strictly separating remote cloud
+/// computer storage (workspaces, scratch cache, remote sessions) from local
+/// device storage (SQLite DB, attachments, exports, backups, chat history).
 class DataManagementPage extends StatefulWidget {
-  const DataManagementPage({super.key, this.initialTab = 0});
+  const DataManagementPage({super.key, this.initialScope, this.initialTab = 0, this.initialNodeId});
 
+  final StorageScope? initialScope;
   final int initialTab;
+  final String? initialNodeId;
 
   @override
   State<DataManagementPage> createState() => _DataManagementPageState();
 }
 
 class _DataManagementPageState extends State<DataManagementPage> with SingleTickerProviderStateMixin {
+  late StorageScope _scope = widget.initialScope ?? (widget.initialTab == 2 ? StorageScope.local : StorageScope.remote);
   late final TabController _tabController = TabController(
     length: 3,
     vsync: this,
-    initialIndex: widget.initialTab.clamp(0, 2),
+    initialIndex: (widget.initialScope == StorageScope.local || (widget.initialScope == null && widget.initialTab == 2))
+        ? 0
+        : widget.initialTab.clamp(0, 2),
   );
   final TextEditingController _chatSearchCtrl = TextEditingController();
 
@@ -86,12 +124,12 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
   LocalStorageBreakdown? _localBreakdown;
   List<ConversationStorageEntry> _localChats = const [];
 
-  int _dataSubTab = 0; // 0 = local chats, 1 = remote sessions
   String _chatSort = 'size'; // 'size' | 'time'
   final Set<String> _selectedChatIds = <String>{};
   final Set<String> _selectedSessionIds = <String>{};
   bool _busyAction = false;
   bool _upgradingRemote = false;
+  final Set<String> _downloadingScratchPaths = <String>{};
 
   @override
   void initState() {
@@ -106,7 +144,12 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
       if (!mounted) return;
       final work = _maybeReadWorkState(context);
       if (work != null && work.nodes.isNotEmpty) {
-        _selectedNodeId = work.activeNodeId ?? work.nodes.first.id;
+        final preferred = widget.initialNodeId;
+        if (preferred != null && work.nodes.any((n) => n.id == preferred)) {
+          _selectedNodeId = preferred;
+        } else {
+          _selectedNodeId = work.activeNodeId ?? work.nodes.first.id;
+        }
       }
       unawaited(_refreshAll());
     });
@@ -264,13 +307,176 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     });
   }
 
+  Future<void> _createProject(WorkAppState work, String nodeId) async {
+    if (work.activeNodeId != nodeId) {
+      work.selectNode(nodeId);
+    }
+    await showCreateProjectSheet(context, work);
+    if (mounted) await _loadRemote();
+  }
+
+  Future<void> _editWorkspace(WorkAppState work, String nodeId, WorkWorkspaceStorageInfo ws) async {
+    if (work.activeNodeId != nodeId) {
+      work.selectNode(nodeId);
+    }
+    final wsIdKey = _normWsKey(ws.id);
+    final wsPathKey = _normWsKey(ws.path);
+    WorkWorkspaceInfo? existing;
+    for (final item in work.activeWorkspaces) {
+      final matchesId = wsIdKey.isNotEmpty && _normWsKey(item.id) == wsIdKey;
+      final matchesPath = wsPathKey.isNotEmpty && _normWsKey(item.path) == wsPathKey;
+      if (matchesId || matchesPath) {
+        existing = item;
+        break;
+      }
+    }
+    final target =
+        existing ??
+        WorkWorkspaceInfo(
+          id: ws.id,
+          name: ws.name.isNotEmpty ? ws.name : _labelFromPath(ws.path.isNotEmpty ? ws.path : ws.id),
+          path: ws.path,
+          isGitRepo: ws.isGitRepo,
+        );
+    await showEditProjectSheet(context, work, target);
+    if (mounted) await _loadRemote();
+  }
+
+  Future<void> _adoptOrphanWorkspace(WorkAppState work, String nodeId, WorkWorkspaceStorageInfo ws) async {
+    if (work.activeNodeId != nodeId) {
+      work.selectNode(nodeId);
+    }
+    final initialName = ws.name.isNotEmpty ? ws.name : _labelFromPath(ws.path.isNotEmpty ? ws.path : ws.id);
+    final initialPath = ws.path.isNotEmpty ? ws.path : (_looksLikeDirectoryPath(ws.id) ? ws.id : null);
+    final adopted = await showAdoptOrphanProjectSheet(
+      context,
+      work,
+      workspaceKey: ws.id,
+      initialName: initialName,
+      initialPath: initialPath,
+    );
+    if (adopted && mounted) {
+      await _loadRemote();
+    }
+  }
+
+  Future<void> _purgeOrphanWorkspace(WorkAppState work, String nodeId, WorkWorkspaceStorageInfo ws) async {
+    final targetPath = ws.path.isNotEmpty ? ws.path : (_looksLikeDirectoryPath(ws.id) ? ws.id : '');
+    final hasPath = targetPath.isNotEmpty;
+    final label = ws.name.isNotEmpty ? ws.name : _labelFromPath(targetPath.isNotEmpty ? targetPath : ws.id);
+    final ok = await confirm(
+      context,
+      t('删除目录与会话「$label」？', 'Delete directory & sessions for "$label"?'),
+      message: hasPath
+          ? t(
+              '将永久删除未登记目录 $targetPath 下的文件以及关联的 ${ws.sessionCount} 条会话记录，此操作不可恢复。',
+              'Permanently deletes files under $targetPath and ${ws.sessionCount} associated sessions. This cannot be undone.',
+            )
+          : t(
+              '将永久删除该孤立项目下的 ${ws.sessionCount} 条会话记录，此操作不可恢复。',
+              'Permanently deletes ${ws.sessionCount} orphaned sessions. This cannot be undone.',
+            ),
+      ok: t('删除目录与会话', 'Delete all'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    final normId = _normWsKey(ws.id);
+    final normPath = _normWsKey(ws.path);
+    final matchingIds = <String>{
+      for (final s in work.sessionsForNode(nodeId))
+        if (!s.isNoProject &&
+            ((normId.isNotEmpty && _normWsKey(s.workspacePath) == normId) ||
+                (normPath.isNotEmpty && _normWsKey(s.workspacePath) == normPath)))
+          s.id,
+      for (final s in _overview?.sessions ?? const <WorkRemoteSessionStorageInfo>[])
+        if ((normId.isNotEmpty && _normWsKey(s.workspaceId) == normId) ||
+            (normPath.isNotEmpty && _normWsKey(s.workspaceId) == normPath))
+          s.sessionId,
+    }.toList();
+
+    await _runAction(() async {
+      if (work.activeNodeId == nodeId) {
+        await work.deleteOrphanProject(ws.id, matchingIds, deleteFiles: hasPath, deleteSessions: true);
+      } else {
+        final transport = work.transportForNode(nodeId);
+        if (transport == null) {
+          throw StateError(t('节点未连接', 'Node is not connected'));
+        }
+        try {
+          await transport.purgeOrphanWorkspace(ws.id, deleteFiles: hasPath, deleteSessions: true);
+        } on ApiException catch (e) {
+          if (e.status != 404 && e.status != 405) rethrow;
+          if (matchingIds.isNotEmpty) {
+            await transport.bulkDeleteSessions(matchingIds, hardDelete: true);
+          }
+        }
+      }
+      if (!mounted) return;
+      toast(context, t('已删除「$label」的目录与会话', 'Deleted "$label" directory & sessions'));
+      await _loadRemote();
+    });
+  }
+
+  Future<void> _unarchiveRemoteSession(WorkAppState work, String nodeId, WorkRemoteSessionStorageInfo session) async {
+    await _runAction(() async {
+      await work.unarchiveSession(session.sessionId, nodeId: nodeId);
+      if (!mounted) return;
+      toast(context, t('已恢复会话：${session.title.isNotEmpty ? session.title : session.sessionId}', 'Session restored'));
+      await _loadRemote();
+    });
+  }
+
+  List<WorkWorkspaceStorageInfo> _mergeWorkspacesWithOrphans(
+    WorkAppState work,
+    String nodeId,
+    List<WorkWorkspaceStorageInfo> remoteWorkspaces,
+  ) {
+    final seenKeys = <String>{};
+    for (final ws in remoteWorkspaces) {
+      final idKey = _normWsKey(ws.id);
+      final pathKey = _normWsKey(ws.path);
+      if (idKey.isNotEmpty) seenKeys.add(idKey);
+      if (pathKey.isNotEmpty) seenKeys.add(pathKey);
+    }
+
+    final orphanBuckets = <String, List<WorkSession>>{};
+    for (final session in work.sessionsForNode(nodeId)) {
+      if (session.isNoProject) continue;
+      final norm = _normWsKey(session.workspacePath);
+      if (norm.isEmpty || norm == '_none' || norm == '.' || seenKeys.contains(norm)) continue;
+      orphanBuckets.putIfAbsent(norm, () => []).add(session);
+    }
+
+    if (orphanBuckets.isEmpty) return remoteWorkspaces;
+    final merged = [...remoteWorkspaces];
+    for (final entry in orphanBuckets.entries) {
+      final bucket = entry.value;
+      final first = bucket.first;
+      final rawPath = first.workspacePath.trim();
+      final isDir = _looksLikeDirectoryPath(entry.key);
+      final name = first.workspaceName.trim().isNotEmpty ? first.workspaceName.trim() : _labelFromPath(entry.key);
+      merged.add(
+        WorkWorkspaceStorageInfo(
+          id: rawPath.isNotEmpty ? rawPath : entry.key,
+          name: name.isNotEmpty ? name : entry.key,
+          path: isDir ? entry.key : '',
+          exists: false,
+          sessionCount: bucket.length,
+          registered: false,
+          source: 'orphan_session',
+        ),
+      );
+    }
+    return merged;
+  }
+
   Future<void> _deleteWorkspaceAndFiles(WorkAppState work, String nodeId, WorkWorkspaceStorageInfo ws) async {
     final step1 = await confirm(
       context,
-      t('删除项目及磁盘文件？', 'Delete project and disk files?'),
+      t('删除项目、文件及会话？', 'Delete project, files, and sessions?'),
       message: t(
-        '将移除「${ws.name}」并永久删除服务器目录 ${ws.path} 下的所有文件。',
-        'Removes "${ws.name}" and permanently deletes all files under ${ws.path}.',
+        '将移除「${ws.name}」，永久删除服务器目录 ${ws.path} 下的所有文件，并删除关联的 ${ws.sessionCount} 条会话记录。',
+        'Removes "${ws.name}", permanently deletes all files under ${ws.path}, and deletes ${ws.sessionCount} associated sessions.',
       ),
       ok: t('继续确认', 'Continue'),
       destructive: true,
@@ -279,14 +485,15 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
 
     final step2 = await showDialog<bool>(
       context: context,
-      builder: (_) => _DoubleConfirmDeleteDialog(workspaceName: ws.name, workspacePath: ws.path),
+      builder: (_) =>
+          _DoubleConfirmDeleteDialog(workspaceName: ws.name, workspacePath: ws.path, sessionCount: ws.sessionCount),
     );
     if (step2 != true || !mounted) return;
 
     await _runAction(() async {
-      await _deleteWorkspace(work, nodeId, ws.id, deleteFiles: true);
+      await _deleteWorkspace(work, nodeId, ws.id, deleteFiles: true, deleteSessions: true);
       if (!mounted) return;
-      toast(context, t('已永久删除「${ws.name}」及磁盘文件', 'Permanently deleted "${ws.name}" and files'));
+      toast(context, t('已永久删除「${ws.name}」及磁盘文件与会话', 'Permanently deleted "${ws.name}", files, and sessions'));
       await _loadRemote();
     });
   }
@@ -296,17 +503,52 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     String nodeId,
     String workspaceId, {
     required bool deleteFiles,
+    bool deleteSessions = false,
   }) async {
     if (work.activeNodeId == nodeId) {
-      await work.deleteProjectWorkspace(workspaceId, deleteFiles: deleteFiles);
+      await work.deleteProjectWorkspace(workspaceId, deleteFiles: deleteFiles, deleteSessions: deleteSessions);
       return;
     }
     final transport = work.transportForNode(nodeId);
     if (transport != null) {
-      await transport.deleteWorkspace(workspaceId, deleteFiles: deleteFiles);
+      await transport.deleteWorkspace(workspaceId, deleteFiles: deleteFiles, deleteSessions: deleteSessions);
       return;
     }
-    await work.deleteProjectWorkspace(workspaceId, deleteFiles: deleteFiles);
+    await work.deleteProjectWorkspace(workspaceId, deleteFiles: deleteFiles, deleteSessions: deleteSessions);
+  }
+
+  Future<void> _downloadScratchFile(
+    WorkAppState work,
+    String nodeId,
+    WorkScratchFile file, {
+    bool share = false,
+  }) async {
+    if (file.isDir) return;
+    if (!share && _downloadingScratchPaths.contains(file.relPath)) return;
+    if (!share && mounted) setState(() => _downloadingScratchPaths.add(file.relPath));
+    try {
+      final downloaded = await work.downloadScratchFile(nodeId, file.relPath);
+      if (!mounted) return;
+      if (share) {
+        await WorkFileDownloader.shareBytes(
+          context,
+          filename: downloaded.filename,
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+        );
+      } else {
+        await WorkFileDownloader.saveBytes(
+          context,
+          filename: downloaded.filename,
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+        );
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('下载文件失败：$e', 'Failed to download file: $e'), error: true);
+    } finally {
+      if (!share && mounted) setState(() => _downloadingScratchPaths.remove(file.relPath));
+    }
   }
 
   Future<void> _previewScratchFile(WorkAppState work, String nodeId, WorkScratchFile file) async {
@@ -316,7 +558,12 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
       if (!mounted) return;
       await showDialog<void>(
         context: context,
-        builder: (ctx) => _ScratchPreviewDialog(file: file, content: content),
+        builder: (ctx) => _ScratchPreviewDialog(
+          file: file,
+          content: content,
+          onDownload: () => _downloadScratchFile(work, nodeId, file),
+          onShare: () => _downloadScratchFile(work, nodeId, file, share: true),
+        ),
       );
     } catch (e) {
       if (mounted) toast(context, t('读取文件失败：$e', 'Failed to read file: $e'), error: true);
@@ -566,12 +813,14 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     final nodeId = _effectiveNodeId(work);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final isRemote = _scope == StorageScope.remote;
+    final isRefreshing = isRemote ? _loadingRemote : _loadingLocal;
 
     return Scaffold(
       appBar: AppBar(
         title: Text(t('存储与数据管理', 'Storage & Data')),
         actions: [
-          if (work != null && work.nodes.length > 1 && nodeId != null)
+          if (isRemote && work != null && work.nodes.length > 1 && nodeId != null)
             Padding(
               padding: const EdgeInsets.only(right: 4),
               child: MewDropdownButton<String>(
@@ -601,8 +850,8 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
           IconButton(
             key: const ValueKey('storage-refresh-btn'),
             tooltip: t('刷新', 'Refresh'),
-            onPressed: (_loadingRemote || _loadingLocal || _busyAction) ? null : () => unawaited(_refreshAll()),
-            icon: (_loadingRemote || _loadingLocal)
+            onPressed: (isRefreshing || _busyAction) ? null : () => unawaited(isRemote ? _loadRemote() : _loadLocal()),
+            icon: isRefreshing
                 ? SizedBox(
                     width: 18,
                     height: 18,
@@ -618,37 +867,61 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
           child: Column(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
-                child: _StorageSummaryHeroCard(
-                  tabIndex: _tabController.index,
-                  overview: _overview,
-                  localBreakdown: _localBreakdown,
-                  loading: _tabController.index == 2 ? _loadingLocal : _loadingRemote,
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                child: _StorageScopeSwitcher(
+                  key: const ValueKey('storage-scope-switcher'),
+                  scope: _scope,
+                  onChanged: (next) {
+                    if (next == _scope) return;
+                    setState(() => _scope = next);
+                    if (next == StorageScope.remote && _overview == null && !_loadingRemote) {
+                      unawaited(_loadRemote());
+                    } else if (next == StorageScope.local && _localBreakdown == null && !_loadingLocal) {
+                      unawaited(_loadLocal());
+                    }
+                  },
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: _StorageSegmentedTabs(
-                  key: const ValueKey('storage-segmented-tabs'),
-                  controller: _tabController,
-                  tabs: [
-                    (Icons.folder_outlined, t('工作区', 'Workspaces')),
-                    (Icons.auto_awesome_outlined, t('无项目缓存', 'Scratch')),
-                    (Icons.storage_rounded, t('聊天与数据', 'Chats & Data')),
-                  ],
+              if (isRemote) ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                  child: _RemoteStorageHeroCard(
+                    overview: _overview,
+                    hasNode: work != null && nodeId != null,
+                    loading: _loadingRemote,
+                    error: _remoteError,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 10),
-              Expanded(
-                child: TabBarView(
-                  controller: _tabController,
-                  children: [
-                    _buildWorkspacesTab(work, nodeId),
-                    _buildScratchTab(work, nodeId),
-                    _buildDataTab(app, work, nodeId),
-                  ],
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: _StorageSegmentedTabs(
+                    key: const ValueKey('storage-segmented-tabs'),
+                    controller: _tabController,
+                    tabs: [
+                      (Icons.folder_outlined, t('项目工作区', 'Workspaces')),
+                      (Icons.auto_awesome_outlined, t('无项目缓存', 'Scratch')),
+                      (Icons.terminal_rounded, t('远端工作会话', 'Remote Sessions')),
+                    ],
+                  ),
                 ),
-              ),
+                const SizedBox(height: 10),
+                Expanded(
+                  child: TabBarView(
+                    controller: _tabController,
+                    children: [
+                      _buildWorkspacesTab(work, nodeId),
+                      _buildScratchTab(work, nodeId),
+                      _buildRemoteSessionsTab(work, nodeId),
+                    ],
+                  ),
+                ),
+              ] else ...[
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+                  child: _LocalStorageHeroCard(breakdown: _localBreakdown, loading: _loadingLocal, error: _localError),
+                ),
+                Expanded(child: _buildLocalStorageBody(app, work)),
+              ],
             ],
           ),
         ),
@@ -704,7 +977,11 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     }
 
     final overview = _overview;
-    final workspaces = overview?.workspaces ?? const <WorkWorkspaceStorageInfo>[];
+    final workspaces = _mergeWorkspacesWithOrphans(
+      work,
+      nodeId,
+      overview?.workspaces ?? const <WorkWorkspaceStorageInfo>[],
+    );
     final maxWsBytes = workspaces.fold<int>(1, (acc, w) => math.max(acc, w.sizeBytes));
     final totalWs = overview?.workspacesTotalBytes ?? workspaces.fold<int>(0, (acc, w) => acc + w.sizeBytes);
     final freeDisk = overview?.diskFreeBytes ?? 0;
@@ -726,24 +1003,48 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
             children: [
               Wrap(
                 spacing: 12,
-                runSpacing: 6,
+                runSpacing: 8,
                 alignment: WrapAlignment.spaceBetween,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
-                  Text(
-                    t('工作区总占用 ${formatStorageBytes(totalWs)}', 'Workspaces: ${formatStorageBytes(totalWs)}'),
-                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        t('工作区总占用 ${formatStorageBytes(totalWs)}', 'Workspaces: ${formatStorageBytes(totalWs)}'),
+                        style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        t(
+                          '远端磁盘可用 ${formatStorageBytes(freeDisk)}',
+                          'Remote free disk: ${formatStorageBytes(freeDisk)}',
+                        ),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.onSurfaceVariant,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
                   ),
-                  Text(
-                    t('磁盘可用 ${formatStorageBytes(freeDisk)}', 'Free disk: ${formatStorageBytes(freeDisk)}'),
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      color: scheme.onSurfaceVariant,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('storage-new-project-btn'),
+                    style: FilledButton.styleFrom(
+                      shape: const StadiumBorder(),
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    ),
+                    onPressed: _busyAction ? null : () => unawaited(_createProject(work, nodeId)),
+                    icon: const Icon(Icons.create_new_folder_outlined, size: 16),
+                    label: Text(
+                      t('新建项目', 'New project'),
+                      style: const TextStyle(fontSize: 12.2, fontWeight: FontWeight.w700),
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               ClipRRect(
                 borderRadius: MewRadius.rPill,
                 child: LinearProgressIndicator(value: usedRatio, minHeight: 7),
@@ -755,8 +1056,8 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
         if (workspaces.isEmpty)
           EmptyState(
             icon: Icons.folder_open_rounded,
-            title: t('还没有已登记的工作区', 'No registered workspaces'),
-            subtitle: t('在云电脑模式中打开或克隆项目后将在此显示占用详情。', 'Projects added on this node appear here.'),
+            title: t('还没有项目工作区', 'No project workspaces'),
+            subtitle: t('新建项目或从 GitHub 拉取仓库后将在此显示占用详情。', 'Projects created or cloned on this node appear here.'),
           )
         else
           for (final ws in workspaces) ...[
@@ -764,9 +1065,12 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
               workspace: ws,
               maxBytes: maxWsBytes,
               busy: _busyAction,
+              onEdit: () => unawaited(_editWorkspace(work, nodeId, ws)),
               onCleanCache: () => unawaited(_cleanWorkspaceCache(work, nodeId, ws)),
               onRemoveRecord: () => unawaited(_removeWorkspaceRecord(work, nodeId, ws)),
               onDeleteFiles: () => unawaited(_deleteWorkspaceAndFiles(work, nodeId, ws)),
+              onAdopt: () => unawaited(_adoptOrphanWorkspace(work, nodeId, ws)),
+              onPurgeOrphan: () => unawaited(_purgeOrphanWorkspace(work, nodeId, ws)),
             ),
             const SizedBox(height: 12),
           ],
@@ -961,7 +1265,9 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
                   if (i > 0) const Divider(height: 1, indent: 56),
                   _ScratchFileTile(
                     file: _scratchFiles[i],
+                    downloading: _downloadingScratchPaths.contains(_scratchFiles[i].relPath),
                     onTap: () => unawaited(_previewScratchFile(work, nodeId, _scratchFiles[i])),
+                    onDownload: () => unawaited(_downloadScratchFile(work, nodeId, _scratchFiles[i])),
                     onDelete: () => unawaited(_deleteScratchFile(work, nodeId, _scratchFiles[i])),
                   ),
                 ],
@@ -972,12 +1278,11 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     );
   }
 
-  Widget _buildDataTab(AppState? app, WorkAppState? work, String? nodeId) {
+  Widget _buildLocalStorageBody(AppState? app, WorkAppState? work) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final b = _localBreakdown;
     final chats = _filteredChats;
-    final remoteSessions = _overview?.sessions ?? const <WorkRemoteSessionStorageInfo>[];
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
@@ -989,7 +1294,7 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  t('本地存储明细', 'Local Storage Breakdown'),
+                  t('本机存储明细', 'Local Storage Breakdown'),
                   style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 10),
@@ -1081,30 +1386,41 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
             child: Text(_localError!, style: TextStyle(color: scheme.error)),
           ),
         const SizedBox(height: 12),
-        SegmentedButton<int>(
-          key: const ValueKey('data-subtab-segment'),
-          showSelectedIcon: false,
-          segments: [
-            ButtonSegment<int>(
-              value: 0,
-              icon: const Icon(Icons.chat_bubble_outline_rounded, size: 16),
-              label: Text(t('本地聊天记录', 'Local Chats'), maxLines: 1, overflow: TextOverflow.ellipsis),
-            ),
-            ButtonSegment<int>(
-              value: 1,
-              icon: const Icon(Icons.terminal_rounded, size: 16),
-              label: Text(t('远端工作会话', 'Remote Sessions'), maxLines: 1, overflow: TextOverflow.ellipsis),
-            ),
-          ],
-          selected: {_dataSubTab},
-          onSelectionChanged: (sel) => setState(() => _dataSubTab = sel.first),
-        ),
-        const SizedBox(height: 10),
-        if (_dataSubTab == 0)
-          _buildLocalChatsSection(app, chats)
-        else
-          _buildRemoteSessionsSection(work, nodeId, remoteSessions),
+        _buildLocalChatsSection(app, chats),
       ],
+    );
+  }
+
+  Widget _buildRemoteSessionsTab(WorkAppState? work, String? nodeId) {
+    if (work == null || nodeId == null) {
+      return EmptyState(
+        icon: Icons.cloud_off_rounded,
+        title: t('暂无云电脑节点', 'No remote node connected'),
+        subtitle: t('连接远端节点后可批量归档、恢复或删除工作会话。', 'Connect a remote node to manage sessions.'),
+      );
+    }
+    if (_loadingRemote && _overview == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (_remoteError != null && _overview == null) {
+      if (_isRemoteNotFoundError(_remoteError)) {
+        return _buildRemoteUpgradeView(work, nodeId, isScratch: false);
+      }
+      return EmptyState(
+        icon: Icons.cloud_off_rounded,
+        title: t('无法读取远端工作会话', 'Remote sessions unavailable'),
+        subtitle: _remoteError!,
+        action: OutlinedButton.icon(
+          onPressed: () => unawaited(_loadRemote()),
+          icon: const Icon(Icons.refresh_rounded, size: 16),
+          label: Text(t('重试', 'Retry')),
+        ),
+      );
+    }
+    final remoteSessions = _overview?.sessions ?? const <WorkRemoteSessionStorageInfo>[];
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+      children: [_buildRemoteSessionsSection(work, nodeId, remoteSessions)],
     );
   }
 
@@ -1366,10 +1682,23 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                secondary: Text(
-                  formatStorageBytes(s.approxBytes),
-                  style: Theme.of(context).textTheme.labelSmall
-                      ?.copyWith(fontWeight: FontWeight.w700, fontFeatures: const [FontFeature.tabularFigures()]),
+                secondary: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (s.archived)
+                      IconButton(
+                        key: ValueKey('remote-session-unarchive-${s.sessionId}'),
+                        tooltip: t('取消归档', 'Unarchive'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _busyAction ? null : () => unawaited(_unarchiveRemoteSession(work, nodeId, s)),
+                        icon: const Icon(Icons.unarchive_outlined, size: 18),
+                      ),
+                    Text(
+                      formatStorageBytes(s.approxBytes),
+                      style: Theme.of(context).textTheme.labelSmall
+                          ?.copyWith(fontWeight: FontWeight.w700, fontFeatures: const [FontFeature.tabularFigures()]),
+                    ),
+                  ],
                 ),
               ),
         ],
@@ -1378,17 +1707,203 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
   }
 }
 
-class _StorageSummaryHeroCard extends StatelessWidget {
-  const _StorageSummaryHeroCard({
-    required this.tabIndex,
+class _StorageScopeSwitcher extends StatelessWidget {
+  const _StorageScopeSwitcher({super.key, required this.scope, required this.onChanged});
+
+  final StorageScope scope;
+  final ValueChanged<StorageScope> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final items = <(StorageScope, Key, IconData, String)>[
+      (StorageScope.remote, const ValueKey('storage-scope-remote'), Icons.dns_outlined, t('云电脑存储', 'Cloud Computer')),
+      (StorageScope.local, const ValueKey('storage-scope-local'), Icons.phone_iphone_rounded, t('本机存储', 'This Device')),
+    ];
+
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.78),
+        borderRadius: MewRadius.rPill,
+        border: Border.all(color: mew.cardBorder.withValues(alpha: 0.8), width: 0.9),
+      ),
+      child: ClipRRect(
+        borderRadius: MewRadius.rPill,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: Row(
+            children: [
+              for (final item in items)
+                Expanded(
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      key: item.$2,
+                      borderRadius: MewRadius.rPill,
+                      onTap: () => onChanged(item.$1),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: scope == item.$1 ? mew.elevatedSurface : Colors.transparent,
+                          borderRadius: MewRadius.rPill,
+                          border: scope == item.$1
+                              ? Border.all(color: dark ? mew.cardBorder : mew.subtleBorder, width: 0.8)
+                              : null,
+                          boxShadow: scope == item.$1 ? MewShadows.soft(context) : null,
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              item.$3,
+                              size: 16.5,
+                              color: scope == item.$1 ? scheme.primary : scheme.onSurfaceVariant,
+                            ),
+                            const SizedBox(width: 6),
+                            Flexible(
+                              child: Text(
+                                item.$4,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: scope == item.$1 ? FontWeight.w800 : FontWeight.w600,
+                                  color: scope == item.$1 ? scheme.primary : scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RemoteStorageHeroCard extends StatelessWidget {
+  const _RemoteStorageHeroCard({
     required this.overview,
-    required this.localBreakdown,
+    required this.hasNode,
+    required this.loading,
+    required this.error,
+  });
+
+  final WorkStorageOverview? overview;
+  final bool hasNode;
+  final bool loading;
+  final String? error;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final ov = overview;
+
+    if (ov == null) {
+      final subtitle = !hasNode
+          ? t('未连接云电脑节点，连接后显示远端磁盘与项目占用', 'Connect a cloud computer to inspect remote usage')
+          : loading
+          ? t('正在读取远端云电脑存储信息…', 'Loading remote cloud computer storage…')
+          : _isRemoteNotFoundError(error)
+          ? t('当前节点版本较旧，需要升级后查看远端存储明细', 'Upgrade the node daemon to view remote storage breakdown')
+          : t('暂无法获取远端存储数据，可点击右上角刷新重试', 'Remote storage data unavailable. Tap refresh to retry.');
+      return _HeroCardShell(
+        badgeLabel: t('云电脑', 'Remote'),
+        headline: '--',
+        subtitle: subtitle,
+        segments: const [],
+        loading: loading,
+      );
+    }
+
+    final segments = <(String, int, Color)>[
+      (t('工作区', 'Workspaces'), ov.workspacesTotalBytes, scheme.primary),
+      (t('无项目缓存', 'Scratch'), ov.scratchBytes, mew.warning),
+      ('Blobs', ov.blobsBytes, const Color(0xFF2D82B5)),
+      ('SQLite DB', ov.dbBytes, mew.success),
+      (t('运行时/暂存', 'Runtime'), ov.runtimesBytes + ov.releasesBytes + ov.stagingBytes, const Color(0xFF7B5AC8)),
+    ];
+    final totalBytes = segments.fold<int>(0, (sum, seg) => sum + seg.$2);
+    return _HeroCardShell(
+      badgeLabel: t('云电脑', 'Remote'),
+      headline: formatStorageBytes(totalBytes),
+      subtitle: t(
+        '远端磁盘可用 ${formatStorageBytes(ov.diskFreeBytes)} / ${formatStorageBytes(ov.diskTotalBytes)}',
+        'Remote free ${formatStorageBytes(ov.diskFreeBytes)} / ${formatStorageBytes(ov.diskTotalBytes)}',
+      ),
+      segments: segments,
+      loading: loading,
+    );
+  }
+}
+
+class _LocalStorageHeroCard extends StatelessWidget {
+  const _LocalStorageHeroCard({required this.breakdown, required this.loading, required this.error});
+
+  final LocalStorageBreakdown? breakdown;
+  final bool loading;
+  final String? error;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final b = breakdown;
+
+    if (b == null) {
+      return _HeroCardShell(
+        badgeLabel: t('本机', 'Local'),
+        headline: '--',
+        subtitle: loading
+            ? t('正在统计本机应用存储占用…', 'Calculating local app storage usage…')
+            : (error != null ? error! : t('暂无法读取本机应用数据', 'Local storage data unavailable')),
+        segments: const [],
+        loading: loading,
+      );
+    }
+
+    final segments = <(String, int, Color)>[
+      ('DB', b.dbBytes, scheme.primary),
+      (t('附件', 'Files'), b.filesBytes, const Color(0xFF2D82B5)),
+      (t('头像/背景', 'Media'), b.avatarsBytes + b.backgroundsBytes, const Color(0xFF7B5AC8)),
+      (t('导出', 'Exports'), b.exportsBytes, mew.warning),
+      (t('备份', 'Backups'), b.backupsBytes, mew.success),
+    ];
+    final totalBytes = segments.fold<int>(0, (sum, seg) => sum + seg.$2);
+    return _HeroCardShell(
+      badgeLabel: t('本机', 'Local'),
+      headline: formatStorageBytes(totalBytes),
+      subtitle: t('本机应用总占用（DB / 附件 / 头像/背景 / 导出 / 备份）', 'Local app footprint (DB, files, media, exports & backups)'),
+      segments: segments,
+      loading: loading,
+    );
+  }
+}
+
+class _HeroCardShell extends StatelessWidget {
+  const _HeroCardShell({
+    required this.badgeLabel,
+    required this.headline,
+    required this.subtitle,
+    required this.segments,
     required this.loading,
   });
 
-  final int tabIndex;
-  final WorkStorageOverview? overview;
-  final LocalStorageBreakdown? localBreakdown;
+  final String badgeLabel;
+  final String headline;
+  final String subtitle;
+  final List<(String, int, Color)> segments;
   final bool loading;
 
   @override
@@ -1396,42 +1911,14 @@ class _StorageSummaryHeroCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final useLocal = tabIndex == 2 || overview == null;
-
-    final segments = <(String, int, Color)>[
-      if (useLocal && localBreakdown != null) ...[
-        ('DB', localBreakdown!.dbBytes, scheme.primary),
-        (t('附件', 'Files'), localBreakdown!.filesBytes, const Color(0xFF2D82B5)),
-        (t('头像/背景', 'Media'), localBreakdown!.avatarsBytes + localBreakdown!.backgroundsBytes, const Color(0xFF7B5AC8)),
-        (t('导出', 'Exports'), localBreakdown!.exportsBytes, mew.warning),
-        (t('备份', 'Backups'), localBreakdown!.backupsBytes, mew.success),
-      ] else if (overview != null) ...[
-        (t('工作区', 'Workspaces'), overview!.workspacesTotalBytes, scheme.primary),
-        (t('无项目缓存', 'Scratch'), overview!.scratchBytes, mew.warning),
-        ('Blobs', overview!.blobsBytes, const Color(0xFF2D82B5)),
-        ('SQLite DB', overview!.dbBytes, mew.success),
-        (
-          t('运行时/暂存', 'Runtime'),
-          overview!.runtimesBytes + overview!.releasesBytes + overview!.stagingBytes,
-          const Color(0xFF7B5AC8),
-        ),
-      ],
-    ];
-
     final totalBytes = segments.fold<int>(0, (sum, seg) => sum + seg.$2);
-    final subtitle = useLocal
-        ? t('本机应用总占用（SQLite / 附件 / 导出 / 备份）', 'Local app footprint (DB, files, exports & backups)')
-        : t(
-            '远端磁盘可用 ${formatStorageBytes(overview?.diskFreeBytes ?? 0)} / ${formatStorageBytes(overview?.diskTotalBytes ?? 0)}',
-            'Remote free ${formatStorageBytes(overview?.diskFreeBytes ?? 0)} / ${formatStorageBytes(overview?.diskTotalBytes ?? 0)}',
-          );
 
     final chart = SizedBox(
-      width: 112,
-      height: 112,
+      width: 108,
+      height: 108,
       child: PieChart(
         PieChartData(
-          centerSpaceRadius: 34,
+          centerSpaceRadius: 32,
           sectionsSpace: 2,
           sections: totalBytes <= 0
               ? [
@@ -1459,7 +1946,7 @@ class _StorageSummaryHeroCard extends StatelessWidget {
           children: [
             Flexible(
               child: Text(
-                formatStorageBytes(totalBytes),
+                headline,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.headlineSmall?.copyWith(
@@ -1468,6 +1955,8 @@ class _StorageSummaryHeroCard extends StatelessWidget {
                 ),
               ),
             ),
+            const SizedBox(width: 8),
+            MewPillBadge(label: badgeLabel, color: scheme.primary, compact: true),
             if (loading) ...[
               const SizedBox(width: 8),
               const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
@@ -1481,32 +1970,34 @@ class _StorageSummaryHeroCard extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
           style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
         ),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 10,
-          runSpacing: 5,
-          children: [
-            for (final seg in segments)
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(color: seg.$3, shape: BoxShape.circle),
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
-                    '${seg.$1} ${formatStorageBytes(seg.$2)}',
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10.5,
-                      fontFeatures: const [FontFeature.tabularFigures()],
+        if (segments.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 10,
+            runSpacing: 5,
+            children: [
+              for (final seg in segments)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(color: seg.$3, shape: BoxShape.circle),
                     ),
-                  ),
-                ],
-              ),
-          ],
-        ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${seg.$1} ${formatStorageBytes(seg.$2)}',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 10.5,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ],
       ],
     );
 
@@ -1620,17 +2111,23 @@ class _WorkspaceStorageCard extends StatelessWidget {
     required this.workspace,
     required this.maxBytes,
     required this.busy,
+    required this.onEdit,
     required this.onCleanCache,
     required this.onRemoveRecord,
     required this.onDeleteFiles,
+    required this.onAdopt,
+    required this.onPurgeOrphan,
   });
 
   final WorkWorkspaceStorageInfo workspace;
   final int maxBytes;
   final bool busy;
+  final VoidCallback onEdit;
   final VoidCallback onCleanCache;
   final VoidCallback onRemoveRecord;
   final VoidCallback onDeleteFiles;
+  final VoidCallback onAdopt;
+  final VoidCallback onPurgeOrphan;
 
   @override
   Widget build(BuildContext context) {
@@ -1638,18 +2135,25 @@ class _WorkspaceStorageCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final ratio = maxBytes > 0 ? (workspace.sizeBytes / maxBytes).clamp(0.0, 1.0) : 0.0;
+    final isRegistered = workspace.registered;
+    final isOrphanSession = !isRegistered && workspace.source == 'orphan_session';
 
     return MewCard(
       key: ValueKey('workspace-storage-card-${workspace.id}'),
       borderRadius: MewRadius.rLg,
-      borderColor: mew.cardBorder,
+      borderColor: isRegistered ? mew.cardBorder : mew.warning.withValues(alpha: 0.45),
       padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              IconBadge(Icons.folder_rounded, size: 34, iconSize: 18, color: scheme.primary),
+              IconBadge(
+                isRegistered ? Icons.folder_rounded : Icons.folder_off_outlined,
+                size: 34,
+                iconSize: 18,
+                color: isRegistered ? scheme.primary : mew.warning,
+              ),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
@@ -1664,18 +2168,25 @@ class _WorkspaceStorageCard extends StatelessWidget {
                           workspace.name.isNotEmpty ? workspace.name : workspace.id,
                           style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                         ),
+                        if (!isRegistered)
+                          MewPillBadge(
+                            label: isOrphanSession ? t('孤立会话', 'Orphan session') : t('未登记目录', 'Unregistered dir'),
+                            color: mew.warning,
+                            compact: true,
+                          ),
                         if (workspace.isGitRepo) MewPillBadge(label: 'Git', color: mew.success, compact: true),
                       ],
                     ),
-                    Text(
-                      workspace.path,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontFamily: 'monospace',
-                        color: scheme.onSurfaceVariant,
+                    if (workspace.path.isNotEmpty)
+                      Text(
+                        workspace.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: 'monospace',
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
-                    ),
                   ],
                 ),
               ),
@@ -1692,7 +2203,7 @@ class _WorkspaceStorageCard extends StatelessWidget {
           const SizedBox(height: 10),
           ClipRRect(
             borderRadius: MewRadius.rPill,
-            child: LinearProgressIndicator(value: ratio, minHeight: 6),
+            child: LinearProgressIndicator(value: ratio, minHeight: 6, color: isRegistered ? null : mew.warning),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -1721,31 +2232,58 @@ class _WorkspaceStorageCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              FilledButton.tonalIcon(
-                key: ValueKey('ws-clean-cache-${workspace.id}'),
-                onPressed: busy ? null : onCleanCache,
-                icon: const Icon(Icons.cleaning_services_outlined, size: 16),
-                label: Text(t('清理缓存', 'Clean cache')),
-              ),
-              OutlinedButton.icon(
-                key: ValueKey('ws-remove-record-${workspace.id}'),
-                onPressed: busy ? null : onRemoveRecord,
-                icon: const Icon(Icons.link_off_rounded, size: 16),
-                label: Text(t('移除记录', 'Remove record')),
-              ),
-              TextButton.icon(
-                key: ValueKey('ws-delete-files-${workspace.id}'),
-                style: TextButton.styleFrom(foregroundColor: scheme.error),
-                onPressed: busy ? null : onDeleteFiles,
-                icon: const Icon(Icons.delete_forever_outlined, size: 16),
-                label: Text(t('删除项目及文件', 'Delete w/ files')),
-              ),
-            ],
-          ),
+          if (isRegistered)
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  key: ValueKey('ws-edit-${workspace.id}'),
+                  onPressed: busy ? null : onEdit,
+                  icon: const Icon(Icons.tune_rounded, size: 16),
+                  label: Text(t('重命名 / 配置目录', 'Rename / Path')),
+                ),
+                FilledButton.tonalIcon(
+                  key: ValueKey('ws-clean-cache-${workspace.id}'),
+                  onPressed: busy ? null : onCleanCache,
+                  icon: const Icon(Icons.cleaning_services_outlined, size: 16),
+                  label: Text(t('清理缓存', 'Clean cache')),
+                ),
+                OutlinedButton.icon(
+                  key: ValueKey('ws-remove-record-${workspace.id}'),
+                  onPressed: busy ? null : onRemoveRecord,
+                  icon: const Icon(Icons.link_off_rounded, size: 16),
+                  label: Text(t('移除记录', 'Remove record')),
+                ),
+                TextButton.icon(
+                  key: ValueKey('ws-delete-files-${workspace.id}'),
+                  style: TextButton.styleFrom(foregroundColor: scheme.error),
+                  onPressed: busy ? null : onDeleteFiles,
+                  icon: const Icon(Icons.delete_forever_outlined, size: 16),
+                  label: Text(t('删除项目及文件', 'Delete w/ files')),
+                ),
+              ],
+            )
+          else
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.tonalIcon(
+                  key: ValueKey('ws-adopt-${workspace.id}'),
+                  onPressed: busy ? null : onAdopt,
+                  icon: const Icon(Icons.drive_folder_upload_rounded, size: 16),
+                  label: Text(t('纳入项目列表', 'Adopt project')),
+                ),
+                TextButton.icon(
+                  key: ValueKey('ws-purge-orphan-${workspace.id}'),
+                  style: TextButton.styleFrom(foregroundColor: scheme.error),
+                  onPressed: busy ? null : onPurgeOrphan,
+                  icon: const Icon(Icons.delete_forever_outlined, size: 16),
+                  label: Text(t('删除目录与会话', 'Delete dir & sessions')),
+                ),
+              ],
+            ),
         ],
       ),
     );
@@ -1753,10 +2291,18 @@ class _WorkspaceStorageCard extends StatelessWidget {
 }
 
 class _ScratchFileTile extends StatelessWidget {
-  const _ScratchFileTile({required this.file, required this.onTap, required this.onDelete});
+  const _ScratchFileTile({
+    required this.file,
+    required this.downloading,
+    required this.onTap,
+    required this.onDownload,
+    required this.onDelete,
+  });
 
   final WorkScratchFile file;
+  final bool downloading;
   final VoidCallback onTap;
+  final VoidCallback onDownload;
   final VoidCallback onDelete;
 
   @override
@@ -1768,6 +2314,7 @@ class _ScratchFileTile extends StatelessWidget {
 
     return ListTile(
       dense: true,
+      contentPadding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
       leading: Icon(icon, size: 20, color: file.isDir ? scheme.primary : scheme.onSurfaceVariant),
       title: Text(
         file.relPath.isNotEmpty ? file.relPath : file.name,
@@ -1781,10 +2328,30 @@ class _ScratchFileTile extends StatelessWidget {
         overflow: TextOverflow.ellipsis,
         style: theme.textTheme.labelSmall?.copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
       ),
-      trailing: IconButton(
-        tooltip: t('删除', 'Delete'),
-        icon: Icon(Icons.delete_outline_rounded, size: 18, color: scheme.error),
-        onPressed: onDelete,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!file.isDir)
+            IconButton(
+              key: ValueKey('scratch-download-${file.relPath}'),
+              tooltip: t('下载文件', 'Download file'),
+              visualDensity: VisualDensity.compact,
+              onPressed: downloading ? null : onDownload,
+              icon: downloading
+                  ? SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                    )
+                  : Icon(Icons.download_rounded, size: 18, color: scheme.onSurfaceVariant),
+            ),
+          IconButton(
+            tooltip: t('删除', 'Delete'),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.delete_outline_rounded, size: 18, color: scheme.error),
+            onPressed: onDelete,
+          ),
+        ],
       ),
       onTap: file.isDir ? null : onTap,
     );
@@ -1858,10 +2425,11 @@ class _CacheCategoryDialogState extends State<_CacheCategoryDialog> {
 }
 
 class _DoubleConfirmDeleteDialog extends StatefulWidget {
-  const _DoubleConfirmDeleteDialog({required this.workspaceName, required this.workspacePath});
+  const _DoubleConfirmDeleteDialog({required this.workspaceName, required this.workspacePath, this.sessionCount = 0});
 
   final String workspaceName;
   final String workspacePath;
+  final int sessionCount;
 
   @override
   State<_DoubleConfirmDeleteDialog> createState() => _DoubleConfirmDeleteDialogState();
@@ -1875,15 +2443,15 @@ class _DoubleConfirmDeleteDialogState extends State<_DoubleConfirmDeleteDialog> 
     final scheme = Theme.of(context).colorScheme;
     return AlertDialog(
       icon: Icon(Icons.warning_amber_rounded, color: scheme.error, size: 30),
-      title: Text(t('二次确认：永久删除磁盘文件', 'Confirm permanent deletion')),
+      title: Text(t('二次确认：永久删除文件与会话', 'Confirm permanent deletion')),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
             t(
-              '目录 ${widget.workspacePath} 将被递归删除且无法恢复。',
-              'Directory ${widget.workspacePath} will be deleted recursively and cannot be recovered.',
+              '目录 ${widget.workspacePath} 将被递归删除，且关联的 ${widget.sessionCount} 条会话记录将被彻底清空，均无法恢复。',
+              'Directory ${widget.workspacePath} will be deleted recursively and ${widget.sessionCount} associated sessions will be permanently purged. Neither can be recovered.',
             ),
             style: Theme.of(context).textTheme.bodySmall?.copyWith(height: 1.4),
           ),
@@ -1896,8 +2464,8 @@ class _DoubleConfirmDeleteDialogState extends State<_DoubleConfirmDeleteDialog> 
             onChanged: (v) => setState(() => _ack = v == true),
             title: Text(
               t(
-                '我确认永久删除「${widget.workspaceName}」的全部文件',
-                'I understand all files in "${widget.workspaceName}" will be lost',
+                '我确认永久删除「${widget.workspaceName}」的全部文件与会话',
+                'I understand all files and sessions in "${widget.workspaceName}" will be lost',
               ),
               style: Theme.of(context).textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
             ),
@@ -1916,17 +2484,51 @@ class _DoubleConfirmDeleteDialogState extends State<_DoubleConfirmDeleteDialog> 
   }
 }
 
-class _ScratchPreviewDialog extends StatelessWidget {
-  const _ScratchPreviewDialog({required this.file, required this.content});
+class _ScratchPreviewDialog extends StatefulWidget {
+  const _ScratchPreviewDialog({required this.file, required this.content, this.onDownload, this.onShare});
 
   final WorkScratchFile file;
   final WorkFileContent content;
+  final Future<void> Function()? onDownload;
+  final Future<void> Function()? onShare;
+
+  @override
+  State<_ScratchPreviewDialog> createState() => _ScratchPreviewDialogState();
+}
+
+class _ScratchPreviewDialogState extends State<_ScratchPreviewDialog> {
+  bool _downloading = false;
+  bool _sharing = false;
+
+  Future<void> _run({required bool share}) async {
+    final cb = share ? widget.onShare : widget.onDownload;
+    if (cb == null || _downloading || _sharing) return;
+    setState(() {
+      if (share) {
+        _sharing = true;
+      } else {
+        _downloading = true;
+      }
+    });
+    try {
+      await cb();
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _sharing = false;
+        });
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final file = widget.file;
+    final content = widget.content;
     return Dialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
       shape: const RoundedRectangleBorder(borderRadius: MewRadius.rLg),
@@ -1949,14 +2551,44 @@ class _ScratchPreviewDialog extends StatelessWidget {
                       style: theme.textTheme.titleSmall?.copyWith(fontFamily: 'monospace', fontWeight: FontWeight.w700),
                     ),
                   ),
+                  if (widget.onDownload != null)
+                    IconButton(
+                      key: const ValueKey('scratch-preview-download'),
+                      tooltip: t('下载文件', 'Download'),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: (_downloading || _sharing) ? null : () => unawaited(_run(share: false)),
+                      icon: _downloading
+                          ? SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                            )
+                          : const Icon(Icons.download_rounded, size: 18),
+                    ),
+                  if (widget.onShare != null)
+                    IconButton(
+                      key: const ValueKey('scratch-preview-share'),
+                      tooltip: t('分享文件', 'Share'),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: (_downloading || _sharing) ? null : () => unawaited(_run(share: true)),
+                      icon: _sharing
+                          ? SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                            )
+                          : const Icon(Icons.ios_share_rounded, size: 18),
+                    ),
                   if (!content.isBinary && content.content.isNotEmpty)
                     IconButton(
                       tooltip: t('复制内容', 'Copy'),
+                      visualDensity: VisualDensity.compact,
                       icon: const Icon(Icons.copy_rounded, size: 18),
                       onPressed: () => unawaited(copyText(context, content.content)),
                     ),
                   IconButton(
                     tooltip: t('关闭', 'Close'),
+                    visualDensity: VisualDensity.compact,
                     icon: const Icon(Icons.close_rounded, size: 20),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
@@ -1969,12 +2601,72 @@ class _ScratchPreviewDialog extends StatelessWidget {
                   ? Padding(
                       padding: const EdgeInsets.all(24),
                       child: Center(
-                        child: Text(
-                          t(
-                            '二进制文件，无法以文本方式预览（${formatStorageBytes(content.size)}）',
-                            'Binary file (${formatStorageBytes(content.size)})',
+                        child: Container(
+                          padding: const EdgeInsets.all(20),
+                          constraints: const BoxConstraints(maxWidth: 360),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rLg,
+                            border: Border.all(color: mew.cardBorder, width: 0.9),
                           ),
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.insert_drive_file_outlined, size: 30, color: scheme.primary),
+                              const SizedBox(height: 10),
+                              Text(
+                                file.name,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 6),
+                              MewPillBadge(
+                                label: formatStorageBytes(content.size > 0 ? content.size : file.sizeBytes),
+                                color: scheme.onSurfaceVariant,
+                                compact: true,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                t(
+                                  '二进制文件无法以文本方式预览，可直接下载或分享。',
+                                  'Binary files cannot be previewed as text. Download or share it to open locally.',
+                                ),
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                  height: 1.45,
+                                ),
+                              ),
+                              if (widget.onDownload != null || widget.onShare != null) ...[
+                                const SizedBox(height: 16),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 8,
+                                  alignment: WrapAlignment.center,
+                                  children: [
+                                    if (widget.onDownload != null)
+                                      FilledButton.icon(
+                                        onPressed: (_downloading || _sharing)
+                                            ? null
+                                            : () => unawaited(_run(share: false)),
+                                        icon: const Icon(Icons.download_rounded, size: 17),
+                                        label: Text(t('下载到本机', 'Download')),
+                                      ),
+                                    if (widget.onShare != null)
+                                      OutlinedButton.icon(
+                                        onPressed: (_downloading || _sharing)
+                                            ? null
+                                            : () => unawaited(_run(share: true)),
+                                        icon: const Icon(Icons.ios_share_rounded, size: 17),
+                                        label: Text(t('分享文件', 'Share')),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
                       ),
                     )

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../../ai/provider_config.dart';
 import '../../core/i18n.dart';
 import '../../core/util.dart';
 import '../../data/settings.dart';
@@ -29,7 +30,7 @@ class SettingsPage extends StatelessWidget {
     final enabledProviders = s.providers.where((p) => p.enabled).length;
     final readyProviders = s.providers.where((p) => p.enabled && p.keys.isNotEmpty).length;
     final models = s.allModels().length;
-    final chatModel = s.findModel(s.chatModelId);
+    final chatModel = s.findModel(s.chatModelId) ?? s.allModels(type: ModelType.chat).firstOrNull;
     final defaultProxy = s.proxies.where((e) => e.id == s.defaultProxyId).firstOrNull;
     final promptCount = s.allPromptTemplates.length;
 
@@ -199,7 +200,7 @@ class SettingsPage extends StatelessWidget {
                     '/settings/models',
                     color: cAmber,
                     subtitle: chatModel == null
-                        ? t('未设置默认对话模型', 'No default chat model')
+                        ? t('未添加模型', 'No models yet')
                         : '${chatModel.model.displayName} · ${chatModel.provider.name}',
                   ),
                   nav(
@@ -417,7 +418,7 @@ class SettingsPage extends StatelessWidget {
                     t('存储与数据管理', 'Storage & data'),
                     '/settings/storage',
                     color: cEmerald,
-                    subtitle: t('工作区、无项目缓存与聊天记录清理', 'Workspaces, scratch cache & chat cleanup'),
+                    subtitle: t('云电脑项目存储与本机应用数据（分离管理）', 'Remote cloud storage & local device data'),
                   ),
                   nav(
                     Icons.cloud_sync_outlined,

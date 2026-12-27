@@ -2,6 +2,7 @@ export 'github_service.dart';
 export 'work_app_state.dart';
 export 'work_crypto.dart';
 export 'work_event_reducer.dart';
+export 'work_file_downloader.dart';
 export 'work_install_script.dart';
 export 'work_models.dart';
 export 'work_session_controller.dart';

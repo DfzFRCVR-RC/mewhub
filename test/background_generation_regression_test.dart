@@ -15,24 +15,61 @@ import 'package:mewhub/state/settings_store.dart';
 
 class MemoryDatabase implements AppDatabase {
   final rows = <String, Conversation>{};
+  final archivedIds = <String>{};
   @override
   Future<void> saveConversation(Conversation c) async => rows[c.id] = c;
   @override
   Future<Conversation?> getConversation(String id) async => rows[id];
   @override
-  Future<List<ConversationSummary>> listConversations({String? assistantId, int limit = 500, int offset = 0}) async => [
+  Future<List<ConversationSummary>> listConversations({
+    String? assistantId,
+    int limit = 500,
+    int offset = 0,
+    bool includeArchived = false,
+  }) async => [
     for (final c in rows.values)
-      ConversationSummary(
-        id: c.id,
-        assistantId: c.assistantId,
-        title: c.title,
-        pinned: c.pinned,
-        updatedAt: c.updatedAt,
-        createdAt: c.createdAt,
-        preview: c.currentMessages.lastOrNull?.text ?? '',
-        folder: c.folder,
-      ),
+      if ((assistantId == null || c.assistantId == assistantId) && (includeArchived || !archivedIds.contains(c.id)))
+        ConversationSummary(
+          id: c.id,
+          assistantId: c.assistantId,
+          title: c.title,
+          pinned: c.pinned,
+          archived: archivedIds.contains(c.id),
+          updatedAt: c.updatedAt,
+          createdAt: c.createdAt,
+          preview: c.currentMessages.lastOrNull?.text ?? '',
+          folder: c.folder,
+        ),
   ];
+  @override
+  Future<List<ConversationSummary>> listArchivedConversations({
+    String? assistantId,
+    int limit = 500,
+    int offset = 0,
+  }) async => [
+    for (final c in rows.values)
+      if (archivedIds.contains(c.id) && (assistantId == null || c.assistantId == assistantId))
+        ConversationSummary(
+          id: c.id,
+          assistantId: c.assistantId,
+          title: c.title,
+          pinned: c.pinned,
+          archived: true,
+          updatedAt: c.updatedAt,
+          createdAt: c.createdAt,
+          preview: c.currentMessages.lastOrNull?.text ?? '',
+          folder: c.folder,
+        ),
+  ];
+  @override
+  Future<void> setConversationArchived(String id, bool archived) async {
+    if (archived) {
+      archivedIds.add(id);
+    } else {
+      archivedIds.remove(id);
+    }
+  }
+
   @override
   Future<Set<String>> favoriteMessageIds() async => {};
   @override

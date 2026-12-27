@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version      = "2.2.1"
+	version      = "2.3.0"
 	codexVersion = "0.180.0"
 )
 
@@ -374,7 +374,7 @@ func printConnectionCard(cfg *config.ServerConfig, tlsRes *tlsutil.Result, plain
 
 	line := strings.Repeat("═", 66)
 	fmt.Println("╔" + line + "╗")
-	fmt.Printf("║ %-64s ║\n", "MewHub v2.0.0 Remote Work Node — Connection Card")
+	fmt.Printf("║ %-64s ║\n", fmt.Sprintf("MewHub v%s Remote Work Node — Connection Card", version))
 	fmt.Println("╠" + line + "╣")
 	fmt.Printf("║ Node Name : %-52s ║\n", truncateCard(cfg.NodeName, 52))
 	fmt.Printf("║ Endpoint  : %-52s ║\n", truncateCard(endpointURL, 52))
@@ -484,11 +484,21 @@ func cmdDoctor(args []string) error {
 		codexBin, _ = exec.LookPath("codex")
 	}
 	if codexBin != "" {
-		out, err := exec.Command(codexBin, "--version").CombinedOutput()
+		realCodex := codexBin
+		if eval, err := filepath.EvalSymlinks(codexBin); err == nil && eval != "" {
+			realCodex = eval
+		}
+		out, err := exec.Command(realCodex, "--version").CombinedOutput()
 		if err == nil {
 			fmt.Printf("[OK]   codex    : %s (%s)\n", codexBin, strings.TrimSpace(string(out)))
 		} else {
 			fmt.Printf("[WARN] codex    : found at %s but --version failed (%v)\n", codexBin, err)
+		}
+		hostPath := filepath.Join(filepath.Dir(realCodex), "codex-code-mode-host")
+		if info, err := os.Stat(hostPath); err == nil && !info.IsDir() {
+			fmt.Printf("[OK]   codex-host: %s\n", hostPath)
+		} else {
+			fmt.Printf("[WARN] codex-host: missing codex-code-mode-host next to %s (tool execution requires it; run mewhubctl update)\n", realCodex)
 		}
 	} else {
 		fmt.Println("[WARN] codex    : not found in $MEWHUB_HOME/current/bin/codex or PATH")

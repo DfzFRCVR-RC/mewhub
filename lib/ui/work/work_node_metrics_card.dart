@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../../core/i18n.dart';
 import '../../data/storage_manager.dart';
 import '../../work/work.dart';
+import '../pages/data_management_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import 'work_node_detail_page.dart';
@@ -347,7 +348,10 @@ class _WorkNodeMetricsCardState extends State<WorkNodeMetricsCard> {
                       backgroundColor: scheme.primary.withValues(alpha: dark ? 0.16 : 0.09),
                       shape: const StadiumBorder(),
                     ),
-                    onPressed: () => Navigator.of(context).pushNamed('/settings/storage'),
+                    onPressed: () => Navigator.of(context).pushNamed(
+                      '/settings/storage',
+                      arguments: DataManagementRouteArgs(scope: StorageScope.remote, nodeId: widget.nodeId),
+                    ),
                     icon: Icon(Icons.storage_rounded, size: 15, color: scheme.primary),
                     label: Text(
                       t('存储管理', 'Storage'),

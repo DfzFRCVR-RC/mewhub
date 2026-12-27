@@ -782,11 +782,12 @@ void main() {
         await ctrl.rename('Renamed Here');
         await ctrl.updateModelRef(localModelUuid);
         await ctrl.updateApprovalPolicy(WorkApprovalPolicy.sandboxAuto);
-        await _waitFor(() => patchCalls.length == 3);
+        await _waitFor(() => patchCalls.where((c) => c['path'] == '/api/v1/sessions/ses-synced-1').length == 3);
+        final syncedPatches = patchCalls.where((c) => c['path'] == '/api/v1/sessions/ses-synced-1').toList();
         expect(ctrl.session.modelRef, 'prov-main/gpt-5.3-codex');
-        expect(patchCalls.any((c) => c['title'] == 'Renamed Here'), isTrue);
-        expect(patchCalls.any((c) => c['model_ref'] == 'prov-main/gpt-5.3-codex'), isTrue);
-        expect(patchCalls.any((c) => c['approval_policy'] == 'sandbox_auto'), isTrue);
+        expect(syncedPatches.any((c) => c['title'] == 'Renamed Here'), isTrue);
+        expect(syncedPatches.any((c) => c['model_ref'] == 'prov-main/gpt-5.3-codex'), isTrue);
+        expect(syncedPatches.any((c) => c['approval_policy'] == 'sandbox_auto'), isTrue);
 
         // Live node broadcast: session.created keeps lastAckedSeq == 0 before hydration.
         serverWs!.add(

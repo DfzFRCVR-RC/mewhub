@@ -87,7 +87,10 @@ class ChatController extends ChangeNotifier {
 
   ResolvedChatModel? get resolvedModel {
     final s = settings;
-    return s.findModel(_conv.modelId) ?? s.findModel(assistant.chatModelId) ?? s.findModel(s.chatModelId);
+    return s.findModel(_conv.modelId) ??
+        s.findModel(assistant.chatModelId) ??
+        s.findModel(s.chatModelId) ??
+        s.allModels(type: ModelType.chat).firstOrNull;
   }
 
   String? get webSearchIssue {

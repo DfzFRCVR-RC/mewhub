@@ -34,7 +34,7 @@ const (
 	defaultProtocolVer      = 1
 	tentativeCrashLimit     = 2
 	maxChunkSizeBytes       = 64 << 20
-	maxTarballSizeBytes     = 1024 << 20
+	maxTarballSizeBytes     = 1536 << 20
 	updaterStateFileName    = "updater-state.json"
 	badVersionsFileName     = "bad-versions.json"
 	checkCooldownDuration   = 5 * time.Minute
@@ -154,8 +154,17 @@ func NewManager(
 	}
 	if currentVer != "" && currentVer != "dev" {
 		stateChanged := false
+		diskWasOlder := loadedFromDisk && CompareSemver(currentVer, m.state.CurrentVersion) > 0
+		prevWasOlder := m.state.PreviousVersion == "" || CompareSemver(currentVer, m.state.PreviousVersion) > 0
 		if m.state.CurrentVersion != currentVer && (loadedFromDisk || CompareSemver(m.state.CurrentVersion, currentVer) != 0) {
 			m.state.CurrentVersion = currentVer
+			stateChanged = true
+		}
+		if diskWasOlder && prevWasOlder && (m.state.State == "rolled_back" || m.state.LastError != "") {
+			m.state.State = "confirmed"
+			m.state.Tentative = false
+			m.state.TentativeCrashes = 0
+			m.state.LastError = ""
 			stateChanged = true
 		}
 		if m.state.AvailableVersion != "" && CompareSemver(m.state.AvailableVersion, currentVer) <= 0 {
@@ -1678,7 +1687,11 @@ func extractTarGzSafe(tarballPath, destDir string) error {
 			}
 		case tar.TypeSymlink:
 			linkTarget := filepath.Clean(hdr.Linkname)
-			if filepath.IsAbs(linkTarget) || strings.HasPrefix(linkTarget, "..") {
+			if filepath.IsAbs(hdr.Linkname) || filepath.IsAbs(linkTarget) {
+				return fmt.Errorf("updater: unsafe symlink target %q", hdr.Linkname)
+			}
+			resolved := filepath.Clean(filepath.Join(filepath.Dir(target), hdr.Linkname))
+			if !strings.HasPrefix(resolved, cleanDest+string(filepath.Separator)) && resolved != cleanDest {
 				return fmt.Errorf("updater: unsafe symlink target %q", hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

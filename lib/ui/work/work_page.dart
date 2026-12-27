@@ -1,6 +1,12 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:ui' show ImageFilter;
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:mime/mime.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -12,6 +18,7 @@ import '../../work/work.dart';
 import '../chat/chat_drawer.dart';
 import '../chat/map_swipe.dart';
 import '../chat/model_picker.dart';
+import '../pages/data_management_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/desktop_layout.dart';
@@ -23,6 +30,7 @@ import 'diff_reviewer_sheet.dart';
 import 'file_tree_pane.dart';
 import 'mission_plan_pill.dart';
 import 'skills_manager_sheet.dart';
+import 'work_codex_sheets.dart';
 import 'work_composer.dart';
 import 'work_header.dart';
 import 'work_node_detail_page.dart';
@@ -30,9 +38,10 @@ import 'work_node_metrics_card.dart';
 import 'work_node_switcher_popover.dart';
 import 'work_onboarding_card.dart';
 import 'work_project_sheets.dart';
+import 'work_subagent_view.dart';
 import 'work_tool_cards.dart';
 
-/// Main Antigravity ("哈基米") agentic workspace stage for MewHub v2.2.0.
+/// Main Antigravity ("哈基米") agentic workspace stage for MewHub v2.3.0.
 ///
 /// Adapts across three responsive form factors:
 /// - Phone portrait (`<600dp`): single-column timeline + telemetry bar + sticky
@@ -53,12 +62,19 @@ class _WorkPageState extends State<WorkPage> {
   final _composerKey = GlobalKey<WorkComposerState>();
   final _timelineScroll = ScrollController();
   final _terminalInputCtrl = TextEditingController();
+  final _imagePicker = ImagePicker();
   bool _inspectorOpen = false;
   bool _sidebarOpen = true;
   bool _desktopInspectorVisible = true;
   int _inspectorTab = 0; // 0: Diff, 1: Files, 2: Terminal
   String? _selectedDiffPath;
   WorkSessionController? _boundController;
+  final Set<String> _expandedBlockIds = <String>{};
+  List<WorkComposerAttachment> _pendingAttachments = const [];
+  List<String> _workspaceFiles = const [];
+  String? _workspaceFilesCacheKey;
+  bool _loadingWorkspaceFiles = false;
+  int _attachmentSeq = 0;
 
   @override
   void dispose() {
@@ -75,9 +91,127 @@ class _WorkPageState extends State<WorkPage> {
 
   void _bindController(WorkSessionController? controller) {
     if (identical(_boundController, controller)) return;
+    final prevSessionId = _boundController?.session.id;
     _boundController?.removeListener(_onControllerChanged);
     _boundController = controller;
     _boundController?.addListener(_onControllerChanged);
+    if (prevSessionId != controller?.session.id) {
+      _expandedBlockIds.clear();
+      _pendingAttachments = const [];
+      final nextKey = _currentWorkspaceCacheKey(controller);
+      if (nextKey != _workspaceFilesCacheKey) {
+        _workspaceFilesCacheKey = null;
+        _workspaceFiles = const [];
+      }
+    }
+  }
+
+  String _currentWorkspaceCacheKey(WorkSessionController? controller) =>
+      '${controller?.session.nodeId ?? ''}|${controller?.session.workspacePath ?? ''}';
+
+  void _toggleExpandedBlock(String blockId) {
+    setState(() {
+      if (!_expandedBlockIds.add(blockId)) {
+        _expandedBlockIds.remove(blockId);
+      }
+    });
+  }
+
+  String _normalizeWorkspaceKey(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return '';
+    if (RegExp(r'^/+$').hasMatch(trimmed)) return '/';
+    return trimmed.replaceAll(RegExp(r'/+$'), '');
+  }
+
+  WorkWorkspaceInfo? _findActiveWorkspace(List<WorkWorkspaceInfo> workspaces, String workspacePath) {
+    final target = _normalizeWorkspaceKey(workspacePath);
+    if (_isNoProjectPath(target)) return null;
+    for (final ws in workspaces) {
+      if ((ws.id.isNotEmpty && _normalizeWorkspaceKey(ws.id) == target) ||
+          (ws.path.isNotEmpty && _normalizeWorkspaceKey(ws.path) == target)) {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _downloadRemoteFile(
+    BuildContext context,
+    WorkAppState work,
+    String nodeId,
+    String workspaceId,
+    String path,
+  ) async {
+    try {
+      final file = await work.downloadWorkspaceFile(nodeId, workspaceId, path);
+      if (!context.mounted) return;
+      await WorkFileDownloader.saveBytes(context, filename: file.filename, bytes: file.bytes, mimeType: file.mimeType);
+    } catch (e) {
+      if (context.mounted) {
+        toast(context, t('下载失败：$e', 'Download failed: $e'), error: true);
+      }
+    }
+  }
+
+  Future<void> _downloadArtifact(
+    BuildContext context,
+    WorkAppState work,
+    String nodeId,
+    String workspaceId,
+    WorkArtifact artifact,
+  ) async {
+    if (artifact.inlinePreview.isNotEmpty) {
+      final filename = _artifactFilename(artifact);
+      final bytes = Uint8List.fromList(utf8.encode(artifact.inlinePreview));
+      await WorkFileDownloader.saveBytes(
+        context,
+        filename: filename,
+        bytes: bytes,
+        mimeType: artifact.mime.trim().isNotEmpty ? artifact.mime.trim() : 'text/plain',
+      );
+      return;
+    }
+    final url = artifact.url.trim();
+    if (url.isNotEmpty) {
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        final uri = Uri.tryParse(url);
+        if (uri != null) {
+          try {
+            await launchUrl(uri, mode: LaunchMode.externalApplication);
+            return;
+          } catch (_) {}
+        }
+      } else {
+        await _downloadRemoteFile(context, work, nodeId, workspaceId, url);
+        return;
+      }
+    }
+    if (context.mounted) {
+      toast(context, t('该产物暂无可下载内容', 'No downloadable content available'));
+    }
+  }
+
+  String _artifactFilename(WorkArtifact artifact) {
+    final raw = artifact.title.trim().replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_');
+    final base = raw.isEmpty ? 'artifact-${artifact.artifactId}' : raw;
+    if (base.contains('.')) return base;
+    final kind = artifact.kind.toLowerCase();
+    final mime = artifact.mime.toLowerCase();
+    if (kind == 'markdown' || mime.contains('markdown')) return '$base.md';
+    if (kind == 'json' || mime.contains('json')) return '$base.json';
+    return '$base.txt';
+  }
+
+  void _openSubagentChat(WorkAppState work, WorkSessionController? controller, WorkAgentInfo agent) {
+    _dismissFocus();
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => WorkSubagentChatPage(work: work, controller: controller, initialAgent: agent),
+        ),
+      ),
+    );
   }
 
   void _onControllerChanged() {
@@ -108,7 +242,11 @@ class _WorkPageState extends State<WorkPage> {
 
   bool _isNoProjectPath(String path) {
     final trimmed = path.trim();
-    return trimmed.isEmpty || trimmed == '_none';
+    if (trimmed.isEmpty || trimmed == '_none' || trimmed == '.') return true;
+    final normalized = _normalizeWorkspaceKey(trimmed).toLowerCase();
+    return normalized.endsWith('/data/scratch') ||
+        normalized.endsWith('/mewhub/scratch') ||
+        normalized.endsWith('/mewhub-scratch');
   }
 
   String _formatWorkspaceLabel(String workspacePath, String workspaceName) {
@@ -129,18 +267,204 @@ class _WorkPageState extends State<WorkPage> {
     return work.createSession(nodeId: work.activeNode!.id);
   }
 
-  Future<void> _sendPrompt(WorkAppState work, String prompt) async {
-    final trimmed = prompt.trim();
-    if (trimmed.isEmpty) return;
+  void _removePendingAttachment(String id) {
+    setState(() {
+      _pendingAttachments = _pendingAttachments.where((a) => a.id != id).toList();
+    });
+  }
 
-    final invocation = parseWorkSlashInput(trimmed);
-    if (invocation.kind == WorkSlashInvocationKind.nativeCommand && invocation.command != null) {
-      await _handleNativeSlashCommand(work, invocation);
+  Future<void> _pickComposerAttachment(WorkAppState work) async {
+    _dismissFocus();
+    final controller = await _ensureActiveController(work);
+    if (controller == null) {
+      if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
       return;
     }
-    if (invocation.kind == WorkSlashInvocationKind.visualCompat && invocation.visualTarget != null) {
-      await _handleVisualCompatSlash(work, invocation);
+    if (!mounted) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              key: const ValueKey('work-attach-pick-image'),
+              leading: const Icon(Icons.photo_library_outlined),
+              title: Text(t('选择图片', 'Choose image')),
+              subtitle: Text(t('上传截图或设计稿至远端会话', 'Upload screenshot or mockup to session')),
+              onTap: () => Navigator.pop(ctx, 'image'),
+            ),
+            ListTile(
+              key: const ValueKey('work-attach-pick-file'),
+              leading: const Icon(Icons.attach_file_rounded),
+              title: Text(t('选择文件', 'Choose file')),
+              subtitle: Text(t('上传代码、日志或文档附件', 'Upload code, logs, or document')),
+              onTap: () => Navigator.pop(ctx, 'file'),
+            ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (choice == null || !mounted) return;
+
+    try {
+      if (choice == 'image') {
+        final files = await _imagePicker.pickMultiImage(maxWidth: 2048, maxHeight: 2048, imageQuality: 88, limit: 5);
+        for (final f in files) {
+          final bytes = await f.readAsBytes();
+          final name = f.name.trim().isNotEmpty ? f.name.trim() : f.path.split('/').lastOrNull ?? 'image.jpg';
+          final mime = lookupMimeType(name, headerBytes: bytes.take(16).toList()) ?? 'image/jpeg';
+          unawaited(_uploadComposerAttachment(controller, filename: name, bytes: bytes, mimeType: mime, isImage: true));
+        }
+      } else if (choice == 'file') {
+        final files = await FilePicker.pickFiles(type: FileType.any);
+        for (final f in files) {
+          final bytes = await f.readAsBytes();
+          final name = f.name.trim().isNotEmpty ? f.name.trim() : 'attachment.bin';
+          final mime = lookupMimeType(name, headerBytes: bytes.take(16).toList()) ?? 'application/octet-stream';
+          final isImage = mime.startsWith('image/');
+          unawaited(
+            _uploadComposerAttachment(controller, filename: name, bytes: bytes, mimeType: mime, isImage: isImage),
+          );
+        }
+      }
+    } catch (e) {
+      if (mounted) toast(context, t('选择附件失败：$e', 'Failed to pick attachment: $e'), error: true);
+    }
+  }
+
+  Future<void> _uploadComposerAttachment(
+    WorkSessionController controller, {
+    required String filename,
+    required Uint8List bytes,
+    required String mimeType,
+    required bool isImage,
+  }) async {
+    final id = 'att-${++_attachmentSeq}-${DateTime.now().millisecondsSinceEpoch}';
+    final placeholder = WorkComposerAttachment(
+      id: id,
+      filename: filename,
+      isImage: isImage,
+      uploading: true,
+      previewBytes: isImage ? bytes : null,
+    );
+    if (!mounted) return;
+    setState(() => _pendingAttachments = [..._pendingAttachments, placeholder]);
+    try {
+      final uploaded = await controller.uploadAttachment(filename: filename, bytes: bytes, mimeType: mimeType);
+      if (!mounted) return;
+      setState(() {
+        _pendingAttachments = [
+          for (final a in _pendingAttachments)
+            if (a.id == id) a.copyWith(remotePath: uploaded.path, uploading: false, clearError: true) else a,
+        ];
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _pendingAttachments = [
+          for (final a in _pendingAttachments)
+            if (a.id == id) a.copyWith(uploading: false, error: '$e') else a,
+        ];
+      });
+      toast(context, t('附件上传失败：$e', 'Upload failed: $e'), error: true);
+    }
+  }
+
+  Future<void> _requestWorkspaceFiles(WorkAppState work, WorkNode node, String workspaceId) async {
+    final cacheKey = '${node.id}|$workspaceId';
+    if (_loadingWorkspaceFiles || _workspaceFilesCacheKey == cacheKey) return;
+    final transport = work.transportForNode(node.id);
+    if (transport == null || !transport.isConnected) return;
+    if (_isNoProjectPath(workspaceId)) {
+      _workspaceFilesCacheKey = cacheKey;
       return;
+    }
+
+    _loadingWorkspaceFiles = true;
+    try {
+      final seenFiles = <String>{};
+      final queue = <String>[''];
+      final visitedDirs = <String>{''};
+      const maxFiles = 200;
+      const maxDirFetches = 12;
+      const skipDirs = {'.git', 'node_modules', 'build', '.dart_tool', '.gradle', 'Pods', '__pycache__'};
+      var fetches = 0;
+
+      void collect(List<WorkFileEntry> entries) {
+        for (final entry in entries) {
+          if (seenFiles.length >= maxFiles) return;
+          final cleanPath = entry.path.trim().replaceFirst(RegExp(r'^\./+'), '');
+          if (cleanPath.isEmpty) continue;
+          final leaf = entry.name.trim().isNotEmpty ? entry.name.trim() : (cleanPath.split('/').lastOrNull ?? '');
+          if (entry.isDir) {
+            if (skipDirs.contains(leaf)) continue;
+            if (entry.children.isNotEmpty) {
+              collect(entry.children);
+            } else if (fetches + queue.length < maxDirFetches && visitedDirs.add(cleanPath)) {
+              queue.add(cleanPath);
+            }
+          } else {
+            seenFiles.add(cleanPath);
+          }
+        }
+      }
+
+      while (queue.isNotEmpty && seenFiles.length < maxFiles && fetches < maxDirFetches) {
+        final dir = queue.removeAt(0);
+        fetches++;
+        final entries = await transport.listFiles(workspaceId, path: dir, depth: 2);
+        collect(entries);
+      }
+
+      if (!mounted) return;
+      final files = seenFiles.toList()..sort();
+      setState(() {
+        _workspaceFilesCacheKey = cacheKey;
+        _workspaceFiles = files;
+      });
+    } catch (_) {
+      // Non-fatal: leave cache unset so next mention can retry later.
+    } finally {
+      _loadingWorkspaceFiles = false;
+    }
+  }
+
+  Future<void> _sendPrompt(WorkAppState work, String prompt) async {
+    final trimmed = prompt.trim();
+    final readyPaths = _pendingAttachments.where((a) => a.isReady).map((a) => a.remotePath).toList();
+    if (trimmed.isEmpty && readyPaths.isEmpty) return;
+
+    if (trimmed.startsWith('!') && trimmed.length > 1) {
+      final controller = await _ensureActiveController(work);
+      if (controller == null) {
+        if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+        return;
+      }
+      final shellCmd = trimmed.substring(1).trim();
+      if (shellCmd.isEmpty) return;
+      try {
+        await controller.runShellCommand(shellCmd);
+        if (mounted) toast(context, t('已运行：$shellCmd', 'Ran: $shellCmd'));
+      } catch (e) {
+        if (mounted) toast(context, '$e', error: true);
+      }
+      return;
+    }
+
+    if (trimmed.startsWith('/')) {
+      final invocation = parseWorkSlashInput(trimmed);
+      if (invocation.kind == WorkSlashInvocationKind.nativeCommand && invocation.command != null) {
+        await _handleNativeSlashCommand(work, invocation);
+        return;
+      }
+      if (invocation.kind == WorkSlashInvocationKind.visualCompat && invocation.visualTarget != null) {
+        await _handleVisualCompatSlash(work, invocation);
+        return;
+      }
     }
 
     final controller = await _ensureActiveController(work);
@@ -148,13 +472,111 @@ class _WorkPageState extends State<WorkPage> {
       if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
       return;
     }
-    await controller.sendTurn(prompt);
+    if (readyPaths.isNotEmpty) {
+      setState(() {
+        _pendingAttachments = _pendingAttachments.where((a) => !a.isReady).toList();
+      });
+    }
+    await controller.sendTurn(prompt, attachments: readyPaths);
+  }
+
+  Future<void> _showUndoTurnDialog(WorkSessionController controller) async {
+    final hasCheckpoints = controller.checkpoints.isNotEmpty;
+    var revertFiles = false;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (dialogCtx, setDialogState) => AlertDialog(
+          title: Text(t('撤销上一轮对话', 'Undo last turn')),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(t('将撤销当前会话最近一轮对话。', 'This reverts the most recent turn in this session.')),
+              if (hasCheckpoints) ...[
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  key: const ValueKey('work-undo-revert-files'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(t('同时回滚文件快照', 'Also revert file snapshot')),
+                  value: revertFiles,
+                  onChanged: (v) => setDialogState(() => revertFiles = v ?? false),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialogCtx, false), child: Text(t('取消', 'Cancel'))),
+            FilledButton(onPressed: () => Navigator.pop(dialogCtx, true), child: Text(t('确认撤销', 'Undo'))),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await controller.undoLastTurn(revertFiles: revertFiles);
+      if (mounted) {
+        toast(
+          context,
+          revertFiles ? t('已撤销上一轮并回滚文件快照', 'Reverted turn and files') : t('已撤销上一轮对话', 'Reverted last turn'),
+        );
+      }
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    }
+  }
+
+  Future<void> _openCodeReviewFlow(WorkAppState work, WorkSessionController? controller, {String args = ''}) async {
+    final target = controller ?? await _ensureActiveController(work);
+    if (target == null) {
+      if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+      return;
+    }
+    if (args.trim().isNotEmpty) {
+      try {
+        await target.startCodeReview(instructions: args.trim());
+        if (mounted) toast(context, t('已启动代码审查', 'Code review started'));
+      } catch (e) {
+        if (mounted) toast(context, '$e', error: true);
+      }
+      return;
+    }
+    final node = work.activeNode;
+    final transport = node == null ? null : work.transportForNode(node.id);
+    final wsPath = target.session.workspacePath.isNotEmpty
+        ? target.session.workspacePath
+        : (node?.defaultWorkspace ?? '');
+    final isNoProject = _isNoProjectPath(wsPath);
+    final activeWs = isNoProject ? null : _findActiveWorkspace(work.activeWorkspaces, wsPath);
+    final isGitRepo = !isNoProject && ((activeWs?.isGitRepo ?? false) || target.session.gitBranch.trim().isNotEmpty);
+    var branchNames = <String>[];
+    if (isGitRepo && transport != null && transport.isConnected) {
+      try {
+        final branches = await transport.gitBranches(wsPath);
+        branchNames = branches.map((b) => b.name).where((n) => n.trim().isNotEmpty).toList();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    await showWorkReviewSheet(
+      context,
+      controller: target,
+      branches: branchNames,
+      currentBranch: target.session.gitBranch,
+    );
   }
 
   Future<void> _handleNativeSlashCommand(WorkAppState work, WorkSlashInvocation invocation) async {
     final node = work.activeNode;
     final controller = work.activeSessionController;
     final cmd = invocation.command!;
+    final isOnline =
+        node != null &&
+        (work.connectionStateFor(node.id) == WorkConnectionState.connected ||
+            work.connectionStateFor(node.id) == WorkConnectionState.degradedSse);
+    final width = MediaQuery.sizeOf(context).width;
+    final hasDockedInspector = width >= kDesktopInspectorBreakpoint ? _desktopInspectorVisible : width >= 600;
 
     switch (cmd.id) {
       case WorkSlashCommandId.compact:
@@ -171,17 +593,7 @@ class _WorkPageState extends State<WorkPage> {
           if (mounted) toast(context, '$e', error: true);
         }
       case WorkSlashCommandId.review:
-        final target = await _ensureActiveController(work);
-        if (target == null) {
-          if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
-          return;
-        }
-        try {
-          await target.startCodeReview(instructions: invocation.args);
-          if (mounted) toast(context, t('已启动代码审查', 'Code review started'));
-        } catch (e) {
-          if (mounted) toast(context, '$e', error: true);
-        }
+        await _openCodeReviewFlow(work, controller, args: invocation.args);
       case WorkSlashCommandId.plan:
         if (invocation.args.isNotEmpty) {
           final target = await _ensureActiveController(work);
@@ -245,10 +657,58 @@ class _WorkPageState extends State<WorkPage> {
         await _createShadowCheckpoint(work, controller, label: invocation.args);
       case WorkSlashCommandId.rollback:
         await _showCheckpointsSheet(work, controller);
+      case WorkSlashCommandId.undo:
+        if (controller == null) {
+          if (mounted) toast(context, t('当前没有可撤销的会话', 'No active session to undo'), error: true);
+          return;
+        }
+        await _showUndoTurnDialog(controller);
+      case WorkSlashCommandId.shell:
+        if (invocation.args.trim().isNotEmpty) {
+          final target = await _ensureActiveController(work);
+          if (target == null) {
+            if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+            return;
+          }
+          try {
+            await target.runShellCommand(invocation.args.trim());
+            if (mounted) toast(context, t('已运行：${invocation.args.trim()}', 'Ran: ${invocation.args.trim()}'));
+          } catch (e) {
+            if (mounted) toast(context, '$e', error: true);
+          }
+        } else {
+          setState(() {
+            _inspectorTab = 2;
+            if (!hasDockedInspector) {
+              _inspectorOpen = true;
+            }
+          });
+        }
+      case WorkSlashCommandId.ps:
+        final target = await _ensureActiveController(work);
+        if (target == null) {
+          if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+          return;
+        }
+        if (!mounted) return;
+        await showWorkBackgroundTerminalsSheet(context, controller: target);
       case WorkSlashCommandId.mcp:
-        unawaited(Navigator.of(context).pushNamed('/settings/mcp'));
+        if (controller != null && isOnline) {
+          await showWorkMcpStatusSheet(
+            context,
+            controller: controller,
+            onManageConfig: () => unawaited(Navigator.of(context).pushNamed('/settings/mcp')),
+          );
+        } else {
+          unawaited(Navigator.of(context).pushNamed('/settings/mcp'));
+        }
       case WorkSlashCommandId.storage:
-        unawaited(Navigator.of(context).pushNamed('/settings/storage'));
+        unawaited(
+          Navigator.of(context).pushNamed(
+            '/settings/storage',
+            arguments: DataManagementRouteArgs(scope: StorageScope.remote, nodeId: work.activeNodeId),
+          ),
+        );
       case WorkSlashCommandId.export:
         await _exportTranscriptMarkdown(work, controller);
       case WorkSlashCommandId.stop:
@@ -398,8 +858,9 @@ class _WorkPageState extends State<WorkPage> {
     WorkSessionController? controller,
     List<WorkDiffFile> files,
     String? initialPath,
-    bool hasPermanentInspector,
-  ) async {
+    bool hasPermanentInspector, {
+    bool? isGitWorkspace,
+  }) async {
     _dismissFocus();
     if (hasPermanentInspector) {
       setState(() {
@@ -412,6 +873,11 @@ class _WorkPageState extends State<WorkPage> {
     final transport = node == null ? null : work.transportForNode(node.id);
     final workspaceId = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '';
     final isNoProject = _isNoProjectPath(workspaceId);
+    final activeWs = isNoProject ? null : _findActiveWorkspace(work.activeWorkspaces, workspaceId);
+    final effectiveIsGit =
+        isGitWorkspace ??
+        (!isNoProject &&
+            ((activeWs?.isGitRepo ?? false) || (controller?.session.gitBranch.trim().isNotEmpty ?? false)));
     final effectiveWid = isNoProject ? '.' : workspaceId;
     await showDiffReviewerSheet(
       context,
@@ -422,7 +888,8 @@ class _WorkPageState extends State<WorkPage> {
           : (path, hunkIndex) => transport.revertHunk(effectiveWid, path: path, hunkIndex: hunkIndex),
       onRefresh: transport == null ? null : () => transport.gitDiff(effectiveWid),
       onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
-      onOpenGitWorkflow: isNoProject ? null : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
+      onOpenGitWorkflow: !effectiveIsGit ? null : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
+      onDownloadFile: node == null ? null : (path) => _downloadRemoteFile(context, work, node.id, effectiveWid, path),
     );
   }
 
@@ -753,6 +1220,12 @@ class _WorkPageState extends State<WorkPage> {
     if (!mounted) return;
     final currentWorkspace = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '';
     final isCurrentNoProject = _isNoProjectPath(currentWorkspace);
+    final activeWs = isCurrentNoProject ? null : _findActiveWorkspace(workspaces, currentWorkspace);
+    final isCurrentGitWorkspace =
+        !isCurrentNoProject &&
+        ((activeWs?.isGitRepo ?? false) ||
+            (controller?.session.gitBranch.trim().isNotEmpty ?? false) ||
+            (activeWs?.gitBranch.trim().isNotEmpty ?? false));
 
     await showModalBottomSheet<void>(
       context: context,
@@ -859,7 +1332,12 @@ class _WorkPageState extends State<WorkPage> {
                 ListTile(
                   dense: true,
                   shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
-                  selected: ws.path == currentWorkspace,
+                  selected:
+                      !isCurrentNoProject &&
+                      ((ws.id.isNotEmpty &&
+                              _normalizeWorkspaceKey(ws.id) == _normalizeWorkspaceKey(currentWorkspace)) ||
+                          (ws.path.isNotEmpty &&
+                              _normalizeWorkspaceKey(ws.path) == _normalizeWorkspaceKey(currentWorkspace))),
                   leading: const Icon(Icons.folder_outlined, size: 19),
                   title: Text(ws.name, style: const TextStyle(fontWeight: FontWeight.w600)),
                   subtitle: Text(
@@ -869,7 +1347,7 @@ class _WorkPageState extends State<WorkPage> {
                   ),
                   onTap: () {
                     Navigator.pop(ctx);
-                    unawaited(work.createSession(nodeId: node?.id, workspacePath: ws.path));
+                    unawaited(work.createSession(nodeId: node?.id, workspacePath: ws.id.isNotEmpty ? ws.id : ws.path));
                   },
                 ),
               ListTile(
@@ -886,7 +1364,7 @@ class _WorkPageState extends State<WorkPage> {
                   unawaited(showCreateProjectSheet(context, work));
                 },
               ),
-              if (!isCurrentNoProject) ...[
+              if (isCurrentGitWorkspace) ...[
                 const SizedBox(height: 6),
                 ListTile(
                   shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
@@ -904,13 +1382,61 @@ class _WorkPageState extends State<WorkPage> {
                 shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
                 leading: const Icon(Icons.auto_awesome_rounded),
                 title: Text(t('切换模型', 'Switch model')),
-                subtitle: Text(_resolveModelDisplay(context, controller, node)),
+                subtitle: Text(_resolveModelDisplay(context, work, controller, node)),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () {
                   Navigator.pop(ctx);
                   unawaited(_pickModel(work, controller));
                 },
               ),
+              ListTile(
+                key: const ValueKey('context-codex-review-tile'),
+                shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                leading: const Icon(Icons.rate_review_outlined),
+                title: Text(t('代码审查 (/review)', 'Code review (/review)')),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(_openCodeReviewFlow(work, controller));
+                },
+              ),
+              ListTile(
+                key: const ValueKey('context-codex-mcp-tile'),
+                shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                leading: const Icon(Icons.extension_outlined),
+                title: Text(t('实时 MCP 服务 (/mcp)', 'Live MCP servers (/mcp)')),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  final online =
+                      node != null &&
+                      (work.connectionStateFor(node.id) == WorkConnectionState.connected ||
+                          work.connectionStateFor(node.id) == WorkConnectionState.degradedSse);
+                  if (controller != null && online) {
+                    unawaited(
+                      showWorkMcpStatusSheet(
+                        context,
+                        controller: controller,
+                        onManageConfig: () => unawaited(Navigator.of(context).pushNamed('/settings/mcp')),
+                      ),
+                    );
+                  } else {
+                    unawaited(Navigator.of(context).pushNamed('/settings/mcp'));
+                  }
+                },
+              ),
+              if (controller != null)
+                ListTile(
+                  key: const ValueKey('context-codex-undo-tile'),
+                  shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                  leading: const Icon(Icons.undo_rounded),
+                  title: Text(t('撤销上一轮 (/undo)', 'Undo last turn (/undo)')),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    unawaited(_showUndoTurnDialog(controller));
+                  },
+                ),
               if (node != null)
                 ListTile(
                   shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
@@ -935,29 +1461,44 @@ class _WorkPageState extends State<WorkPage> {
   Future<void> _pickModel(WorkAppState work, WorkSessionController? controller) async {
     _dismissFocus();
     final settings = context.read<SettingsStore>().value;
-    final currentRef = controller?.session.modelRef.isNotEmpty == true
-        ? controller!.session.modelRef
-        : (work.activeNode?.defaultModelRef ?? '');
+    final activeNode = work.activeNode;
+    final currentRef = resolveEffectiveWorkModelRef(
+      settings,
+      controller: controller,
+      session: controller?.session ?? work.activeSession,
+      node: activeNode,
+      nodeSessions: activeNode == null ? const [] : work.sessionsForNode(activeNode.id),
+    );
     final picked = await pickModel(
       context,
       selected: currentRef.isEmpty ? null : resolveLocalModelId(settings, currentRef),
-      allowNone: true,
+      allowNone: false,
     );
-    if (picked == null || !mounted) return;
-    final canonical = picked.isEmpty ? '' : canonicalWorkModelRef(settings, picked);
+    if (picked == null || picked.isEmpty || !mounted) return;
+    final canonical = canonicalWorkModelRef(settings, picked);
     if (controller != null) {
       await controller.updateModelRef(canonical);
-    } else if (work.activeNode != null) {
-      await work.saveNode(work.activeNode!.copyWith(defaultModelRef: canonical));
+    }
+    if (activeNode != null && activeNode.defaultModelRef != canonical) {
+      await work.saveNode(activeNode.copyWith(defaultModelRef: canonical));
     }
   }
 
-  String _resolveModelDisplay(BuildContext context, WorkSessionController? controller, WorkNode? node) {
-    final ref = controller?.session.modelRef.isNotEmpty == true
-        ? controller!.session.modelRef
-        : (node?.defaultModelRef ?? '');
-    if (ref.isEmpty) return t('默认模型', 'Default');
+  String _resolveModelDisplay(
+    BuildContext context,
+    WorkAppState work,
+    WorkSessionController? controller,
+    WorkNode? node,
+  ) {
     final settings = context.read<SettingsStore>().value;
+    final ref = resolveEffectiveWorkModelRef(
+      settings,
+      controller: controller,
+      session: controller?.session ?? work.activeSession,
+      node: node,
+      nodeSessions: node == null ? const [] : work.sessionsForNode(node.id),
+    );
+    if (ref.isEmpty) return t('选择模型', 'Select model');
     return formatWorkModelLabel(settings, ref);
   }
 
@@ -979,7 +1520,12 @@ class _WorkPageState extends State<WorkPage> {
           unawaited(showNodeMetricsSheet(context, work: work, nodeId: node.id));
         }
       case 'storage':
-        unawaited(Navigator.of(context).pushNamed('/settings/storage'));
+        unawaited(
+          Navigator.of(context).pushNamed(
+            '/settings/storage',
+            arguments: DataManagementRouteArgs(scope: StorageScope.remote, nodeId: work.activeNodeId),
+          ),
+        );
       case 'inspector':
         if (isWideDesktop) {
           setState(() {
@@ -1092,7 +1638,7 @@ class _WorkPageState extends State<WorkPage> {
       return Row(
         children: [
           if (_sidebarOpen) ...[
-            const SizedBox(width: 320, child: ChatDrawer(embedded: true)),
+            const SizedBox(width: 320, child: RepaintBoundary(child: ChatDrawer(embedded: true))),
             VerticalDivider(width: 1, color: Theme.of(context).colorScheme.outlineVariant),
           ],
           Expanded(child: wrapped),
@@ -1115,8 +1661,10 @@ class _WorkPageState extends State<WorkPage> {
         final isRunning = controller?.isRunning ?? sessionState.isActive;
         final workspacePath = session?.workspacePath ?? activeNode?.defaultWorkspace ?? '';
         final isNoProject = _isNoProjectPath(workspacePath);
+        final activeWs = isNoProject ? null : _findActiveWorkspace(work.activeWorkspaces, workspacePath);
         final workspaceLabel = _formatWorkspaceLabel(workspacePath, session?.workspaceName ?? '');
         final gitBranch = session?.gitBranch ?? '';
+        final isGitWorkspace = !isNoProject && ((activeWs?.isGitRepo ?? false) || gitBranch.trim().isNotEmpty);
         final approvalPolicy = session?.approvalPolicy ?? activeNode?.defaultApprovalPolicy ?? WorkApprovalPolicy.ask;
         final executionTier = session?.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
         final rawReasoningEffort = controller != null
@@ -1128,13 +1676,24 @@ class _WorkPageState extends State<WorkPage> {
         final filesChanged = controller?.totalFilesChanged ?? session?.filesChanged ?? diffs.length;
         final additions = controller?.totalAdditions ?? session?.additions ?? 0;
         final deletions = controller?.totalDeletions ?? session?.deletions ?? 0;
+        final currentSid = session?.id;
+        final otherActivityIds = <String>{};
+        for (final n in work.nodes) {
+          for (final s in work.runningSessionsForNode(n.id)) {
+            if (s.id != currentSid) otherActivityIds.add(s.id);
+          }
+          for (final s in work.unreadCompletedSessionsForNode(n.id)) {
+            if (s.id != currentSid) otherActivityIds.add(s.id);
+          }
+        }
+        final sidebarBadgeCount = otherActivityIds.length;
 
         final header = WorkHeader(
           title: session?.title ?? '',
           nodeName: activeNode?.name ?? '',
           engineLabel: activeEngine.shortName,
           workspaceLabel: workspaceLabel,
-          gitBranch: isNoProject ? '' : gitBranch,
+          gitBranch: isGitWorkspace ? gitBranch : '',
           connectionState: connState,
           hasSession: session != null,
           inInspector: !hasPermanentInspector && _inspectorOpen,
@@ -1142,6 +1701,7 @@ class _WorkPageState extends State<WorkPage> {
           isRunning: isRunning,
           executionTier: executionTier,
           activeAgentCount: activeAgentCount,
+          sidebarBadgeCount: sidebarBadgeCount,
           onExport: session == null ? null : () => unawaited(_exportTranscriptMarkdown(work, controller)),
           onFork: session == null ? null : () => unawaited(_forkCurrentSession(work, controller)),
           onDrawer: isTablet
@@ -1187,48 +1747,54 @@ class _WorkPageState extends State<WorkPage> {
           onMenu: (action) => unawaited(_handleHeaderMenu(work, controller, action, hasPermanentInspector)),
         );
 
-        final timelinePane = _buildTimelineColumn(
-          context: context,
-          work: work,
-          controller: controller,
-          activeNode: activeNode!,
-          connState: connState,
-          isOnline: isOnline,
-          entries: entries,
-          planSteps: planSteps,
-          pendingApprovals: pendingApprovals,
-          outbox: outbox,
-          diffs: diffs,
-          workspacePath: workspacePath,
-          isNoProject: isNoProject,
-          gitBranch: gitBranch,
-          sessionState: sessionState,
-          isRunning: isRunning,
-          approvalPolicy: approvalPolicy,
-          reasoningEffort: reasoningEffort,
-          executionTier: executionTier,
-          activeAgentCount: activeAgentCount,
-          filesChanged: filesChanged,
-          additions: additions,
-          deletions: deletions,
-          hasPermanentInspector: showDockedInspector,
-          sendOnEnter: settings.display.sendOnEnter,
-          engineLabel: activeEngine.shortName,
+        final timelinePane = RepaintBoundary(
+          child: _buildTimelineColumn(
+            context: context,
+            work: work,
+            controller: controller,
+            activeNode: activeNode!,
+            connState: connState,
+            isOnline: isOnline,
+            entries: entries,
+            planSteps: planSteps,
+            pendingApprovals: pendingApprovals,
+            outbox: outbox,
+            diffs: diffs,
+            workspacePath: workspacePath,
+            isNoProject: isNoProject,
+            isGitWorkspace: isGitWorkspace,
+            gitBranch: gitBranch,
+            sessionState: sessionState,
+            isRunning: isRunning,
+            approvalPolicy: approvalPolicy,
+            reasoningEffort: reasoningEffort,
+            executionTier: executionTier,
+            activeAgentCount: activeAgentCount,
+            filesChanged: filesChanged,
+            additions: additions,
+            deletions: deletions,
+            hasPermanentInspector: showDockedInspector,
+            sendOnEnter: settings.display.sendOnEnter,
+            engineLabel: activeEngine.shortName,
+          ),
         );
 
-        final inspectorPane = _buildInspectorPane(
-          context: context,
-          work: work,
-          controller: controller,
-          node: activeNode,
-          workspaceId: isNoProject ? '.' : workspacePath,
-          isNoProject: isNoProject,
-          diffs: diffs,
-          terminalOutput: controller?.terminalOutput ?? '',
-          isRunning: isRunning,
-          topPadding: hasPermanentInspector
-              ? MediaQuery.paddingOf(context).top + 8
-              : MediaQuery.paddingOf(context).top + kToolbarHeight + 8,
+        final inspectorPane = RepaintBoundary(
+          child: _buildInspectorPane(
+            context: context,
+            work: work,
+            controller: controller,
+            node: activeNode,
+            workspaceId: isNoProject ? '.' : workspacePath,
+            isGitWorkspace: isGitWorkspace,
+            diffs: diffs,
+            terminalOutput: controller?.terminalOutput ?? '',
+            isRunning: isRunning,
+            isOnline: isOnline,
+            topPadding: hasPermanentInspector
+                ? MediaQuery.paddingOf(context).top + 8
+                : MediaQuery.paddingOf(context).top + kToolbarHeight + 8,
+          ),
         );
 
         Widget stageBody;
@@ -1286,7 +1852,7 @@ class _WorkPageState extends State<WorkPage> {
         return Row(
           children: [
             if (_sidebarOpen) ...[
-              const SizedBox(width: 320, child: ChatDrawer(embedded: true)),
+              const SizedBox(width: 320, child: RepaintBoundary(child: ChatDrawer(embedded: true))),
               VerticalDivider(width: 1, color: Theme.of(context).colorScheme.outlineVariant),
             ],
             Expanded(child: page),
@@ -1310,6 +1876,7 @@ class _WorkPageState extends State<WorkPage> {
     required List<WorkDiffFile> diffs,
     required String workspacePath,
     required bool isNoProject,
+    required bool isGitWorkspace,
     required String gitBranch,
     required WorkSessionState sessionState,
     required bool isRunning,
@@ -1332,6 +1899,12 @@ class _WorkPageState extends State<WorkPage> {
     final noticeKey = '${assessment.kind.name}:${assessment.serverVersion}:${assessment.cloudVersion}';
     final showVersionBanner =
         !showLiveUpdate && assessment.hasMismatch && !work.isVersionNoticeDismissed(activeNode.id, noticeKey);
+    final effectiveWid = isNoProject ? '.' : workspacePath;
+    final blocks = _groupTimelineEntries(entries, controller?.agents ?? const <WorkAgentInfo>[]);
+    final missionAgentLabel = [
+      if (activeNode.name.trim().isNotEmpty) activeNode.name.trim(),
+      if (engineLabel.trim().isNotEmpty) engineLabel.trim(),
+    ].join(' · ');
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -1351,7 +1924,8 @@ class _WorkPageState extends State<WorkPage> {
               additions: additions,
               deletions: deletions,
               gitBranch: gitBranch,
-              showGitPill: !isNoProject,
+              showGitPill: isGitWorkspace,
+              showFilesPill: !hasPermanentInspector,
               onPolicyChanged: (policy) {
                 if (controller != null) {
                   unawaited(controller.updateApprovalPolicy(policy));
@@ -1361,7 +1935,23 @@ class _WorkPageState extends State<WorkPage> {
               },
               onOpenAgents: () => unawaited(showAgentsInspectorSheet(context, work: work, controller: controller)),
               onOpenSkills: () => unawaited(_openSkillsManager(work, workspacePath)),
-              onOpenDiff: () => unawaited(_openDiffReviewer(work, controller, diffs, null, hasPermanentInspector)),
+              onOpenDiff: () => unawaited(
+                _openDiffReviewer(work, controller, diffs, null, hasPermanentInspector, isGitWorkspace: isGitWorkspace),
+              ),
+              onOpenFiles: hasPermanentInspector
+                  ? null
+                  : () {
+                      _dismissFocus();
+                      final isWideDesktop = MediaQuery.sizeOf(context).width >= kDesktopInspectorBreakpoint;
+                      setState(() {
+                        _inspectorTab = 1;
+                        if (isWideDesktop) {
+                          _desktopInspectorVisible = true;
+                        } else {
+                          _inspectorOpen = true;
+                        }
+                      });
+                    },
               onOpenGit: () {
                 _dismissFocus();
                 unawaited(showGitWorkflowSheet(context, work, workspacePath));
@@ -1405,13 +1995,14 @@ class _WorkPageState extends State<WorkPage> {
               steps: planSteps,
               sessionState: sessionState,
               startedAt: controller?.session.updatedAt,
+              agentLabel: missionAgentLabel,
               onSteer: isRunning ? (text) => _steerTurn(work, text) : null,
             ),
           ),
           Expanded(
             child: showHydrating
                 ? _HydratingHistoryCard(nodeName: activeNode.name)
-                : entries.isEmpty
+                : blocks.isEmpty
                 ? MewReadableColumn(
                     maxWidth: kReadableWorkMaxWidth,
                     alignment: Alignment.center,
@@ -1421,23 +2012,25 @@ class _WorkPageState extends State<WorkPage> {
                       onPickStarter: (prompt) => _composerKey.currentState?.setText(prompt),
                     ),
                   )
-                : ListView.builder(
+                : CustomScrollView(
                     key: ValueKey('work-timeline-${controller?.session.id ?? 'none'}'),
                     controller: _timelineScroll,
                     keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
-                    itemCount: entries.length,
-                    itemBuilder: (context, index) => MewReadableColumn(
-                      maxWidth: kReadableWorkMaxWidth,
-                      child: _buildTimelineEntry(
-                        context,
-                        work,
-                        controller,
-                        activeNode,
-                        entries[index],
-                        hasPermanentInspector,
-                      ),
-                    ),
+                    slivers: [
+                      const SliverPadding(padding: EdgeInsets.only(top: 6)),
+                      for (final block in blocks)
+                        _buildTimelineBlockSliver(
+                          context: context,
+                          work: work,
+                          controller: controller,
+                          activeNode: activeNode,
+                          effectiveWid: effectiveWid,
+                          isGitWorkspace: isGitWorkspace,
+                          block: block,
+                          hasPermanentInspector: hasPermanentInspector,
+                        ),
+                      const SliverPadding(padding: EdgeInsets.only(bottom: 14)),
+                    ],
                   ),
           ),
           if (pendingApprovals.isNotEmpty && controller != null)
@@ -1455,7 +2048,7 @@ class _WorkPageState extends State<WorkPage> {
               reasoningEffort: reasoningEffort,
               executionTier: executionTier,
               engineLabel: engineLabel,
-              modelLabel: _resolveModelDisplay(context, controller, activeNode),
+              modelLabel: _resolveModelDisplay(context, work, controller, activeNode),
               pendingOutbox: outbox,
               sendOnEnter: sendOnEnter,
               onSend: (text) => _sendPrompt(work, text),
@@ -1466,6 +2059,15 @@ class _WorkPageState extends State<WorkPage> {
               onPickModel: () => unawaited(_pickModel(work, controller)),
               onFlushOutbox: controller == null ? null : () => unawaited(controller.flushOutbox()),
               onCancelOutbox: controller == null ? null : (id) => unawaited(controller.cancelQueuedCommand(id)),
+              pendingAttachments: _pendingAttachments,
+              onPickAttachment: isOnline ? () => unawaited(_pickComposerAttachment(work)) : null,
+              onRemoveAttachment: _removePendingAttachment,
+              workspaceFiles: _workspaceFilesCacheKey == '${activeNode.id}|${isNoProject ? '.' : workspacePath}'
+                  ? _workspaceFiles
+                  : const [],
+              onRequestWorkspaceFiles: () =>
+                  unawaited(_requestWorkspaceFiles(work, activeNode, isNoProject ? '.' : workspacePath)),
+              availableSkills: work.activeSkills,
             ),
           ),
         ],
@@ -1473,11 +2075,214 @@ class _WorkPageState extends State<WorkPage> {
     );
   }
 
+  Widget _wrapReadableSliverChild(Widget child) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 14),
+    child: MewReadableColumn(maxWidth: kReadableWorkMaxWidth, child: child),
+  );
+
+  Widget _buildTimelineBlockSliver({
+    required BuildContext context,
+    required WorkAppState work,
+    required WorkSessionController? controller,
+    required WorkNode activeNode,
+    required String effectiveWid,
+    required bool isGitWorkspace,
+    required _TimelineBlock block,
+    required bool hasPermanentInspector,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final isExpanded = _expandedBlockIds.contains(block.id);
+
+    Widget buildSticky({
+      required String summary,
+      required IconData icon,
+      required bool isRunning,
+      required bool isError,
+      required Color accentColor,
+      required Color surfaceColor,
+      required Color borderColor,
+      required Widget expandedBody,
+    }) => SliverMainAxisGroup(
+      slivers: [
+        SliverPersistentHeader(
+          pinned: true,
+          delegate: _StickyCollapsibleHeaderDelegate(
+            blockId: block.id,
+            summary: summary,
+            icon: icon,
+            isRunning: isRunning,
+            isError: isError,
+            accentColor: accentColor,
+            surfaceColor: surfaceColor,
+            glassColor: mew.glassSurface.withValues(alpha: dark ? 0.90 : 0.94),
+            borderColor: borderColor,
+            primaryColor: scheme.primary,
+            onSurfaceColor: scheme.onSurface,
+            isDark: dark,
+            onCollapse: () => _toggleExpandedBlock(block.id),
+          ),
+        ),
+        SliverToBoxAdapter(child: _wrapReadableSliverChild(expandedBody)),
+      ],
+    );
+
+    switch (block) {
+      case _AgentGroupTimelineBlock(:final groupId, :final agents):
+        if (!isExpanded) {
+          return SliverToBoxAdapter(
+            child: _wrapReadableSliverChild(
+              WorkAgentGroupCard(
+                agents: agents,
+                groupId: groupId,
+                expanded: false,
+                onToggleExpanded: () => _toggleExpandedBlock(block.id),
+                onOpenAgent: (agent) => _openSubagentChat(work, controller, agent),
+              ),
+            ),
+          );
+        }
+        final anyRunning = agents.any((a) => a.isActive);
+        return buildSticky(
+          summary: workAgentGroupSummary(agents),
+          icon: Icons.hub_outlined,
+          isRunning: anyRunning,
+          isError: false,
+          accentColor: anyRunning ? scheme.primary : scheme.onSurfaceVariant,
+          surfaceColor: anyRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
+              : mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.88),
+          borderColor: anyRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.34 : 0.24)
+              : mew.cardBorder.withValues(alpha: dark ? 0.82 : 0.90),
+          expandedBody: WorkAgentGroupCard(
+            agents: agents,
+            groupId: groupId,
+            expanded: true,
+            hideHeader: true,
+            onToggleExpanded: () => _toggleExpandedBlock(block.id),
+            onOpenAgent: (agent) => _openSubagentChat(work, controller, agent),
+          ),
+        );
+      case _EntryTimelineBlock(:final entry):
+        switch (entry) {
+          case ToolCallEntry():
+            final call = entry.call;
+            if (!isExpanded) {
+              return SliverToBoxAdapter(
+                child: _wrapReadableSliverChild(
+                  WorkShellCard(call: call, expanded: false, onToggleExpanded: () => _toggleExpandedBlock(block.id)),
+                ),
+              );
+            }
+            return buildSticky(
+              summary: workShellSummary(call),
+              icon: workToolKindIcon(call.kind),
+              isRunning: call.isRunning,
+              isError: call.isError,
+              accentColor: call.isError ? scheme.error : (call.isRunning ? scheme.primary : scheme.onSurfaceVariant),
+              surfaceColor: call.isError
+                  ? scheme.error.withValues(alpha: dark ? 0.12 : 0.065)
+                  : (call.isRunning
+                        ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
+                        : mew.codeSurface.withValues(alpha: dark ? 0.82 : 0.92)),
+              borderColor: call.isError ? scheme.error.withValues(alpha: 0.36) : mew.cardBorder.withValues(alpha: 0.85),
+              expandedBody: WorkShellCard(
+                call: call,
+                expanded: true,
+                hideHeader: true,
+                onToggleExpanded: () => _toggleExpandedBlock(block.id),
+              ),
+            );
+          case ExplorationGroupEntry():
+            final group = entry.group;
+            if (!isExpanded) {
+              return SliverToBoxAdapter(
+                child: _wrapReadableSliverChild(
+                  ExplorationGroupCard(
+                    group: group,
+                    expanded: false,
+                    onToggleExpanded: () => _toggleExpandedBlock(block.id),
+                  ),
+                ),
+              );
+            }
+            return buildSticky(
+              summary: workExplorationSummary(group),
+              icon: Icons.travel_explore_rounded,
+              isRunning: group.isRunning,
+              isError: false,
+              accentColor: scheme.primary,
+              surfaceColor: group.isRunning
+                  ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.065)
+                  : mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.84),
+              borderColor: mew.cardBorder.withValues(alpha: dark ? 0.80 : 0.88),
+              expandedBody: ExplorationGroupCard(
+                group: group,
+                expanded: true,
+                hideHeader: true,
+                onToggleExpanded: () => _toggleExpandedBlock(block.id),
+              ),
+            );
+          case ReasoningEntry():
+            if (entry.text.trim().isEmpty && entry.completed) {
+              return const SliverToBoxAdapter(child: SizedBox.shrink());
+            }
+            if (!isExpanded) {
+              return SliverToBoxAdapter(
+                child: _wrapReadableSliverChild(
+                  WorkReasoningTile(
+                    entry: entry,
+                    expanded: false,
+                    onToggleExpanded: () => _toggleExpandedBlock(block.id),
+                  ),
+                ),
+              );
+            }
+            final thinking = !entry.completed;
+            return buildSticky(
+              summary: workReasoningSummary(entry),
+              icon: Icons.psychology_alt_rounded,
+              isRunning: thinking,
+              isError: false,
+              accentColor: scheme.primary,
+              surfaceColor: scheme.primary.withValues(alpha: thinking ? (dark ? 0.11 : 0.065) : (dark ? 0.08 : 0.045)),
+              borderColor: mew.cardBorder.withValues(alpha: dark ? 0.78 : 0.85),
+              expandedBody: WorkReasoningTile(
+                entry: entry,
+                expanded: true,
+                hideHeader: true,
+                onToggleExpanded: () => _toggleExpandedBlock(block.id),
+              ),
+            );
+          default:
+            return SliverToBoxAdapter(
+              child: _wrapReadableSliverChild(
+                _buildTimelineEntry(
+                  context,
+                  work,
+                  controller,
+                  activeNode,
+                  effectiveWid,
+                  isGitWorkspace,
+                  entry,
+                  hasPermanentInspector,
+                ),
+              ),
+            );
+        }
+    }
+  }
+
   Widget _buildTimelineEntry(
     BuildContext context,
     WorkAppState work,
     WorkSessionController? controller,
     WorkNode activeNode,
+    String effectiveWid,
+    bool isGitWorkspace,
     WorkTimelineEntry entry,
     bool hasPermanentInspector,
   ) => switch (entry) {
@@ -1492,6 +2297,7 @@ class _WorkPageState extends State<WorkPage> {
       entry: entry,
       nodeName: activeNode.name,
       engineId: activeNode.defaultEngineId,
+      onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
     ),
     ExplorationGroupEntry() => ExplorationGroupCard(group: entry.group),
     ToolCallEntry() => WorkShellCard(call: entry.call),
@@ -1504,15 +2310,21 @@ class _WorkPageState extends State<WorkPage> {
     ),
     DiffSummaryEntry() => WorkDiffSummaryCard(
       entry: entry,
-      onReviewDiff: (files, path) => unawaited(_openDiffReviewer(work, controller, files, path, hasPermanentInspector)),
+      onReviewDiff: (files, path) => unawaited(
+        _openDiffReviewer(work, controller, files, path, hasPermanentInspector, isGitWorkspace: isGitWorkspace),
+      ),
       onRollbackCheckpoint: (cpId) => unawaited(_rollbackCheckpoint(work, controller, cpId)),
+      onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
     ),
-    ArtifactEntry() => WorkArtifactCard(artifact: entry.artifact),
+    ArtifactEntry() => WorkArtifactCard(
+      artifact: entry.artifact,
+      onDownload: (artifact) => _downloadArtifact(context, work, activeNode.id, effectiveWid, artifact),
+    ),
     PreviewPortEntry() => WorkPreviewPortCard(preview: entry.preview),
     SystemNoticeEntry() => WorkSystemNoticeCard(entry: entry),
     AgentActivityEntry() => WorkAgentActivityCard(
       entry: entry,
-      onTap: () => unawaited(showAgentsInspectorSheet(context, work: work, controller: controller)),
+      onTap: () => _openSubagentChat(work, controller, entry.agent),
     ),
   };
 
@@ -1522,10 +2334,11 @@ class _WorkPageState extends State<WorkPage> {
     required WorkSessionController? controller,
     required WorkNode node,
     required String workspaceId,
-    required bool isNoProject,
+    required bool isGitWorkspace,
     required List<WorkDiffFile> diffs,
     required String terminalOutput,
     required bool isRunning,
+    required bool isOnline,
     required double topPadding,
   }) {
     final theme = Theme.of(context);
@@ -1577,9 +2390,10 @@ class _WorkPageState extends State<WorkPage> {
                     : (path, hunkIndex) => transport.revertHunk(workspaceId, path: path, hunkIndex: hunkIndex),
                 onRefresh: transport == null ? null : () => transport.gitDiff(workspaceId),
                 onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
-                onOpenGitWorkflow: isNoProject
+                onOpenGitWorkflow: !isGitWorkspace
                     ? null
                     : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
+                onDownloadFile: (path) => _downloadRemoteFile(context, work, node.id, workspaceId, path),
               ),
               1 => FileTreePane(
                 workspaceId: workspaceId,
@@ -1589,7 +2403,7 @@ class _WorkPageState extends State<WorkPage> {
                   if (_inspectorOpen) setState(() => _inspectorOpen = false);
                 },
               ),
-              _ => _buildTerminalPane(context, controller, terminalOutput, isRunning, mew),
+              _ => _buildTerminalPane(context, controller, terminalOutput, isOnline, mew),
             },
           ),
         ],
@@ -1597,11 +2411,22 @@ class _WorkPageState extends State<WorkPage> {
     );
   }
 
+  Future<void> _submitTerminalShellCommand(WorkSessionController controller) async {
+    final cmd = _terminalInputCtrl.text.trim();
+    if (cmd.isEmpty) return;
+    _terminalInputCtrl.clear();
+    try {
+      await controller.runShellCommand(cmd);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    }
+  }
+
   Widget _buildTerminalPane(
     BuildContext context,
     WorkSessionController? controller,
     String terminalOutput,
-    bool isRunning,
+    bool isOnline,
     MewThemeColors mew,
   ) {
     final theme = Theme.of(context);
@@ -1618,6 +2443,17 @@ class _WorkPageState extends State<WorkPage> {
                 style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
               const Spacer(),
+              if (controller != null && isOnline)
+                TextButton.icon(
+                  key: const ValueKey('work-terminal-ps-btn'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: () => unawaited(showWorkBackgroundTerminalsSheet(context, controller: controller)),
+                  icon: const Icon(Icons.developer_board_rounded, size: 15),
+                  label: Text(t('后台终端', 'Processes'), style: const TextStyle(fontSize: 12)),
+                ),
               if (terminalOutput.isNotEmpty)
                 IconButton(
                   tooltip: t('复制终端输出', 'Copy terminal output'),
@@ -1659,19 +2495,22 @@ class _WorkPageState extends State<WorkPage> {
                   ),
           ),
         ),
-        if (controller != null && isRunning)
+        if (controller != null && isOnline)
           Padding(
             padding: EdgeInsets.fromLTRB(12, 0, 12, 12 + MediaQuery.paddingOf(context).bottom),
             child: Row(
               children: [
                 Expanded(
                   child: TextField(
+                    key: const ValueKey('work-terminal-shell-input'),
                     controller: _terminalInputCtrl,
                     autofocus: false,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => unawaited(_submitTerminalShellCommand(controller)),
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
                     decoration: InputDecoration(
                       isDense: true,
-                      hintText: t('向 PTY 发送标准输入…', 'Send stdin to remote PTY…'),
+                      hintText: t('输入远端 Shell 命令，回车直接运行…', 'Run shell command in workspace…'),
                       contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                       border: OutlineInputBorder(borderRadius: MewRadius.rPill),
                     ),
@@ -1679,13 +2518,9 @@ class _WorkPageState extends State<WorkPage> {
                 ),
                 const SizedBox(width: 8),
                 FilledButton.tonal(
-                  onPressed: () async {
-                    final raw = _terminalInputCtrl.text;
-                    if (raw.isEmpty) return;
-                    _terminalInputCtrl.clear();
-                    await controller.sendTerminalInput('default', '$raw\n');
-                  },
-                  child: Text(t('发送', 'Send')),
+                  key: const ValueKey('work-terminal-shell-run'),
+                  onPressed: () => unawaited(_submitTerminalShellCommand(controller)),
+                  child: Text(t('运行', 'Run')),
                 ),
               ],
             ),
@@ -1709,10 +2544,12 @@ class _WorkTelemetryBar extends StatelessWidget {
     required this.deletions,
     required this.gitBranch,
     required this.showGitPill,
+    this.showFilesPill = false,
     required this.onPolicyChanged,
     required this.onOpenAgents,
     required this.onOpenSkills,
     required this.onOpenDiff,
+    this.onOpenFiles,
     required this.onOpenGit,
   });
 
@@ -1726,10 +2563,12 @@ class _WorkTelemetryBar extends StatelessWidget {
   final int deletions;
   final String gitBranch;
   final bool showGitPill;
+  final bool showFilesPill;
   final ValueChanged<WorkApprovalPolicy> onPolicyChanged;
   final VoidCallback onOpenAgents;
   final VoidCallback onOpenSkills;
   final VoidCallback onOpenDiff;
+  final VoidCallback? onOpenFiles;
   final VoidCallback onOpenGit;
 
   Future<void> _handlePolicySelected(BuildContext context, WorkApprovalPolicy policy) async {
@@ -1944,6 +2783,36 @@ class _WorkTelemetryBar extends StatelessWidget {
                 ),
               ),
             ),
+            if (showFilesPill && onOpenFiles != null) ...[
+              const SizedBox(width: 6),
+              // Quick remote Files browser pill (mobile/non-docked layouts).
+              Material(
+                color: mew.glassSurface,
+                shape: StadiumBorder(side: BorderSide(color: mew.cardBorder, width: 0.8)),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  key: const ValueKey('work-files-pill'),
+                  onTap: onOpenFiles,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.folder_outlined, size: 13.5, color: scheme.primary),
+                        const SizedBox(width: 4),
+                        Text(
+                          t('文件', 'Files'),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
             if (showGitPill) ...[
               const SizedBox(width: 6),
               // 5. Git / GitHub Pill
@@ -2468,4 +3337,207 @@ class _WorkEmptySessionStage extends StatelessWidget {
       ),
     );
   }
+}
+
+sealed class _TimelineBlock {
+  const _TimelineBlock(this.id);
+  final String id;
+}
+
+final class _EntryTimelineBlock extends _TimelineBlock {
+  _EntryTimelineBlock(this.entry) : super(_blockIdForEntry(entry));
+  final WorkTimelineEntry entry;
+
+  static String _blockIdForEntry(WorkTimelineEntry entry) => switch (entry) {
+    ToolCallEntry() => 'tool:${entry.call.callId}',
+    ExplorationGroupEntry() => 'explore:${entry.group.id}',
+    ReasoningEntry() => 'reason:${entry.id}',
+    _ => 'entry:${entry.id}',
+  };
+}
+
+final class _AgentGroupTimelineBlock extends _TimelineBlock {
+  const _AgentGroupTimelineBlock({required this.groupId, required this.agents}) : super('agents:$groupId');
+  final String groupId;
+  final List<WorkAgentInfo> agents;
+}
+
+List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List<WorkAgentInfo> liveAgents) {
+  if (entries.isEmpty) return const [];
+  final liveById = <String, WorkAgentInfo>{for (final a in liveAgents) a.agentId: a};
+  final blocks = <_TimelineBlock>[];
+  var i = 0;
+  while (i < entries.length) {
+    final current = entries[i];
+    if (current is! AgentActivityEntry) {
+      blocks.add(_EntryTimelineBlock(current));
+      i++;
+      continue;
+    }
+    final groupTurnId = current.turnId?.trim() ?? '';
+    final collected = <WorkAgentInfo>[];
+    final firstId = current.id;
+    while (i < entries.length) {
+      final candidate = entries[i];
+      if (candidate is! AgentActivityEntry) break;
+      final candidateTurn = candidate.turnId?.trim() ?? '';
+      if (groupTurnId.isNotEmpty && candidateTurn.isNotEmpty && candidateTurn != groupTurnId) break;
+      final live = liveById[candidate.agent.agentId];
+      if (live != null) {
+        collected.add(candidate.agent);
+        collected.add(live);
+      } else {
+        collected.add(candidate.agent);
+      }
+      i++;
+    }
+    final deduped = dedupeWorkAgents(collected);
+    if (deduped.isNotEmpty) {
+      blocks.add(_AgentGroupTimelineBlock(groupId: firstId, agents: deduped));
+    }
+  }
+  return blocks;
+}
+
+class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
+  const _StickyCollapsibleHeaderDelegate({
+    required this.blockId,
+    required this.summary,
+    required this.icon,
+    required this.isRunning,
+    required this.isError,
+    required this.accentColor,
+    required this.surfaceColor,
+    required this.glassColor,
+    required this.borderColor,
+    required this.primaryColor,
+    required this.onSurfaceColor,
+    required this.isDark,
+    required this.onCollapse,
+  });
+
+  final String blockId;
+  final String summary;
+  final IconData icon;
+  final bool isRunning;
+  final bool isError;
+  final Color accentColor;
+  final Color surfaceColor;
+  final Color glassColor;
+  final Color borderColor;
+  final Color primaryColor;
+  final Color onSurfaceColor;
+  final bool isDark;
+  final VoidCallback onCollapse;
+
+  static const double _height = 44.0;
+
+  @override
+  double get minExtent => _height;
+
+  @override
+  double get maxExtent => _height;
+
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) {
+    final pinned = overlapsContent || shrinkOffset > 0;
+    final theme = Theme.of(context);
+    final isDesktop =
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux ||
+        defaultTargetPlatform == TargetPlatform.macOS;
+    final skipBlur = isDesktop || MewMotion.reduceMotion(context);
+    final barRadius = pinned ? BorderRadius.circular(14) : const BorderRadius.vertical(top: Radius.circular(16));
+
+    Widget bar = Container(
+      height: _height,
+      padding: const EdgeInsets.fromLTRB(11, 0, 8, 0),
+      decoration: BoxDecoration(
+        color: pinned ? (skipBlur ? glassColor.withValues(alpha: isDark ? 0.94 : 0.96) : glassColor) : surfaceColor,
+        borderRadius: barRadius,
+        border: pinned
+            ? Border.all(color: borderColor.withValues(alpha: isDark ? 0.95 : 1.0), width: 0.85)
+            : Border.all(color: borderColor, width: 0.75),
+        boxShadow: pinned ? MewShadows.soft(context) : null,
+      ),
+      child: Row(
+        children: [
+          if (isRunning)
+            SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.8, color: primaryColor))
+          else
+            Icon(icon, size: 15, color: isError ? accentColor : accentColor.withValues(alpha: 0.9)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              summary,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelMedium?.copyWith(
+                fontSize: 12.2,
+                fontWeight: FontWeight.w600,
+                color: isError ? accentColor : onSurfaceColor.withValues(alpha: 0.92),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Material(
+            key: ValueKey('sticky-collapse-$blockId'),
+            color: primaryColor.withValues(alpha: isDark ? 0.22 : 0.12),
+            shape: StadiumBorder(
+              side: BorderSide(color: primaryColor.withValues(alpha: isDark ? 0.42 : 0.26), width: 0.75),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: onCollapse,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(9, 4, 7, 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      t('收起', 'Collapse'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: primaryColor,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 11.2,
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(Icons.keyboard_arrow_up_rounded, size: 15, color: primaryColor),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if (pinned && !skipBlur) {
+      bar = ClipRRect(
+        borderRadius: barRadius,
+        child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: bar),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: MewReadableColumn(maxWidth: kReadableWorkMaxWidth, child: bar),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _StickyCollapsibleHeaderDelegate oldDelegate) =>
+      oldDelegate.blockId != blockId ||
+      oldDelegate.summary != summary ||
+      oldDelegate.icon != icon ||
+      oldDelegate.isRunning != isRunning ||
+      oldDelegate.isError != isError ||
+      oldDelegate.accentColor != accentColor ||
+      oldDelegate.surfaceColor != surfaceColor ||
+      oldDelegate.glassColor != glassColor ||
+      oldDelegate.borderColor != borderColor ||
+      oldDelegate.primaryColor != primaryColor ||
+      oldDelegate.onSurfaceColor != onSurfaceColor ||
+      oldDelegate.isDark != isDark;
 }

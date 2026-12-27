@@ -558,8 +558,12 @@ void main() {
   testWidgets('messages fade under the transparent header', (tester) async {
     await open(tester);
     expect(tester.widget<Scaffold>(find.byType(Scaffold).first).extendBodyBehindAppBar, isTrue);
-    final mask = tester.widget<ShaderMask>(find.byKey(const ValueKey('chat-top-fade')));
-    expect(mask.blendMode, BlendMode.dstIn);
+    expect(find.byKey(const ValueKey('chat-top-fade')), findsOneWidget);
+    expect(tester.widget(find.byKey(const ValueKey('chat-top-fade'))), isA<RepaintBoundary>());
+    final overlay = tester.widget<DecoratedBox>(find.byKey(const ValueKey('chat-top-fade-overlay')));
+    final decoration = overlay.decoration as BoxDecoration;
+    expect(decoration.gradient, isA<LinearGradient>());
+    expect(find.byType(ShaderMask), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

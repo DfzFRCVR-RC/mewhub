@@ -12,8 +12,51 @@ import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import 'work_slash_palette.dart';
 
+/// Pending image or file attachment displayed as a chip inside [WorkComposer].
+class WorkComposerAttachment {
+  const WorkComposerAttachment({
+    required this.id,
+    required this.filename,
+    this.remotePath = '',
+    this.isImage = false,
+    this.uploading = false,
+    this.error,
+    this.previewBytes,
+  });
+
+  final String id;
+  final String filename;
+  final String remotePath;
+  final bool isImage;
+  final bool uploading;
+  final String? error;
+  final Uint8List? previewBytes;
+
+  bool get isReady => !uploading && error == null && remotePath.isNotEmpty;
+
+  WorkComposerAttachment copyWith({String? remotePath, bool? uploading, String? error, bool clearError = false}) =>
+      WorkComposerAttachment(
+        id: id,
+        filename: filename,
+        remotePath: remotePath ?? this.remotePath,
+        isImage: isImage,
+        uploading: uploading ?? this.uploading,
+        error: clearError ? null : (error ?? this.error),
+        previewBytes: previewBytes,
+      );
+}
+
+class _ActiveToken {
+  const _ActiveToken({required this.start, required this.end, required this.query});
+
+  final int start;
+  final int end;
+  final String query;
+}
+
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
-/// Codex native slash command palette (`Actions`), anchored [MewDropdownButton]
+/// Codex native slash command palette (`Actions`), `@file` and `$skill`
+/// autocomplete palettes, attachment chips, anchored [MewDropdownButton]
 /// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, mid-turn
 /// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
@@ -36,6 +79,12 @@ class WorkComposer extends StatefulWidget {
     this.onReasoningChanged,
     this.executionTier = WorkExecutionTier.standard,
     this.onExecutionTierChanged,
+    this.pendingAttachments = const <WorkComposerAttachment>[],
+    this.onPickAttachment,
+    this.onRemoveAttachment,
+    this.workspaceFiles = const <String>[],
+    this.onRequestWorkspaceFiles,
+    this.availableSkills = const <WorkSkillInfo>[],
   });
 
   final bool isRunning;
@@ -55,6 +104,12 @@ class WorkComposer extends StatefulWidget {
   final ValueChanged<WorkReasoningEffort>? onReasoningChanged;
   final WorkExecutionTier executionTier;
   final ValueChanged<WorkExecutionTier>? onExecutionTierChanged;
+  final List<WorkComposerAttachment> pendingAttachments;
+  final VoidCallback? onPickAttachment;
+  final ValueChanged<String>? onRemoveAttachment;
+  final List<String> workspaceFiles;
+  final VoidCallback? onRequestWorkspaceFiles;
+  final List<WorkSkillInfo> availableSkills;
 
   @override
   State<WorkComposer> createState() => WorkComposerState();
@@ -65,8 +120,13 @@ class WorkComposerState extends State<WorkComposer> {
   late final FocusNode _focus = FocusNode(onKeyEvent: _handleKeyEvent);
   bool _sending = false;
   bool _paletteDismissed = false;
+  bool _mentionDismissed = false;
+  bool _skillDismissed = false;
   bool _paletteManualOpen = false;
+  bool _workspaceFilesRequested = false;
   int _activeSlashIndex = 0;
+  int _activeMentionIndex = 0;
+  int _activeSkillIndex = 0;
   String _lastText = '';
 
   @override
@@ -74,6 +134,17 @@ class WorkComposerState extends State<WorkComposer> {
     super.initState();
     _text.addListener(_onChanged);
     _focus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant WorkComposer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.workspaceFiles.isNotEmpty && widget.workspaceFiles.isEmpty) {
+      _workspaceFilesRequested = false;
+    }
+    if (oldWidget.onRequestWorkspaceFiles != widget.onRequestWorkspaceFiles && widget.workspaceFiles.isEmpty) {
+      _workspaceFilesRequested = false;
+    }
   }
 
   @override
@@ -94,9 +165,19 @@ class WorkComposerState extends State<WorkComposer> {
     if (next != _lastText) {
       _lastText = next;
       _paletteDismissed = false;
+      _mentionDismissed = false;
+      _skillDismissed = false;
       _activeSlashIndex = 0;
+      _activeMentionIndex = 0;
+      _activeSkillIndex = 0;
       if (_paletteManualOpen && next.isNotEmpty) {
         _paletteManualOpen = false;
+      }
+      if (!_workspaceFilesRequested && widget.workspaceFiles.isEmpty && _tokenBeforeCursor('@') != null) {
+        _workspaceFilesRequested = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) widget.onRequestWorkspaceFiles?.call();
+        });
       }
     }
     if (mounted) setState(() {});
@@ -129,6 +210,11 @@ class WorkComposerState extends State<WorkComposer> {
 
   bool get _hasText => _text.text.trim().isNotEmpty;
 
+  bool get _hasReadyAttachments =>
+      widget.pendingAttachments.any((a) => !a.uploading && a.error == null && a.remotePath.isNotEmpty);
+
+  bool get _canSend => _hasText || _hasReadyAttachments;
+
   String? get _activeSlashQuery {
     if (_paletteDismissed) return null;
     final raw = _text.text;
@@ -145,6 +231,116 @@ class WorkComposerState extends State<WorkComposer> {
     final query = _activeSlashQuery;
     if (query == null) return const [];
     return filterWorkSlashCommands(query);
+  }
+
+  _ActiveToken? _tokenBeforeCursor(String trigger) {
+    final raw = _text.text;
+    if (raw.isEmpty) return null;
+    final sel = _text.selection;
+    if (sel.isValid && !sel.isCollapsed) return null;
+    final cursor = sel.isValid && sel.baseOffset >= 0 ? sel.baseOffset.clamp(0, raw.length) : raw.length;
+    if (cursor == 0) return null;
+
+    var start = cursor;
+    while (start > 0 && !_isWhitespace(raw.codeUnitAt(start - 1))) {
+      start--;
+    }
+    if (start >= cursor || raw[start] != trigger) return null;
+    if (start > 0) {
+      final prev = raw.codeUnitAt(start - 1);
+      if (!_isWhitespace(prev) &&
+          prev != 0x28 &&
+          prev != 0x5B &&
+          prev != 0x7B &&
+          prev != 0x2C &&
+          prev != 0x3B &&
+          prev != 0x22 &&
+          prev != 0x27) {
+        return null;
+      }
+    }
+    return _ActiveToken(start: start, end: cursor, query: raw.substring(start + 1, cursor));
+  }
+
+  static bool _isWhitespace(int codeUnit) =>
+      codeUnit == 0x20 || codeUnit == 0x0A || codeUnit == 0x0D || codeUnit == 0x09;
+
+  List<String> _filterWorkspaceFiles(String query) {
+    if (widget.workspaceFiles.isEmpty) return const [];
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return widget.workspaceFiles.take(8).toList();
+    final scored = <({String path, int score, int order})>[];
+    for (var i = 0; i < widget.workspaceFiles.length; i++) {
+      final path = widget.workspaceFiles[i];
+      final lower = path.toLowerCase();
+      final base = lower.split('/').lastOrNull ?? lower;
+      int score = -1;
+      if (base == q) {
+        score = 0;
+      } else if (base.startsWith(q)) {
+        score = 1;
+      } else if (lower.startsWith(q)) {
+        score = 2;
+      } else if (base.contains(q)) {
+        score = 3;
+      } else if (lower.contains(q)) {
+        score = 4;
+      } else if (_isSubsequence(q, lower)) {
+        score = 5;
+      }
+      if (score >= 0) {
+        scored.add((path: path, score: score, order: i));
+      }
+    }
+    scored.sort((a, b) {
+      final byScore = a.score.compareTo(b.score);
+      if (byScore != 0) return byScore;
+      final byLen = a.path.length.compareTo(b.path.length);
+      return byLen != 0 ? byLen : a.order.compareTo(b.order);
+    });
+    return scored.take(8).map((e) => e.path).toList();
+  }
+
+  List<WorkSkillInfo> _filterSkills(String query) {
+    final enabled = widget.availableSkills.where((s) => s.enabled && s.slug.trim().isNotEmpty).toList();
+    if (enabled.isEmpty) return const [];
+    final q = query.trim().toLowerCase();
+    if (q.isEmpty) return enabled.take(8).toList();
+    final scored = <({WorkSkillInfo skill, int score, int order})>[];
+    for (var i = 0; i < enabled.length; i++) {
+      final s = enabled[i];
+      final slug = s.slug.toLowerCase();
+      final name = s.name.toLowerCase();
+      final desc = s.description.toLowerCase();
+      int score = -1;
+      if (slug == q) {
+        score = 0;
+      } else if (slug.startsWith(q)) {
+        score = 1;
+      } else if (name.startsWith(q)) {
+        score = 2;
+      } else if (slug.contains(q) || name.contains(q)) {
+        score = 3;
+      } else if (desc.contains(q)) {
+        score = 4;
+      } else if (_isSubsequence(q, slug)) {
+        score = 5;
+      }
+      if (score >= 0) scored.add((skill: s, score: score, order: i));
+    }
+    scored.sort((a, b) {
+      final byScore = a.score.compareTo(b.score);
+      return byScore != 0 ? byScore : a.order.compareTo(b.order);
+    });
+    return scored.take(8).map((e) => e.skill).toList();
+  }
+
+  static bool _isSubsequence(String needle, String haystack) {
+    var ni = 0;
+    for (var hi = 0; hi < haystack.length && ni < needle.length; hi++) {
+      if (haystack.codeUnitAt(hi) == needle.codeUnitAt(ni)) ni++;
+    }
+    return ni == needle.length;
   }
 
   void _toggleSlashPalette() {
@@ -176,6 +372,38 @@ class WorkComposerState extends State<WorkComposer> {
     setText('/${cmd.name} ');
   }
 
+  void _acceptMention(_ActiveToken token, String selectedPath) {
+    final insertion = '@$selectedPath ';
+    final raw = _text.text;
+    final next = raw.replaceRange(token.start, token.end, insertion);
+    final caret = token.start + insertion.length;
+    setState(() {
+      _mentionDismissed = true;
+      _activeMentionIndex = 0;
+    });
+    _lastText = next;
+    _text.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: caret),
+    );
+  }
+
+  void _acceptSkill(_ActiveToken token, WorkSkillInfo skill) {
+    final insertion = '\$${skill.slug} ';
+    final raw = _text.text;
+    final next = raw.replaceRange(token.start, token.end, insertion);
+    final caret = token.start + insertion.length;
+    setState(() {
+      _skillDismissed = true;
+      _activeSkillIndex = 0;
+    });
+    _lastText = next;
+    _text.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: caret),
+    );
+  }
+
   Future<void> _dispatchSlashDirect(String command) async {
     setState(() => _sending = true);
     try {
@@ -190,8 +418,8 @@ class WorkComposerState extends State<WorkComposer> {
       return KeyEventResult.ignored;
     }
 
-    final cmds = _slashCommands;
     final key = event.logicalKey;
+    final cmds = _slashCommands;
     if (cmds.isNotEmpty) {
       if (key == LogicalKeyboardKey.arrowDown) {
         setState(() => _activeSlashIndex = (_activeSlashIndex + 1) % cmds.length);
@@ -222,6 +450,68 @@ class WorkComposerState extends State<WorkComposer> {
           return KeyEventResult.handled;
         }
       }
+    } else {
+      final mentionToken = _mentionDismissed ? null : _tokenBeforeCursor('@');
+      final mentionMatches = mentionToken == null ? const <String>[] : _filterWorkspaceFiles(mentionToken.query);
+      if (mentionToken != null && mentionMatches.isNotEmpty) {
+        if (key == LogicalKeyboardKey.arrowDown) {
+          setState(() => _activeMentionIndex = (_activeMentionIndex + 1) % mentionMatches.length);
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.arrowUp) {
+          setState(
+            () => _activeMentionIndex = (_activeMentionIndex - 1 + mentionMatches.length) % mentionMatches.length,
+          );
+          return KeyEventResult.handled;
+        }
+        if (event is KeyDownEvent && key == LogicalKeyboardKey.escape) {
+          setState(() => _mentionDismissed = true);
+          return KeyEventResult.handled;
+        }
+        if (event is KeyDownEvent &&
+            (key == LogicalKeyboardKey.tab ||
+                key == LogicalKeyboardKey.enter ||
+                key == LogicalKeyboardKey.numpadEnter)) {
+          final composing = _text.value.composing;
+          final isComposing = composing.isValid && !composing.isCollapsed;
+          final kb = HardwareKeyboard.instance;
+          final hasMod = kb.isShiftPressed || kb.isAltPressed || kb.isControlPressed || kb.isMetaPressed;
+          if (!isComposing && !hasMod) {
+            _acceptMention(mentionToken, mentionMatches[_activeMentionIndex.clamp(0, mentionMatches.length - 1)]);
+            return KeyEventResult.handled;
+          }
+        }
+      } else {
+        final skillToken = _skillDismissed ? null : _tokenBeforeCursor(r'$');
+        final skillMatches = skillToken == null ? const <WorkSkillInfo>[] : _filterSkills(skillToken.query);
+        if (skillToken != null && skillMatches.isNotEmpty) {
+          if (key == LogicalKeyboardKey.arrowDown) {
+            setState(() => _activeSkillIndex = (_activeSkillIndex + 1) % skillMatches.length);
+            return KeyEventResult.handled;
+          }
+          if (key == LogicalKeyboardKey.arrowUp) {
+            setState(() => _activeSkillIndex = (_activeSkillIndex - 1 + skillMatches.length) % skillMatches.length);
+            return KeyEventResult.handled;
+          }
+          if (event is KeyDownEvent && key == LogicalKeyboardKey.escape) {
+            setState(() => _skillDismissed = true);
+            return KeyEventResult.handled;
+          }
+          if (event is KeyDownEvent &&
+              (key == LogicalKeyboardKey.tab ||
+                  key == LogicalKeyboardKey.enter ||
+                  key == LogicalKeyboardKey.numpadEnter)) {
+            final composing = _text.value.composing;
+            final isComposing = composing.isValid && !composing.isCollapsed;
+            final kb = HardwareKeyboard.instance;
+            final hasMod = kb.isShiftPressed || kb.isAltPressed || kb.isControlPressed || kb.isMetaPressed;
+            if (!isComposing && !hasMod) {
+              _acceptSkill(skillToken, skillMatches[_activeSkillIndex.clamp(0, skillMatches.length - 1)]);
+              return KeyEventResult.handled;
+            }
+          }
+        }
+      }
     }
 
     if (MewDesktop.isDesktop || widget.sendOnEnter) {
@@ -232,16 +522,18 @@ class WorkComposerState extends State<WorkComposer> {
 
   Future<void> _submit() async {
     final trimmed = _text.text.trim();
-    if (trimmed.isEmpty || _sending) return;
+    if (!_canSend || _sending) return;
     setState(() {
       _sending = true;
       _paletteManualOpen = false;
       _paletteDismissed = false;
+      _mentionDismissed = false;
+      _skillDismissed = false;
     });
     try {
       _text.clear();
       unawaited(HapticFeedback.lightImpact());
-      if (widget.isRunning && !trimmed.startsWith('/')) {
+      if (widget.isRunning && trimmed.isNotEmpty && !trimmed.startsWith('/')) {
         await widget.onSteer(trimmed);
       } else {
         await widget.onSend(trimmed);
@@ -273,6 +565,11 @@ class WorkComposerState extends State<WorkComposer> {
     final isUltra = effectiveEffort.isUltra;
     final slashCommands = _slashCommands;
     final paletteOpen = slashCommands.isNotEmpty;
+    final mentionToken = (!paletteOpen && !_mentionDismissed) ? _tokenBeforeCursor('@') : null;
+    final mentionMatches = mentionToken == null ? const <String>[] : _filterWorkspaceFiles(mentionToken.query);
+    final skillToken = (!paletteOpen && mentionToken == null && !_skillDismissed) ? _tokenBeforeCursor(r'$') : null;
+    final skillMatches = skillToken == null ? const <WorkSkillInfo>[] : _filterSkills(skillToken.query);
+    final canSend = _canSend;
 
     return SafeArea(
       top: false,
@@ -291,6 +588,38 @@ class WorkComposerState extends State<WorkComposer> {
                   if (_activeSlashIndex != idx) setState(() => _activeSlashIndex = idx);
                 },
                 onSelect: (cmd) => _acceptSlashCommand(cmd, allowImmediateExecute: true),
+              )
+            else if (mentionToken != null && mentionMatches.isNotEmpty)
+              _MentionAutocompletePalette<String>(
+                paletteKey: const ValueKey('work-mention-palette'),
+                title: t('引用文件', 'Mention file'),
+                items: mentionMatches,
+                activeIndex: _activeMentionIndex,
+                onHoverIndex: (idx) {
+                  if (_activeMentionIndex != idx) setState(() => _activeMentionIndex = idx);
+                },
+                onSelect: (path) => _acceptMention(mentionToken, path),
+                itemBuilder: (ctx, path, active) => (
+                  icon: Icons.insert_drive_file_outlined,
+                  label: path.split('/').lastOrNull ?? path,
+                  subtitle: path.contains('/') ? path : null,
+                ),
+              )
+            else if (skillToken != null && skillMatches.isNotEmpty)
+              _MentionAutocompletePalette<WorkSkillInfo>(
+                paletteKey: const ValueKey('work-skill-palette'),
+                title: t('调用技能', 'Use skill'),
+                items: skillMatches,
+                activeIndex: _activeSkillIndex,
+                onHoverIndex: (idx) {
+                  if (_activeSkillIndex != idx) setState(() => _activeSkillIndex = idx);
+                },
+                onSelect: (skill) => _acceptSkill(skillToken, skill),
+                itemBuilder: (ctx, skill, active) => (
+                  icon: Icons.auto_fix_high_rounded,
+                  label: '\$${skill.slug}',
+                  subtitle: skill.description.trim().isNotEmpty ? skill.description.trim() : skill.name,
+                ),
               ),
             if (widget.pendingOutbox.isNotEmpty)
               _OutboxQueueStrip(
@@ -318,7 +647,24 @@ class WorkComposerState extends State<WorkComposer> {
               ),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (widget.pendingAttachments.isNotEmpty)
+                    SizedBox(
+                      height: 46,
+                      child: ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                        scrollDirection: Axis.horizontal,
+                        itemCount: widget.pendingAttachments.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
+                        itemBuilder: (ctx, idx) => _AttachmentChip(
+                          attachment: widget.pendingAttachments[idx],
+                          onRemove: widget.onRemoveAttachment == null
+                              ? null
+                              : () => widget.onRemoveAttachment!(widget.pendingAttachments[idx].id),
+                        ),
+                      ),
+                    ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 4, 12, 0),
                     child: TextField(
@@ -359,6 +705,16 @@ class WorkComposerState extends State<WorkComposer> {
                                 active: paletteOpen,
                                 onTap: _toggleSlashPalette,
                               ),
+                              if (widget.onPickAttachment != null) ...[
+                                const SizedBox(width: 6),
+                                _AttachIconButton(
+                                  key: const ValueKey('work-composer-attach'),
+                                  onTap: () {
+                                    unfocus();
+                                    widget.onPickAttachment!();
+                                  },
+                                ),
+                              ],
                               const SizedBox(width: 6),
                               MewDropdownButton<WorkReasoningEffort>(
                                 key: const ValueKey('work-composer-reasoning'),
@@ -381,7 +737,7 @@ class WorkComposerState extends State<WorkComposer> {
                                 child: _CompactChip(
                                   key: const ValueKey('work-composer-model'),
                                   icon: Icons.auto_awesome_rounded,
-                                  label: widget.modelLabel.isEmpty ? t('默认模型', 'Default') : widget.modelLabel,
+                                  label: widget.modelLabel.isEmpty ? t('选择模型', 'Select model') : widget.modelLabel,
                                   onTap: () {
                                     unfocus();
                                     widget.onPickModel();
@@ -432,7 +788,7 @@ class WorkComposerState extends State<WorkComposer> {
                           Tooltip(
                             message: widget.isOnline ? t('发送任务', 'Send task') : t('加入离线待发队列', 'Queue offline'),
                             child: MewPressScale(
-                              onTap: _hasText && !_sending ? _submit : null,
+                              onTap: canSend && !_sending ? _submit : null,
                               scale: 0.9,
                               child: AnimatedContainer(
                                 key: const ValueKey('work-composer-send'),
@@ -440,13 +796,13 @@ class WorkComposerState extends State<WorkComposer> {
                                 width: 38,
                                 height: 38,
                                 decoration: BoxDecoration(
-                                  color: _hasText ? scheme.primary : scheme.surfaceContainerHigh,
+                                  color: canSend ? scheme.primary : scheme.surfaceContainerHigh,
                                   shape: BoxShape.circle,
                                 ),
                                 child: Icon(
                                   widget.isOnline ? Icons.arrow_upward_rounded : Icons.schedule_send_rounded,
                                   size: 20,
-                                  color: _hasText ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
+                                  color: canSend ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
                                 ),
                               ),
                             ),
@@ -458,6 +814,266 @@ class WorkComposerState extends State<WorkComposer> {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachIconButton extends StatelessWidget {
+  const _AttachIconButton({super.key, required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    return Tooltip(
+      message: t('添加图片或文件附件', 'Attach image or file'),
+      child: Material(
+        color: mew.cardSurface,
+        shape: StadiumBorder(side: BorderSide(color: mew.cardBorder, width: 0.8)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            width: 30,
+            height: 29,
+            child: Center(child: Icon(Icons.add_photo_alternate_outlined, size: 16, color: scheme.onSurfaceVariant)),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AttachmentChip extends StatelessWidget {
+  const _AttachmentChip({required this.attachment, this.onRemove});
+
+  final WorkComposerAttachment attachment;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final hasError = attachment.error != null && attachment.error!.isNotEmpty;
+    final borderColor = hasError
+        ? scheme.error.withValues(alpha: 0.55)
+        : attachment.uploading
+        ? scheme.primary.withValues(alpha: 0.45)
+        : mew.cardBorder;
+    final bgColor = hasError ? scheme.error.withValues(alpha: 0.08) : mew.cardSurface;
+
+    return Tooltip(
+      message: hasError ? attachment.error! : attachment.filename,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 200),
+        child: Material(
+          color: bgColor,
+          shape: RoundedRectangleBorder(
+            borderRadius: MewRadius.rSm,
+            side: BorderSide(color: borderColor, width: 0.85),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(5, 3, 4, 3),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (attachment.previewBytes != null)
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(5),
+                    child: Image.memory(
+                      attachment.previewBytes!,
+                      width: 24,
+                      height: 24,
+                      fit: BoxFit.cover,
+                      gaplessPlayback: true,
+                    ),
+                  )
+                else
+                  Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: (hasError ? scheme.error : scheme.primary).withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Icon(
+                      hasError
+                          ? Icons.error_outline_rounded
+                          : (attachment.isImage ? Icons.image_outlined : Icons.attach_file_rounded),
+                      size: 14,
+                      color: hasError ? scheme.error : scheme.primary,
+                    ),
+                  ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    attachment.filename,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: hasError ? scheme.error : scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                if (attachment.uploading) ...[
+                  const SizedBox(width: 6),
+                  const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 1.8)),
+                ],
+                if (onRemove != null) ...[
+                  const SizedBox(width: 2),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: onRemove,
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: Icon(Icons.close_rounded, size: 14, color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MentionAutocompletePalette<T> extends StatelessWidget {
+  const _MentionAutocompletePalette({
+    required this.paletteKey,
+    required this.title,
+    required this.items,
+    required this.activeIndex,
+    required this.onSelect,
+    required this.itemBuilder,
+    this.onHoverIndex,
+  });
+
+  final Key paletteKey;
+  final String title;
+  final List<T> items;
+  final int activeIndex;
+  final ValueChanged<T> onSelect;
+  final ValueChanged<int>? onHoverIndex;
+  final ({IconData icon, String label, String? subtitle}) Function(BuildContext context, T item, bool active)
+  itemBuilder;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final safeIdx = activeIndex.clamp(0, items.length - 1);
+    const radius = BorderRadius.all(Radius.circular(18));
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxHeight: 260),
+        child: Container(
+          key: paletteKey,
+          decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
+          child: Material(
+            color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
+            shape: RoundedRectangleBorder(
+              borderRadius: radius,
+              side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 9, 14, 5),
+                  child: Text(
+                    title,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                Flexible(
+                  child: ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(6, 0, 6, 6),
+                    shrinkWrap: true,
+                    itemCount: items.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 2),
+                    itemBuilder: (ctx, idx) {
+                      final item = items[idx];
+                      final active = idx == safeIdx;
+                      final meta = itemBuilder(ctx, item, active);
+                      final rowBg = active
+                          ? (dark
+                                ? scheme.surfaceContainerHigh.withValues(alpha: 0.92)
+                                : mew.accentSoft.withValues(alpha: 0.92))
+                          : Colors.transparent;
+                      return MouseRegion(
+                        onEnter: (_) => onHoverIndex?.call(idx),
+                        child: Material(
+                          color: rowBg,
+                          borderRadius: const BorderRadius.all(Radius.circular(10)),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () {
+                              unawaited(HapticFeedback.selectionClick());
+                              onSelect(item);
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                              child: Row(
+                                children: [
+                                  Icon(meta.icon, size: 16, color: active ? scheme.primary : scheme.onSurfaceVariant),
+                                  const SizedBox(width: 9),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          meta.label,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall?.copyWith(
+                                            fontWeight: FontWeight.w700,
+                                            color: scheme.onSurface,
+                                          ),
+                                        ),
+                                        if (meta.subtitle != null && meta.subtitle!.isNotEmpty)
+                                          Text(
+                                            meta.subtitle!,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: theme.textTheme.labelSmall?.copyWith(
+                                              fontSize: 11,
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

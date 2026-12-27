@@ -125,8 +125,15 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     '/settings/backup': (_) => const BackupPage(),
     '/settings/storage': (context) {
       final arg = ModalRoute.of(context)?.settings.arguments;
-      final tab = arg is int ? arg : 0;
-      return DataManagementPage(initialTab: tab);
+      if (arg is DataManagementRouteArgs) {
+        return DataManagementPage(initialScope: arg.scope, initialTab: arg.initialTab, initialNodeId: arg.nodeId);
+      }
+      if (arg is int) {
+        return arg == 2
+            ? const DataManagementPage(initialScope: StorageScope.local)
+            : DataManagementPage(initialScope: StorageScope.remote, initialTab: arg);
+      }
+      return const DataManagementPage();
     },
     '/settings/stats': (_) => const StatsPage(),
     '/settings/about': (_) => const AboutPage(),

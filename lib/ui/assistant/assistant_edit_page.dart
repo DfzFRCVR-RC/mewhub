@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../ai/message.dart';
+import '../../ai/provider_config.dart';
 import '../../chat/prompt_builder.dart';
 import '../../core/attachments.dart';
 import '../../core/i18n.dart';
@@ -173,6 +174,8 @@ class _AssistantEditPageState extends State<AssistantEditPage> with SingleTicker
     final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
     final model = _store.value.findModel(_a.chatModelId);
+    final fallbackModel =
+        _store.value.findModel(_store.value.chatModelId) ?? _store.value.allModels(type: ModelType.chat).firstOrNull;
     return ListView(
       padding: const EdgeInsets.only(bottom: 40),
       children: [
@@ -232,12 +235,18 @@ class _AssistantEditPageState extends State<AssistantEditPage> with SingleTicker
             ListTile(
               leading: const IconBadge(Icons.auto_awesome_outlined),
               title: Text(t('使用模型', 'Model')),
-              subtitle: Text(model?.model.displayName ?? t('跟随全局默认', 'Use global default')),
+              subtitle: Text(
+                model?.model.displayName ?? (fallbackModel?.model.displayName ?? t('选择模型', 'Select model')),
+              ),
               trailing: Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant.withValues(alpha: 0.65)),
               onTap: () async {
-                final id = await pickModel(context, selected: _a.chatModelId, allowNone: true);
-                if (id == null) return;
-                _save(_a.copyWith(chatModelId: id.isEmpty ? null : id));
+                final id = await pickModel(
+                  context,
+                  selected: model?.model.id ?? fallbackModel?.model.id,
+                  allowNone: false,
+                );
+                if (id == null || id.isEmpty) return;
+                _save(_a.copyWith(chatModelId: id));
                 // An explicit assistant model wins over the last one picked in chat.
                 _store.update((s) => s.copyWith(lastChatModelId: null));
               },

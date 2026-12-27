@@ -125,6 +125,9 @@ func (s *Server) trackAgentEventFromEngine(sessionID, turnID, itemID, evType str
 	if v := str("task_summary"); v != "" {
 		rec.TaskSummary = v
 	}
+	if v := str("prompt"); v != "" {
+		rec.Prompt = v
+	}
 	if v := str("current_action"); v != "" {
 		rec.CurrentAction = v
 	}
@@ -156,17 +159,151 @@ func (s *Server) trackAgentEventFromEngine(sessionID, turnID, itemID, evType str
 	}
 }
 
-func (s *Server) listSessionAgents(sessionID string) (agents []protocol.AgentRecord, active, total int) {
+func (s *Server) reconstructAgentsFromStore(sessionID string) map[string]*protocol.AgentRecord {
+	rebuilt := make(map[string]*protocol.AgentRecord)
+	if s.store == nil {
+		return rebuilt
+	}
+	evs, err := s.store.ListEventsByTypePrefixes(sessionID, []string{"agent."})
+	if err != nil || len(evs) == 0 {
+		return rebuilt
+	}
+	for _, ev := range evs {
+		var p map[string]any
+		if err := json.Unmarshal(ev.Payload, &p); err != nil || p == nil {
+			continue
+		}
+		str := func(keys ...string) string {
+			for _, k := range keys {
+				if v, ok := p[k].(string); ok && v != "" {
+					return v
+				}
+			}
+			return ""
+		}
+		agentID := str("agent_id")
+		if agentID == "" {
+			agentID = ev.ItemID
+		}
+		if agentID == "" {
+			continue
+		}
+		rec := rebuilt[agentID]
+		if rec == nil {
+			rec = &protocol.AgentRecord{
+				AgentID:   agentID,
+				SessionID: sessionID,
+				Name:      "Sub-Agent",
+				Role:      "helper",
+				StartedAt: ev.TSMs,
+			}
+			rebuilt[agentID] = rec
+		}
+		if ev.TurnID != "" {
+			rec.TurnID = ev.TurnID
+		} else if v := str("turn_id"); v != "" {
+			rec.TurnID = v
+		}
+		if v := str("parent_agent_id"); v != "" {
+			rec.ParentAgentID = v
+		}
+		if v := str("name"); v != "" {
+			rec.Name = v
+		}
+		if v := str("role"); v != "" {
+			rec.Role = v
+		}
+		if v := str("status"); v != "" {
+			rec.Status = v
+		} else {
+			switch ev.Type {
+			case protocol.EventAgentSpawned:
+				rec.Status = "running"
+			case protocol.EventAgentCompleted:
+				rec.Status = "completed"
+			case protocol.EventAgentFailed:
+				rec.Status = "failed"
+			}
+		}
+		if v := str("model_ref"); v != "" {
+			rec.ModelRef = v
+		}
+		if v := str("reasoning_effort"); v != "" {
+			rec.ReasoningEffort = v
+		}
+		if v := str("task_summary"); v != "" {
+			rec.TaskSummary = v
+		}
+		if v := str("prompt"); v != "" {
+			rec.Prompt = v
+		}
+		if v := str("current_action"); v != "" {
+			rec.CurrentAction = v
+		}
+		if v := str("output_preview"); v != "" {
+			rec.OutputPreview = v
+		}
+		if tok := int64FromAny(p["tokens_used"]); tok > 0 {
+			rec.TokensUsed = tok
+		}
+		if st := int64FromAny(p["started_at"]); st > 0 {
+			rec.StartedAt = st
+		} else if rec.StartedAt == 0 {
+			rec.StartedAt = ev.TSMs
+		}
+		if ut := int64FromAny(p["updated_at"]); ut > 0 {
+			rec.UpdatedAt = ut
+		} else {
+			rec.UpdatedAt = ev.TSMs
+		}
+		if ct := int64FromAny(p["completed_at"]); ct > 0 {
+			rec.CompletedAt = ct
+		} else if !isActiveAgentStatus(rec.Status) && rec.CompletedAt == 0 {
+			rec.CompletedAt = ev.TSMs
+		}
+	}
+	return rebuilt
+}
+
+func (s *Server) ensureSessionAgentsLoaded(sessionID string) map[string]protocol.AgentRecord {
 	s.agentsMu.Lock()
 	m := s.agents[sessionID]
+	if len(m) > 0 {
+		snap := make(map[string]protocol.AgentRecord, len(m))
+		for k, v := range m {
+			snap[k] = *v
+		}
+		s.agentsMu.Unlock()
+		return snap
+	}
+	s.agentsMu.Unlock()
+
+	rebuilt := s.reconstructAgentsFromStore(sessionID)
+	if len(rebuilt) == 0 {
+		return map[string]protocol.AgentRecord{}
+	}
+
+	s.agentsMu.Lock()
+	if len(s.agents[sessionID]) == 0 {
+		s.agents[sessionID] = rebuilt
+	}
+	snap := make(map[string]protocol.AgentRecord, len(s.agents[sessionID]))
+	for k, v := range s.agents[sessionID] {
+		snap[k] = *v
+	}
+	s.agentsMu.Unlock()
+	return snap
+}
+
+func (s *Server) listSessionAgents(sessionID string) (agents []protocol.AgentRecord, active, total int) {
+	m := s.ensureSessionAgentsLoaded(sessionID)
 	agents = make([]protocol.AgentRecord, 0, len(m))
 	for _, a := range m {
-		agents = append(agents, *a)
+		agents = append(agents, a)
 		if isActiveAgentStatus(a.Status) {
 			active++
 		}
 	}
-	s.agentsMu.Unlock()
 
 	sort.Slice(agents, func(i, j int) bool {
 		if agents[i].StartedAt != agents[j].StartedAt {
@@ -197,13 +334,53 @@ func (s *Server) listAllAgents() []protocol.AgentRecord {
 
 func (s *Server) getAgent(sessionID, agentID string) (protocol.AgentRecord, bool) {
 	s.agentsMu.Lock()
-	defer s.agentsMu.Unlock()
 	if m := s.agents[sessionID]; m != nil {
 		if a, ok := m[agentID]; ok {
+			s.agentsMu.Unlock()
 			return *a, true
 		}
+		if len(m) > 0 {
+			s.agentsMu.Unlock()
+			return protocol.AgentRecord{}, false
+		}
 	}
-	return protocol.AgentRecord{}, false
+	s.agentsMu.Unlock()
+
+	loaded := s.ensureSessionAgentsLoaded(sessionID)
+	a, ok := loaded[agentID]
+	return a, ok
+}
+
+func formatScanOutput(scan engine.WorkspaceScan) string {
+	var b strings.Builder
+	b.WriteString(scan.Summary)
+	if len(scan.TopLevel) > 0 {
+		b.WriteString("\n\nTop-level entries:\n- ")
+		b.WriteString(strings.Join(scan.TopLevel, "\n- "))
+	}
+	if len(scan.DirtySamples) > 0 {
+		b.WriteString("\n\nDirty files:\n- ")
+		b.WriteString(strings.Join(scan.DirtySamples, "\n- "))
+	}
+	return truncateRunes(b.String(), 8000)
+}
+
+func formatVerifyOutput(v engine.WorkspaceVerification) string {
+	var b strings.Builder
+	b.WriteString(v.Summary)
+	if len(v.ChangedPaths) > 0 {
+		b.WriteString("\n\nChanged files:\n- ")
+		b.WriteString(strings.Join(v.ChangedPaths, "\n- "))
+	}
+	return truncateRunes(b.String(), 8000)
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "…"
 }
 
 func (s *Server) cancelKey(sessionID, agentID string) string {
@@ -212,6 +389,11 @@ func (s *Server) cancelKey(sessionID, agentID string) string {
 
 func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, turnID, prompt, workPath, modelRef, effort string) (string, engine.WorkspaceScan) {
 	now := time.Now().UnixMilli()
+	researchPrompt := "Scan workspace structure, stack markers, and git state"
+	if strings.TrimSpace(workPath) != "" {
+		researchPrompt = "Scan workspace structure, stack markers, and git state at " + workPath
+	}
+	verifierPrompt := "Inspect git status and diff on turn completion"
 	s.upsertAgent(protocol.AgentRecord{
 		AgentID:         "coordinator",
 		SessionID:       sess.SessionID,
@@ -222,6 +404,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     autoTitleFromPrompt(prompt),
+		Prompt:          prompt,
 		CurrentAction:   "Orchestrating parallel sub-agents",
 		StartedAt:       now,
 	}, protocol.EventAgentSpawned)
@@ -238,6 +421,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     "Scan workspace structure and git state",
+		Prompt:          researchPrompt,
 		CurrentAction:   "Scanning repository files",
 		StartedAt:       now,
 	}, protocol.EventAgentSpawned)
@@ -279,6 +463,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 				ModelRef:        modelRef,
 				ReasoningEffort: effort,
 				TaskSummary:     "Scan workspace structure and git state",
+				Prompt:          researchPrompt,
 				CurrentAction:   "Workspace scan cancelled",
 				StartedAt:       now,
 			}, protocol.EventAgentFailed)
@@ -294,8 +479,9 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 				ModelRef:        modelRef,
 				ReasoningEffort: effort,
 				TaskSummary:     "Scan workspace structure and git state",
+				Prompt:          researchPrompt,
 				CurrentAction:   "Workspace scan completed",
-				OutputPreview:   scan.Summary,
+				OutputPreview:   formatScanOutput(scan),
 				StartedAt:       now,
 			}, protocol.EventAgentCompleted)
 		}
@@ -312,6 +498,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 			ModelRef:        modelRef,
 			ReasoningEffort: effort,
 			TaskSummary:     "Scan workspace structure and git state",
+			Prompt:          researchPrompt,
 			CurrentAction:   "Finalizing background scan",
 			StartedAt:       now,
 		}, protocol.EventAgentUpdated)
@@ -329,6 +516,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 					ModelRef:        modelRef,
 					ReasoningEffort: effort,
 					TaskSummary:     "Scan workspace structure and git state",
+					Prompt:          researchPrompt,
 					CurrentAction:   "Workspace scan cancelled",
 					StartedAt:       now,
 				}, protocol.EventAgentFailed)
@@ -345,8 +533,9 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 				ModelRef:        modelRef,
 				ReasoningEffort: effort,
 				TaskSummary:     "Scan workspace structure and git state",
+				Prompt:          researchPrompt,
 				CurrentAction:   "Workspace scan completed",
-				OutputPreview:   res.scan.Summary,
+				OutputPreview:   formatScanOutput(res.scan),
 				StartedAt:       now,
 			}, protocol.EventAgentCompleted)
 		}()
@@ -363,6 +552,7 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     "Draft structured execution plan",
+		Prompt:          prompt,
 		CurrentAction:   "Synthesizing plan from scan",
 		StartedAt:       now,
 	}, protocol.EventAgentSpawned)
@@ -379,11 +569,13 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     "Draft structured execution plan",
+		Prompt:          prompt,
 		CurrentAction:   "Plan ready",
-		OutputPreview:   plan,
+		OutputPreview:   truncateRunes(plan, 8000),
 		StartedAt:       now,
 	}, protocol.EventAgentCompleted)
 
+	coderCtx := engine.BuildCoderContext(prompt, scan, plan)
 	s.upsertAgent(protocol.AgentRecord{
 		AgentID:         "coder",
 		SessionID:       sess.SessionID,
@@ -395,7 +587,9 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     autoTitleFromPrompt(prompt),
+		Prompt:          prompt,
 		CurrentAction:   "Executing primary worker turn",
+		OutputPreview:   truncateRunes(coderCtx, 8000),
 		StartedAt:       now,
 	}, protocol.EventAgentSpawned)
 
@@ -410,11 +604,12 @@ func (s *Server) startUltraAgents(ctx context.Context, sess *protocol.Session, t
 		ModelRef:        modelRef,
 		ReasoningEffort: effort,
 		TaskSummary:     "Inspect git diff and status on turn completion",
+		Prompt:          verifierPrompt,
 		CurrentAction:   "Waiting for coder turn completion",
 		StartedAt:       now,
 	}, protocol.EventAgentSpawned)
 
-	return engine.BuildCoderContext(prompt, scan, plan), scan
+	return coderCtx, scan
 }
 
 func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errMsg string) {
@@ -426,10 +621,16 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 			if succeeded {
 				existing.Status = "completed"
 				existing.CurrentAction = "Turn completed"
+				if existing.OutputPreview == "" {
+					existing.OutputPreview = "Turn completed."
+				}
 				s.upsertAgent(existing, protocol.EventAgentCompleted)
 			} else {
 				existing.Status = "failed"
 				existing.CurrentAction = firstNonEmpty(errMsg, "Turn failed")
+				if errMsg != "" {
+					existing.OutputPreview = truncateRunes(errMsg, 8000)
+				}
 				s.upsertAgent(existing, protocol.EventAgentFailed)
 			}
 		}
@@ -440,10 +641,16 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 		if succeeded {
 			coder.Status = "completed"
 			coder.CurrentAction = "Code turn completed"
+			if coder.OutputPreview == "" {
+				coder.OutputPreview = "Code turn completed."
+			}
 			s.upsertAgent(coder, protocol.EventAgentCompleted)
 		} else {
 			coder.Status = "failed"
 			coder.CurrentAction = firstNonEmpty(errMsg, "Code turn failed")
+			if errMsg != "" {
+				coder.OutputPreview = truncateRunes(errMsg, 8000)
+			}
 			s.upsertAgent(coder, protocol.EventAgentFailed)
 		}
 	}
@@ -452,11 +659,13 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 		if ver, ok := s.getAgent(sessionID, "verifier"); ok && isActiveAgentStatus(ver.Status) {
 			ver.Status = "cancelled"
 			ver.CurrentAction = "Skipped due to turn failure"
+			ver.OutputPreview = firstNonEmpty(errMsg, "Skipped due to turn failure")
 			s.upsertAgent(ver, protocol.EventAgentFailed)
 		}
 		if coord, ok := s.getAgent(sessionID, "coordinator"); ok {
 			coord.Status = "failed"
 			coord.CurrentAction = firstNonEmpty(errMsg, "Orchestration stopped")
+			coord.OutputPreview = truncateRunes(firstNonEmpty(errMsg, "Orchestration stopped"), 8000)
 			s.upsertAgent(coord, protocol.EventAgentFailed)
 		}
 		return
@@ -491,6 +700,7 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 			s.agentsMu.Unlock()
 		}()
 		report := engine.VerifyWorkspaceChanges(vCtx, workPath)
+		verifyOut := formatVerifyOutput(report)
 		cancelled := vCtx.Err() != nil
 		if ver, ok := s.getAgent(sessionID, "verifier"); ok {
 			if cancelled {
@@ -500,7 +710,7 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 			} else {
 				ver.Status = "completed"
 				ver.CurrentAction = "Verification finished"
-				ver.OutputPreview = report.Summary
+				ver.OutputPreview = verifyOut
 				s.upsertAgent(ver, protocol.EventAgentCompleted)
 			}
 		}
@@ -512,7 +722,7 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 			} else {
 				coord.Status = "completed"
 				coord.CurrentAction = "All Ultra sub-agents finished"
-				coord.OutputPreview = report.Summary
+				coord.OutputPreview = verifyOut
 				s.upsertAgent(coord, protocol.EventAgentCompleted)
 			}
 		}
@@ -558,6 +768,7 @@ func (s *Server) spawnHelperAgent(sessionID, name, role, prompt, modelRef, reaso
 		ModelRef:        modelRef,
 		ReasoningEffort: reasoningEffort,
 		TaskSummary:     autoTitleFromPrompt(prompt),
+		Prompt:          prompt,
 		CurrentAction:   "Starting helper task",
 		StartedAt:       time.Now().UnixMilli(),
 	}
@@ -587,16 +798,16 @@ func (s *Server) spawnHelperAgent(sessionID, name, role, prompt, modelRef, reaso
 		switch role {
 		case "researcher":
 			scan := engine.ScanWorkspace(ctx, workPath)
-			out = scan.Summary
+			out = formatScanOutput(scan)
 		case "planner":
 			scan := engine.ScanWorkspace(ctx, workPath)
-			out = engine.BuildUltraPlan(prompt, scan)
+			out = truncateRunes(engine.BuildUltraPlan(prompt, scan), 8000)
 		case "verifier":
 			v := engine.VerifyWorkspaceChanges(ctx, workPath)
-			out = v.Summary
+			out = formatVerifyOutput(v)
 		default:
 			scan := engine.ScanWorkspace(ctx, workPath)
-			out = fmt.Sprintf("Helper [%s] scoped task: %s (%s)", role, autoTitleFromPrompt(prompt), scan.Summary)
+			out = truncateRunes(fmt.Sprintf("Helper [%s] scoped task:\nPrompt: %s\n\nWorkspace: %s", role, prompt, formatScanOutput(scan)), 8000)
 		}
 		if ctx.Err() != nil {
 			rec.Status = "cancelled"
@@ -662,6 +873,48 @@ func (s *Server) handleGetSessionAgent(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agent": rec})
+}
+
+func (s *Server) handleGetSessionAgentEvents(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	aid := r.PathValue("aid")
+	if _, err := s.store.GetSession(sid); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if s.hub != nil {
+		s.hub.FlushSession(sid)
+	}
+	rec, ok := s.getAgent(sid, aid)
+	if !ok {
+		writeError(w, http.StatusNotFound, "agent not found")
+		return
+	}
+	evs, err := s.store.ListEventsByTypePrefixes(sid, []string{"agent.", "reasoning.", "tool.", "message."})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	isPrimary := aid == "coder" || aid == "agent_main"
+	filtered := []protocol.EventEnvelope{}
+	for _, ev := range evs {
+		var meta struct {
+			AgentID string `json:"agent_id"`
+		}
+		_ = json.Unmarshal(ev.Payload, &meta)
+		if ev.ItemID == aid || meta.AgentID == aid {
+			filtered = append(filtered, ev)
+			continue
+		}
+		if isPrimary && rec.TurnID != "" && ev.TurnID == rec.TurnID &&
+			(strings.HasPrefix(ev.Type, "reasoning.") || strings.HasPrefix(ev.Type, "tool.") || strings.HasPrefix(ev.Type, "message.")) {
+			filtered = append(filtered, ev)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agent":  rec,
+		"events": filtered,
+	})
 }
 
 func (s *Server) handleSpawnSessionAgent(w http.ResponseWriter, r *http.Request, _ *auth.Device) {

@@ -401,6 +401,44 @@ jobs:
             rm -rf "$stage"
             mkdir -p "${stage}/bin" "${stage}/templates" "${stage}/pricing" "${stage}/schemas"
 
+            codex_url="$(jq -r --arg p "$plat" '.platforms[$p].url' server/codex-pins.json)"
+            codex_sha="$(jq -r --arg p "$plat" '.platforms[$p].sha256' server/codex-pins.json)"
+            codex_bin="$(jq -r --arg p "$plat" '.platforms[$p].binary_name' server/codex-pins.json)"
+            codex_tgz="workpack-tmp/codex-${plat}.tar.gz"
+            codex_ext="workpack-tmp/codex-extract-${plat}"
+            rm -rf "$codex_ext"
+            mkdir -p "$codex_ext"
+
+            echo "Downloading pinned Codex package (${CODEX_VERSION}) for ${plat}..."
+            curl -fSL --retry 3 "$codex_url" -o "$codex_tgz"
+            echo "${codex_sha}  ${codex_tgz}" | sha256sum -c -
+            tar -xzf "$codex_tgz" -C "$codex_ext"
+            if [[ -f "${codex_ext}/bin/codex" ]]; then
+              cp -a "${codex_ext}/." "${stage}/"
+              for dir in "${stage}/bin" "${stage}/codex-resources" "${stage}/codex-path"; do
+                if [[ -d "$dir" ]]; then
+                  find "$dir" -maxdepth 1 -type f -exec chmod +x {} +
+                fi
+              done
+              if [[ ! -x "${stage}/bin/codex" ]]; then
+                echo "::error::Bundled bin/codex missing or not executable for ${plat}"
+                exit 1
+              fi
+              if [[ ! -x "${stage}/bin/codex-code-mode-host" ]]; then
+                echo "::error::Bundled bin/codex-code-mode-host missing or not executable for ${plat}"
+                exit 1
+              fi
+            else
+              if [[ -f "${codex_ext}/${codex_bin}" ]]; then
+                cp "${codex_ext}/${codex_bin}" "${stage}/bin/codex"
+              else
+                found_bin="$(find "$codex_ext" -type f -name 'codex*' | head -n1)"
+                [[ -n "$found_bin" ]] || { echo "::error::Codex binary not found in archive for ${plat}"; exit 1; }
+                cp "$found_bin" "${stage}/bin/codex"
+              fi
+              chmod +x "${stage}/bin/codex"
+            fi
+
             echo "Building Go binaries for ${plat} (${os}/${arch})..."
             (
               cd server
@@ -414,27 +452,7 @@ jobs:
                   -o "../${stage}/bin/${bin}" "./cmd/${bin}"
               done
             )
-
-            codex_url="$(jq -r --arg p "$plat" '.platforms[$p].url' server/codex-pins.json)"
-            codex_sha="$(jq -r --arg p "$plat" '.platforms[$p].sha256' server/codex-pins.json)"
-            codex_bin="$(jq -r --arg p "$plat" '.platforms[$p].binary_name' server/codex-pins.json)"
-            codex_tgz="workpack-tmp/codex-${plat}.tar.gz"
-            codex_ext="workpack-tmp/codex-extract-${plat}"
-            rm -rf "$codex_ext"
-            mkdir -p "$codex_ext"
-
-            echo "Downloading pinned Codex CLI (${CODEX_VERSION}) for ${plat}..."
-            curl -fSL --retry 3 "$codex_url" -o "$codex_tgz"
-            echo "${codex_sha}  ${codex_tgz}" | sha256sum -c -
-            tar -xzf "$codex_tgz" -C "$codex_ext"
-            if [[ -f "${codex_ext}/${codex_bin}" ]]; then
-              cp "${codex_ext}/${codex_bin}" "${stage}/bin/codex"
-            else
-              found_bin="$(find "$codex_ext" -type f -name 'codex*' | head -n1)"
-              [[ -n "$found_bin" ]] || { echo "::error::Codex binary not found in archive for ${plat}"; exit 1; }
-              cp "$found_bin" "${stage}/bin/codex"
-            fi
-            chmod +x "${stage}/bin/"*
+            chmod +x "${stage}/bin/mewhubd" "${stage}/bin/mewhubctl" "${stage}/bin/mewhub-watchdog"
 
             cp -R server/templates/. "${stage}/templates/"
             cp -R server/pricing/. "${stage}/pricing/"

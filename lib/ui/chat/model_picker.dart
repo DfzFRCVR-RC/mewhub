@@ -26,17 +26,16 @@ Future<String?> pickModel(
       initialChildSize: 0.72,
       maxChildSize: 0.95,
       minChildSize: 0.4,
-      builder: (ctx, scroll) => _ModelPicker(scroll: scroll, selected: selected, type: type, allowNone: allowNone),
+      builder: (ctx, scroll) => _ModelPicker(scroll: scroll, selected: selected, type: type),
     ),
   );
 }
 
 class _ModelPicker extends StatefulWidget {
-  const _ModelPicker({required this.scroll, this.selected, required this.type, required this.allowNone});
+  const _ModelPicker({required this.scroll, this.selected, required this.type});
   final ScrollController scroll;
   final String? selected;
   final ModelType type;
-  final bool allowNone;
 
   @override
   State<_ModelPicker> createState() => _ModelPickerState();
@@ -71,22 +70,6 @@ class _ModelPickerState extends State<_ModelPicker> {
 
     final items = <Widget>[];
     var i = 0;
-    if (widget.allowNone) {
-      items.add(
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          child: ListTile(
-            leading: const Icon(Icons.block_rounded),
-            title: Text(t('跟随默认', 'Use default')),
-            selected: widget.selected == null,
-            onTap: () {
-              FocusManager.instance.primaryFocus?.unfocus();
-              Navigator.pop(context, '');
-            },
-          ),
-        ),
-      );
-    }
     if (favs.isNotEmpty) {
       items.add(_header(context, t('收藏', 'Favorites'), Icons.star_rounded));
       for (final e in favs) {
@@ -127,7 +110,7 @@ class _ModelPickerState extends State<_ModelPicker> {
           ),
         ),
         Expanded(
-          child: all.isEmpty && !widget.allowNone
+          child: all.isEmpty
               ? EmptyState(
                   icon: Icons.hub_outlined,
                   title: t('还没有可用的模型', 'No models yet'),

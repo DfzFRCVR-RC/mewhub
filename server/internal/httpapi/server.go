@@ -126,7 +126,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.2.0"
+		opts.PackVersion = "2.3.0"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -206,6 +206,7 @@ func NewServer(opts Options) *Server {
 		})
 	}
 	s.registerRoutes()
+	s.normalizeLegacySessionWorkspaces()
 	return s
 }
 
@@ -218,7 +219,14 @@ func (s *Server) HasActiveTurns() bool {
 
 // Handler returns the root http.Handler.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	dotDownload := s.requireAuth(s.handleWorkspaceFileDownload)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/workspaces/./download" {
+			dotDownload(w, r)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
 }
 
 // Shutdown cleanly closes all running engine workers, stops metrics collection, and flushes the Hub.
@@ -236,7 +244,7 @@ func (s *Server) Drain(ctx context.Context) error {
 
 	sessions, _ := s.store.ListSessions(false)
 	for _, sess := range sessions {
-		if sess.State == protocol.SessionStateRunning || sess.State == protocol.SessionStateWaitingApproval {
+		if sess.State == protocol.SessionStateRunning || sess.State == protocol.SessionStateWaitingApproval || sess.State == protocol.SessionStateWaitingInput {
 			_ = s.store.UpdateSessionState(sess.SessionID, protocol.SessionStateDraining, "")
 			_, _ = s.hub.Publish(sess.SessionID, "", "", protocol.EventSessionStateChanged, map[string]any{
 				"state":  protocol.SessionStateDraining,
@@ -319,6 +327,13 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 	wsCopy := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
 	s.cfgMu.Unlock()
 
+	enrichCtx, enrichCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	enrichedWS := make([]workspaceResponse, 0, len(wsCopy))
+	for _, ws := range wsCopy {
+		enrichedWS = append(enrichedWS, enrichWorkspace(enrichCtx, ws))
+	}
+	enrichCancel()
+
 	return map[string]any{
 		"node_id":                 s.cfg.NodeID,
 		"node_name":               s.cfg.NodeName,
@@ -334,7 +349,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		"low_memory_mode":         s.cfg.LowMemoryMode,
 		"default_approval_policy": s.cfg.DefaultApprovalPolicy,
 		"engines":                 s.engines.ListCapabilities(),
-		"workspaces":              wsCopy,
+		"workspaces":              enrichedWS,
 		"draining":                s.draining.Load(),
 		"features": []string{
 			"e2ee_sync_v1",
@@ -352,6 +367,10 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 			"storage_mgmt_v1",
 			"codex_slash_v1",
 			"auto_update_v1",
+			"file_download_v1",
+			"cloud_read_state_v1",
+			"agent_transcript_v1",
+			"codex_full_parity_v1",
 		},
 	}
 }
@@ -375,6 +394,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/storage/overview", s.requireAuth(s.handleStorageOverview))
 	s.mux.HandleFunc("GET /api/v1/storage/scratch", s.requireAuth(s.handleListScratch))
 	s.mux.HandleFunc("GET /api/v1/storage/scratch/file", s.requireAuth(s.handleReadScratchFile))
+	s.mux.HandleFunc("GET /api/v1/storage/scratch/download", s.requireAuth(s.handleScratchFileDownload))
 	s.mux.HandleFunc("DELETE /api/v1/storage/scratch", s.requireAuth(s.handleDeleteScratch))
 	s.mux.HandleFunc("POST /api/v1/storage/workspaces/{wid}/clean", s.requireAuth(s.handleCleanWorkspace))
 	s.mux.HandleFunc("POST /api/v1/storage/prune", s.requireAuth(s.handleStoragePrune))
@@ -392,17 +412,28 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}", s.requireAuth(s.handleGetSession))
 	s.mux.HandleFunc("PATCH /api/v1/sessions/{sid}", s.requireAuth(s.handleUpdateSession))
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{sid}", s.requireAuth(s.handleArchiveSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/read", s.requireAuth(s.handleMarkSessionRead))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/unarchive", s.requireAuth(s.handleUnarchiveSession))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/events", s.requireAuth(s.handleSessionEvents))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/agents", s.requireAuth(s.handleListSessionAgents))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/agents/{aid}", s.requireAuth(s.handleGetSessionAgent))
+	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/agents/{aid}/events", s.requireAuth(s.handleGetSessionAgentEvents))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/agents", s.requireAuth(s.handleSpawnSessionAgent))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/agents/{aid}/cancel", s.requireAuth(s.handleCancelSessionAgent))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/attachments", s.requireAuth(s.handleUploadSessionAttachment))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/turns", s.requireAuth(s.handleStartTurnREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/steer", s.requireAuth(s.handleSteerREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/interrupt", s.requireAuth(s.handleInterruptREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/fork", s.requireAuth(s.handleForkREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/compact", s.requireAuth(s.handleCompactSession))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/review", s.requireAuth(s.handleReviewSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/revert", s.requireAuth(s.handleRevertSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/shell", s.requireAuth(s.handleSessionShell))
+	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/mcp", s.requireAuth(s.handleSessionMCPStatus))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/mcp/reload", s.requireAuth(s.handleSessionMCPReload))
+	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/terminals", s.requireAuth(s.handleListBackgroundTerminals))
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{sid}/terminals/{pid}", s.requireAuth(s.handleTerminateBackgroundTerminal))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/terminals/clean", s.requireAuth(s.handleCleanBackgroundTerminals))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/kill", s.requireAuth(s.handleKillSessionREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/budget/topup", s.requireAuth(s.handleBudgetTopUp))
 	s.mux.HandleFunc("POST /api/v1/approvals/{aid}/respond", s.requireAuth(s.handleApprovalRespondREST))
@@ -425,15 +456,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sync/conflicts/{entity_id}/resolve", s.requireAuth(s.handleResolveConflict))
 
 	// Workspaces, Files, Git, GitHub PRs, Previews.
+	s.mux.HandleFunc("GET /api/v1/fs/dirs", s.requireAuth(s.handleListRemoteDirs))
 	s.mux.HandleFunc("GET /api/v1/workspaces", s.requireAuth(s.handleListWorkspaces))
 	s.mux.HandleFunc("POST /api/v1/workspaces", s.requireAuth(s.handleAddWorkspace))
+	s.mux.HandleFunc("POST /api/v1/workspaces/adopt", s.requireAuth(s.handleAdoptWorkspace))
+	s.mux.HandleFunc("POST /api/v1/workspaces/purge-orphan", s.requireAuth(s.handlePurgeOrphanWorkspace))
 	s.mux.HandleFunc("PATCH /api/v1/workspaces/{wid}", s.requireAuth(s.handleUpdateWorkspace))
 	s.mux.HandleFunc("PUT /api/v1/workspaces/{wid}", s.requireAuth(s.handleUpdateWorkspace))
 	s.mux.HandleFunc("DELETE /api/v1/workspaces/{wid}", s.requireAuth(s.handleDeleteWorkspace))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/tree", s.requireAuth(s.handleWorkspaceTree))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/file", s.requireAuth(s.handleWorkspaceFileRead))
+	s.mux.HandleFunc("GET /api/v1/workspaces/download", s.requireAuth(s.handleWorkspaceFileDownload))
+	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/download", s.requireAuth(s.handleWorkspaceFileDownload))
 	s.mux.HandleFunc("PUT /api/v1/workspaces/{wid}/file", s.requireAuth(s.handleWorkspaceFileWrite))
 	s.mux.HandleFunc("POST /api/v1/workspaces/{wid}/uploads", s.requireAuth(s.handleWorkspaceUpload))
+	s.mux.HandleFunc("POST /api/v1/workspaces/{wid}/git/init", s.requireAuth(s.handleWorkspaceGitInit))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/git/status", s.requireAuth(s.handleWorkspaceGitStatus))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/git/diff", s.requireAuth(s.handleWorkspaceGitDiff))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/git/log", s.requireAuth(s.handleWorkspaceGitLog))
@@ -519,6 +556,7 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			ReasoningEffort *string `json:"reasoning_effort"`
 			ExecutionTier   *string `json:"execution_tier"`
 			Pinned          *bool   `json:"pinned"`
+			Archived        *bool   `json:"archived"`
 		}
 		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
 			return nil, errors.New("session_id is required")
@@ -530,6 +568,7 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			ReasoningEffort: p.ReasoningEffort,
 			ExecutionTier:   p.ExecutionTier,
 			Pinned:          p.Pinned,
+			Archived:        p.Archived,
 		})
 
 	case "session.archive":
@@ -565,6 +604,7 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			Text            string   `json:"text"`
 			Prompt          string   `json:"prompt"`
 			Images          []string `json:"images"`
+			Attachments     []string `json:"attachments"`
 			ModelID         string   `json:"model_id"`
 			ModelRef        string   `json:"model_ref"`
 			ReasoningEffort string   `json:"reasoning_effort"`
@@ -587,7 +627,8 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 		if clientMsgID == "" {
 			clientMsgID = p.ClientMsgID
 		}
-		return s.startTurnWithTier(ctx, p.SessionID, prompt, p.Images, modelRef, p.ReasoningEffort, p.ExecutionTier, p.ApprovalPolicy, clientMsgID)
+		images := mergeUniqueStrings(p.Images, p.Attachments)
+		return s.startTurnWithTier(ctx, p.SessionID, prompt, images, modelRef, p.ReasoningEffort, p.ExecutionTier, p.ApprovalPolicy, clientMsgID)
 
 	case "turn.steer":
 		var p struct {
@@ -670,15 +711,16 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 
 	case "approval.respond":
 		var p struct {
-			ApprovalID string `json:"approval_id"`
-			SessionID  string `json:"session_id"`
-			Decision   string `json:"decision"`
-			SteerText  string `json:"steer_text"`
+			ApprovalID string              `json:"approval_id"`
+			SessionID  string              `json:"session_id"`
+			Decision   string              `json:"decision"`
+			SteerText  string              `json:"steer_text"`
+			Answers    map[string][]string `json:"answers"`
 		}
 		if err := json.Unmarshal(frame.Params, &p); err != nil || p.ApprovalID == "" {
 			return nil, errors.New("approval_id is required")
 		}
-		return map[string]any{"ok": true}, s.respondApproval(ctx, p.ApprovalID, p.SessionID, p.Decision, p.SteerText, deviceID)
+		return map[string]any{"ok": true}, s.respondApprovalWithAnswers(ctx, p.ApprovalID, p.SessionID, p.Decision, p.SteerText, deviceID, p.Answers)
 
 	case "control.kill_switch":
 		var p struct {
@@ -711,11 +753,58 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			SessionID    string `json:"session_id"`
 			Instructions string `json:"instructions"`
 			BaseBranch   string `json:"base_branch"`
+			CommitSHA    string `json:"commit_sha"`
 		}
 		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
 			return nil, errors.New("session_id is required")
 		}
-		return s.reviewSession(ctx, p.SessionID, p.Instructions, p.BaseBranch)
+		return s.reviewSessionWithTarget(ctx, p.SessionID, p.Instructions, p.BaseBranch, p.CommitSHA)
+
+	case "session.revert":
+		var p struct {
+			SessionID    string `json:"session_id"`
+			BeforeTurnID string `json:"before_turn_id"`
+			RevertFiles  bool   `json:"revert_files"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		return s.revertSession(ctx, p.SessionID, p.BeforeTurnID, p.RevertFiles)
+
+	case "session.shell":
+		var p struct {
+			SessionID string `json:"session_id"`
+			Command   string `json:"command"`
+			TimeoutMs int64  `json:"timeout_ms"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		return s.runSessionShell(ctx, p.SessionID, p.Command, p.TimeoutMs)
+
+	case "terminal.input":
+		var p struct {
+			SessionID string `json:"session_id"`
+			Data      string `json:"data"`
+			Input     string `json:"input"`
+			Command   string `json:"command"`
+			Text      string `json:"text"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		cmd := firstNonEmpty(p.Data, p.Input, p.Command, p.Text)
+		cmd = strings.TrimRight(cmd, "\r\n")
+		if strings.TrimSpace(cmd) == "" {
+			return map[string]any{"ok": true}, nil
+		}
+		if _, err := s.runSessionShell(ctx, p.SessionID, cmd, 60000); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true}, nil
+
+	case "terminal.resize":
+		return map[string]any{"ok": true}, nil
 
 	default:
 		return nil, fmt.Errorf("unknown rpc method: %s", frame.Method)
@@ -756,19 +845,32 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	} else if rawEffortExplicit && isStandardEffortLevel(reasoningEffort) && !tierExplicitUltra {
 		executionTier = "standard"
 	}
+	isScratch := ws.ID == NoProjectWorkspaceID
+	sessWorkspaceName := ws.Name
+	sessWorkspacePath := ws.Path
+	if isScratch {
+		sessWorkspaceName = ""
+		sessWorkspacePath = ""
+	}
 	if title == "" {
-		title = "Work session in " + ws.Name
+		if isScratch {
+			title = "Scratch session"
+		} else {
+			title = "Work session in " + ws.Name
+		}
 	}
 
 	var branch string
-	if st, stErr := workspace.GitStatus(context.Background(), ws.Path); stErr == nil && st.IsGitRepo {
-		branch = st.Branch
+	if !isScratch {
+		if st, stErr := workspace.GitStatus(context.Background(), ws.Path); stErr == nil && st.IsGitRepo {
+			branch = st.Branch
+		}
 	}
 
 	sess, err := s.store.CreateSession(protocol.Session{
 		WorkspaceID:     ws.ID,
-		WorkspaceName:   ws.Name,
-		WorkspacePath:   ws.Path,
+		WorkspaceName:   sessWorkspaceName,
+		WorkspacePath:   sessWorkspacePath,
 		GitBranch:       branch,
 		Title:           title,
 		EngineID:        engineID,
@@ -829,9 +931,15 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 	if err != nil {
 		return nil, err
 	}
-	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionUpdated, map[string]any{
-		"session": updated,
-	})
+	if opts.Archived != nil && *opts.Archived {
+		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
+			"session_id": sessionID,
+		})
+	} else {
+		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionUpdated, map[string]any{
+			"session": updated,
+		})
+	}
 	return updated, nil
 }
 
@@ -1110,6 +1218,7 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 	}
 
 	_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
+	_, _ = s.store.MarkSessionRead(sessionID, 0)
 	if prev := previewSnippet(prompt); prev != "" {
 		_ = s.store.UpdateSessionLastPreview(sessionID, prev)
 	}
@@ -1147,6 +1256,7 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 			ModelRef:        resolvedRef,
 			ReasoningEffort: effectiveEffort,
 			TaskSummary:     autoTitleFromPrompt(prompt),
+			Prompt:          prompt,
 			CurrentAction:   "Running turn",
 			StartedAt:       time.Now().UnixMilli(),
 		}, protocol.EventAgentSpawned)
@@ -1359,38 +1469,60 @@ func (s *Server) compactSession(ctx context.Context, sessionID string) (map[stri
 }
 
 func (s *Server) reviewSession(ctx context.Context, sessionID, instructions, baseBranch string) (map[string]any, error) {
+	return s.reviewSessionWithTarget(ctx, sessionID, instructions, baseBranch, "")
+}
+
+func (s *Server) reviewSessionWithTarget(ctx context.Context, sessionID, instructions, baseBranch, commitSHA string) (map[string]any, error) {
 	if _, err := s.store.GetSession(sessionID); err != nil {
 		return nil, err
 	}
 	instructions = strings.TrimSpace(instructions)
 	baseBranch = strings.TrimSpace(baseBranch)
+	commitSHA = strings.TrimSpace(commitSHA)
 
 	s.workMu.Lock()
 	w := s.workers[sessionID]
 	s.workMu.Unlock()
 
-	if rw, ok := w.(engine.ReviewableWorker); ok {
-		if turnID, err := rw.StartReview(ctx, instructions, baseBranch); err == nil {
-			s.workMu.Lock()
-			s.activeTurns[sessionID] = turnID
-			s.workMu.Unlock()
-			_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
-			_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventSessionStateChanged, map[string]any{
-				"state":   protocol.SessionStateRunning,
-				"turn_id": turnID,
-				"mode":    "review",
-			})
-			s.publishSessionUpdated(sessionID)
-			return map[string]any{
-				"ok":      true,
-				"mode":    "native",
-				"turn_id": turnID,
-			}, nil
+	var (
+		nativeTurnID string
+		nativeOK     bool
+	)
+	if rtw, ok := w.(engine.ReviewTargetWorker); ok {
+		if turnID, err := rtw.StartReviewWithTarget(ctx, instructions, baseBranch, commitSHA); err == nil {
+			nativeTurnID = turnID
+			nativeOK = true
 		}
+	} else if commitSHA == "" {
+		if rw, ok := w.(engine.ReviewableWorker); ok {
+			if turnID, err := rw.StartReview(ctx, instructions, baseBranch); err == nil {
+				nativeTurnID = turnID
+				nativeOK = true
+			}
+		}
+	}
+	if nativeOK {
+		s.workMu.Lock()
+		s.activeTurns[sessionID] = nativeTurnID
+		s.workMu.Unlock()
+		_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
+		_, _ = s.hub.Publish(sessionID, nativeTurnID, "", protocol.EventSessionStateChanged, map[string]any{
+			"state":   protocol.SessionStateRunning,
+			"turn_id": nativeTurnID,
+			"mode":    "review",
+		})
+		s.publishSessionUpdated(sessionID)
+		return map[string]any{
+			"ok":      true,
+			"mode":    "native",
+			"turn_id": nativeTurnID,
+		}, nil
 	}
 
 	var prompt strings.Builder
-	if baseBranch != "" {
+	if commitSHA != "" {
+		fmt.Fprintf(&prompt, "Perform a focused code review of commit `%s` (`git show %s`).", commitSHA, commitSHA)
+	} else if baseBranch != "" {
 		fmt.Fprintf(&prompt, "Perform a focused code review comparing the current working tree and commits against base branch `%s` (`git diff %s...HEAD` and `git status`).", baseBranch, baseBranch)
 	} else {
 		prompt.WriteString("Perform a focused code review of the current uncommitted working tree changes (`git status` and `git diff`).")
@@ -1412,6 +1544,10 @@ func (s *Server) reviewSession(ctx context.Context, sessionID, instructions, bas
 }
 
 func (s *Server) respondApproval(ctx context.Context, approvalID, sessionID, decision, steerText, deviceID string) error {
+	return s.respondApprovalWithAnswers(ctx, approvalID, sessionID, decision, steerText, deviceID, nil)
+}
+
+func (s *Server) respondApprovalWithAnswers(ctx context.Context, approvalID, sessionID, decision, steerText, deviceID string, answers map[string][]string) error {
 	s.workMu.Lock()
 	if sessionID == "" {
 		sessionID = s.approvalMap[approvalID]
@@ -1421,7 +1557,13 @@ func (s *Server) respondApproval(ctx context.Context, approvalID, sessionID, dec
 	if !ok {
 		return fmt.Errorf("no active worker owning approval %s", approvalID)
 	}
-	if err := w.ResolveApproval(ctx, approvalID, decision, steerText); err != nil {
+	var err error
+	if iw, ok := w.(engine.InteractiveApprovalWorker); ok {
+		err = iw.ResolveApprovalWithAnswers(ctx, approvalID, decision, steerText, answers)
+	} else {
+		err = w.ResolveApproval(ctx, approvalID, decision, steerText)
+	}
+	if err != nil {
 		return err
 	}
 	_ = s.store.ResolveApproval(approvalID, "resolved", decision, deviceID)
@@ -1451,9 +1593,13 @@ func (s *Server) handleEngineApprovalRequest(req engine.ApprovalNotice) {
 		Status:      "pending",
 		ExpiresAt:   req.ExpiresAt,
 	})
-	_ = s.store.UpdateSessionState(req.SessionID, protocol.SessionStateWaitingApproval, "")
+	nextState := protocol.SessionStateWaitingApproval
+	if req.Kind == "user_input" {
+		nextState = protocol.SessionStateWaitingInput
+	}
+	_ = s.store.UpdateSessionState(req.SessionID, nextState, "")
 	_, _ = s.hub.Publish(req.SessionID, req.TurnID, "", protocol.EventSessionStateChanged, map[string]any{
-		"state":       protocol.SessionStateWaitingApproval,
+		"state":       nextState,
 		"approval_id": req.ApprovalID,
 	})
 	s.publishSessionUpdated(req.SessionID)
@@ -1545,10 +1691,17 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 
 	case protocol.EventApprovalRequested:
 		risk, _ := ev.Payload["risk_level"].(string)
+		kind, _ := ev.Payload["kind"].(string)
+		title := fmt.Sprintf("[%s] Approval Required (%s)", s.cfg.NodeName, risk)
+		body := "A remote agent command requires your confirmation in MewHub."
+		if kind == "user_input" {
+			title = fmt.Sprintf("[%s] Input Required", s.cfg.NodeName)
+			body = "A remote agent requested your input in MewHub."
+		}
 		s.notifier.ScheduleIfUnacked(sessionID, env.Seq, notify.Notification{
 			Event: protocol.EventApprovalRequested,
-			Title: fmt.Sprintf("[%s] Approval Required (%s)", s.cfg.NodeName, risk),
-			Body:  "A remote agent command requires your confirmation in MewHub.",
+			Title: title,
+			Body:  body,
 		})
 
 	case protocol.EventToolCompleted:
@@ -1589,6 +1742,9 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 		}
 		s.finishTurnAgents(sessionID, ev.TurnID, succeeded, errMsg)
 		_ = s.store.UpdateSessionState(sessionID, nextState, "")
+		if ev.Type == protocol.EventTurnCompleted || ev.Type == protocol.EventTurnFailed {
+			_, _ = s.store.MarkSessionCompleted(sessionID, env.Seq)
+		}
 		_, _ = s.hub.Publish(sessionID, ev.TurnID, "", protocol.EventSessionStateChanged, map[string]any{
 			"state": nextState,
 		})
@@ -1603,16 +1759,41 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 	}
 }
 
+func (s *Server) normalizeLegacySessionWorkspaces() {
+	if s.store == nil || s.cfg == nil {
+		return
+	}
+	scratchDir := s.scratchDir()
+	scratchVariants := append([]string{scratchDir}, uniquePaths(scratchDir)...)
+	if cleaned, err := cleanWorkspacePath(scratchDir); err == nil && cleaned != "" {
+		scratchVariants = append(scratchVariants, cleaned)
+	}
+	_, _ = s.store.NormalizeScratchSessions(scratchVariants)
+
+	s.cfgMu.Lock()
+	wsCopy := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
+	s.cfgMu.Unlock()
+	for _, ws := range wsCopy {
+		if ws.ID == "" || ws.ID == NoProjectWorkspaceID {
+			continue
+		}
+		_ = s.store.UpdateWorkspaceSessionsMatching(ws.ID, ws.Path, ws.Name, ws.Path)
+		if expanded := expandUserPath(ws.Path); expanded != "" {
+			if cleaned, err := cleanWorkspacePath(expanded); err == nil && cleaned != "" && cleaned != ws.Path {
+				_ = s.store.UpdateWorkspaceSessionsMatching(ws.ID, cleaned, ws.Name, ws.Path)
+			}
+		}
+	}
+}
+
 func (s *Server) resolveWorkspace(wid string) (config.WorkspaceConfig, error) {
+	wid = strings.TrimSpace(wid)
 	s.cfgMu.Lock()
 	wsList := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
 	s.cfgMu.Unlock()
 
-	if wid == NoProjectWorkspaceID || (wid == "" && len(wsList) == 0) {
-		scratchDir := filepath.Join(s.paths.DataDir, "scratch")
-		if s.paths.DataDir == "" {
-			scratchDir = filepath.Join(os.TempDir(), "mewhub-scratch")
-		}
+	scratchDir := s.scratchDir()
+	if wid == NoProjectWorkspaceID || (wid == "" && len(wsList) == 0) || (wid != "" && cleanPathEquals(wid, scratchDir)) {
 		_ = os.MkdirAll(scratchDir, 0o755)
 		return config.WorkspaceConfig{
 			ID:   NoProjectWorkspaceID,
@@ -1621,7 +1802,7 @@ func (s *Server) resolveWorkspace(wid string) (config.WorkspaceConfig, error) {
 		}, nil
 	}
 	for _, ws := range wsList {
-		if ws.ID == wid || ws.Path == wid {
+		if ws.ID == wid || (wid != "" && cleanPathEquals(ws.Path, wid)) {
 			return ws, nil
 		}
 	}

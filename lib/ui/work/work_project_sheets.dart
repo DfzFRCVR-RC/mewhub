@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/i18n.dart';
+import '../../core/net.dart';
 import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../theme.dart';
@@ -51,18 +52,50 @@ Future<T?> _presentAdaptiveSheet<T>(BuildContext context, {required WidgetBuilde
   );
 }
 
-/// Opens the 3-tab sheet for creating, cloning from GitHub, or binding an
-/// existing remote project workspace on the currently active cloud computer.
+/// Opens the 2-tab sheet for cloning from GitHub or creating a new remote
+/// project workspace on the currently active cloud computer.
 Future<void> showCreateProjectSheet(BuildContext context, WorkAppState work) =>
     _presentAdaptiveSheet<void>(context, builder: (_) => _CreateProjectSheet(work: work));
 
+/// Opens a compact dialog to rename an existing registered project workspace.
+Future<bool> showRenameProjectDialog(BuildContext context, WorkAppState work, WorkWorkspaceInfo ws) async {
+  FocusManager.instance.primaryFocus?.unfocus();
+  final result = await showDialog<bool>(
+    context: context,
+    builder: (_) => _RenameProjectDialog(work: work, workspace: ws),
+  );
+  return result == true;
+}
+
 /// Opens the sheet/dialog for editing an existing project workspace's name,
-/// remote path, default coding engine, and default approval policy.
+/// remote path (with directory browser & optional file migration), default
+/// coding engine, and default approval policy.
 Future<void> showEditProjectSheet(BuildContext context, WorkAppState work, WorkWorkspaceInfo ws) =>
     _presentAdaptiveSheet<void>(
       context,
       builder: (_) => _EditProjectSheet(work: work, workspace: ws),
     );
+
+/// Opens the adaptive sheet/dialog for adopting an orphaned session bucket or
+/// unregistered directory into the registered project list.
+Future<bool> showAdoptOrphanProjectSheet(
+  BuildContext context,
+  WorkAppState work, {
+  required String workspaceKey,
+  required String initialName,
+  String? initialPath,
+}) async {
+  final result = await _presentAdaptiveSheet<bool>(
+    context,
+    builder: (_) => _AdoptOrphanProjectSheet(
+      work: work,
+      workspaceKey: workspaceKey,
+      initialName: initialName,
+      initialPath: initialPath,
+    ),
+  );
+  return result == true;
+}
 
 /// Opens the 1-click Git & GitHub Pull Request workflow sheet for [workspaceId]
 /// on the currently active cloud computer.
@@ -79,13 +112,16 @@ String _normalizeRemotePath(String path) {
   return trimmed.replaceAll(RegExp(r'/+$'), '');
 }
 
-String _joinRemotePath(String baseDir, String name) {
-  final cleanBase = _normalizeRemotePath(baseDir);
-  final cleanName = name.trim().replaceAll(RegExp(r'^/+'), '');
-  final root = cleanBase.isEmpty ? '~/projects' : cleanBase;
-  if (cleanName.isEmpty) return root;
-  if (root == '/') return '/$cleanName';
-  return '$root/$cleanName';
+bool _isUnsupportedEndpointError(Object error) {
+  if (error is ApiException && (error.status == 404 || error.status == 405)) {
+    return true;
+  }
+  final lower = error.toString().toLowerCase();
+  return lower.contains('404') ||
+      lower.contains('405') ||
+      lower.contains('not found') ||
+      lower.contains('method not allowed') ||
+      lower.contains('server outdated');
 }
 
 // ============================================================================
@@ -110,9 +146,7 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
 
   // GitHub Clone tab state.
   final _repoSearchCtrl = TextEditingController();
-  final _cloneDirCtrl = TextEditingController();
   String _githubToken = '';
-  String _defaultCloneDir = '~/projects';
   bool _loadingRepos = false;
   String? _repoError;
   List<GitHubRepo> _repos = const [];
@@ -121,24 +155,15 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
   bool _loadingBranches = false;
   String _selectedBranch = 'main';
 
-  // New Folder tab state.
+  // New Project tab state.
   final _folderNameCtrl = TextEditingController();
-  final _folderPathCtrl = TextEditingController();
-  bool _folderPathEdited = false;
   bool _gitInit = true;
-
-  // Existing Path tab state.
-  final _existingNameCtrl = TextEditingController();
-  final _existingPathCtrl = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     final store = _maybeSettingsStore(context);
-    final prefsDir = store?.value.work.githubDefaultCloneDir.trim() ?? '';
-    _defaultCloneDir = prefsDir.isEmpty ? '~/projects' : prefsDir;
     _githubToken = store?.githubToken.trim() ?? '';
-    _folderPathCtrl.text = '$_defaultCloneDir/';
     if (_githubToken.isNotEmpty) {
       unawaited(_loadRepos());
     }
@@ -147,11 +172,7 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
   @override
   void dispose() {
     _repoSearchCtrl.dispose();
-    _cloneDirCtrl.dispose();
     _folderNameCtrl.dispose();
-    _folderPathCtrl.dispose();
-    _existingNameCtrl.dispose();
-    _existingPathCtrl.dispose();
     super.dispose();
   }
 
@@ -183,7 +204,6 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
       _selectedRepo = repo;
       _selectedBranch = repo.defaultBranch.isNotEmpty ? repo.defaultBranch : 'main';
       _repoBranches = [_selectedBranch];
-      _cloneDirCtrl.text = _joinRemotePath(_defaultCloneDir, repo.name);
       _loadingBranches = true;
     });
     try {
@@ -222,17 +242,11 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     final repo = _selectedRepo;
     if (repo == null || _submitting) return;
     FocusManager.instance.primaryFocus?.unfocus();
-    final targetDir = _cloneDirCtrl.text.trim();
-    if (targetDir.isEmpty) {
-      toast(context, t('请填写拉取目标目录', 'Enter a target clone directory'), error: true);
-      return;
-    }
     setState(() => _submitting = true);
     try {
       final created = await widget.work.createProjectWorkspace(
         mode: 'clone',
         name: repo.name,
-        path: targetDir,
         repoUrl: repo.cloneUrl.isNotEmpty ? repo.cloneUrl : repo.htmlUrl,
         branch: _selectedBranch,
         githubToken: _githubToken,
@@ -249,43 +263,20 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     if (_submitting) return;
     FocusManager.instance.primaryFocus?.unfocus();
     final name = _folderNameCtrl.text.trim();
-    final rawPath = _folderPathCtrl.text.trim();
-    final baseDefault = _normalizeRemotePath(_defaultCloneDir);
-
-    String resolvedPath;
-    if (rawPath.isEmpty) {
-      toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
+    if (name.isEmpty) {
+      toast(context, t('请填写项目名称', 'Enter a project name'), error: true);
       return;
-    } else if (rawPath != '/' && rawPath.endsWith('/')) {
-      if (name.isEmpty) {
-        toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
-        return;
-      }
-      final slug = name.replaceAll(RegExp(r'\s+'), '-');
-      resolvedPath = _joinRemotePath(rawPath, slug);
-    } else {
-      final normalized = _normalizeRemotePath(rawPath);
-      if (name.isEmpty && (normalized == baseDefault || normalized == _defaultCloneDir.trim())) {
-        toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
-        return;
-      }
-      resolvedPath = normalized;
     }
 
     setState(() => _submitting = true);
     try {
-      final created = await widget.work.createProjectWorkspace(
-        mode: 'create',
-        name: name.isEmpty ? null : name,
-        path: resolvedPath,
-        gitInit: _gitInit,
-      );
+      final created = await widget.work.createProjectWorkspace(mode: 'create', name: name, gitInit: _gitInit);
       await _finishCreated(created);
     } catch (e) {
       if (!mounted) return;
       final isLegacyMissingDir = e.toString().toLowerCase().contains('must be an existing directory');
       if (isLegacyMissingDir) {
-        await _handleLegacyCreateDirError(resolvedPath, name);
+        await _handleLegacyCreateDirError();
       } else {
         toast(context, '$e', error: true);
       }
@@ -294,77 +285,39 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     }
   }
 
-  Future<void> _handleLegacyCreateDirError(String normalizedPath, String name) async {
+  Future<void> _handleLegacyCreateDirError() async {
     final activeNode = widget.work.activeNode;
     final navigator = Navigator.of(context);
     final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
-    final action = await showDialog<_LegacyCreateAction>(
+    final shouldUpgrade = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
         icon: Icon(Icons.system_update_alt_rounded, color: mew.warning, size: 28),
         title: Text(t('需要升级云电脑服务端', 'Cloud computer update required')),
         content: Text(
           t(
-            '当前云电脑上的 mewhubd 版本较旧，暂不支持自动创建远端项目目录。\n\n你可以先升级云电脑服务端，或改用「绑定已有路径」绑定服务器上的现有目录。',
-            'The mewhubd daemon on this cloud computer is an older version that does not support creating remote directories automatically yet.\n\nUpgrade the cloud computer daemon, or switch to "Existing" to bind a directory that already exists.',
+            '当前云电脑上的 mewhubd 版本较旧，暂不支持自动创建远端项目目录。\n\n请一键升级云电脑服务端后再重试。',
+            'The mewhubd daemon on this cloud computer is an older version that does not support creating remote directories automatically yet.\n\nUpgrade the cloud computer daemon and try again.',
           ),
           style: Theme.of(dialogCtx).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
         ),
         actions: [
-          TextButton(onPressed: () => Navigator.of(dialogCtx).pop(), child: Text(t('关闭', 'Close'))),
-          OutlinedButton(
-            key: const ValueKey('create-project-legacy-switch-existing'),
-            onPressed: () => Navigator.of(dialogCtx).pop(_LegacyCreateAction.switchExisting),
-            child: Text(t('改用「绑定已有路径」', 'Use Existing Path')),
-          ),
+          TextButton(onPressed: () => Navigator.of(dialogCtx).pop(false), child: Text(t('关闭', 'Close'))),
           FilledButton(
             key: const ValueKey('create-project-legacy-upgrade'),
-            onPressed: () => Navigator.of(dialogCtx).pop(_LegacyCreateAction.upgrade),
+            onPressed: () => Navigator.of(dialogCtx).pop(true),
             child: Text(t('一键升级云电脑', 'Upgrade Node')),
           ),
         ],
       ),
     );
-    if (!mounted || action == null) return;
-    switch (action) {
-      case _LegacyCreateAction.switchExisting:
-        _existingPathCtrl.text = normalizedPath;
-        if (name.isNotEmpty) {
-          _existingNameCtrl.text = name;
-        }
-        setState(() => _tabIndex = 2);
-      case _LegacyCreateAction.upgrade:
-        navigator.pop();
-        if (activeNode != null) {
-          unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: activeNode.id))));
-        } else {
-          unawaited(navigator.pushNamed('/work/nodes'));
-        }
-    }
-  }
-
-  Future<void> _submitExistingPath() async {
-    if (_submitting) return;
-    FocusManager.instance.primaryFocus?.unfocus();
-    final path = _existingPathCtrl.text.trim();
-    if (path.isEmpty) {
-      toast(context, t('请填写服务器上的绝对路径', 'Enter the absolute path on the server'), error: true);
-      return;
-    }
-    final name = _existingNameCtrl.text.trim();
-    setState(() => _submitting = true);
-    try {
-      final created = await widget.work.createProjectWorkspace(
-        mode: 'existing',
-        name: name.isEmpty ? null : name,
-        path: path,
-      );
-      await _finishCreated(created);
-    } catch (e) {
-      if (mounted) toast(context, '$e', error: true);
-    } finally {
-      if (mounted) setState(() => _submitting = false);
+    if (!mounted || shouldUpgrade != true) return;
+    navigator.pop();
+    if (activeNode != null) {
+      unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: activeNode.id))));
+    } else {
+      unawaited(navigator.pushNamed('/work/nodes'));
     }
   }
 
@@ -437,7 +390,7 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
             else ...[
               _SegmentedTabs(
                 index: _tabIndex,
-                labels: [t('从 GitHub 拉取', 'GitHub'), t('新建目录', 'New folder'), t('绑定已有路径', 'Existing')],
+                labels: [t('从 GitHub 拉取', 'GitHub'), t('新建项目', 'New project')],
                 onChanged: (idx) {
                   FocusManager.instance.primaryFocus?.unfocus();
                   setState(() => _tabIndex = idx);
@@ -447,11 +400,7 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
               Flexible(
                 child: SingleChildScrollView(
                   keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                  child: switch (_tabIndex) {
-                    0 => _buildGitHubTab(context),
-                    1 => _buildCreateFolderTab(context),
-                    _ => _buildExistingPathTab(context),
-                  },
+                  child: _tabIndex == 0 ? _buildGitHubTab(context) : _buildCreateFolderTab(context),
                 ),
               ),
             ],
@@ -688,23 +637,38 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
             ],
           ),
           const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: mew.accentSoft.withValues(alpha: 0.65),
+              borderRadius: MewRadius.rPill,
+              border: Border.all(color: mew.cardBorder, width: 0.75),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.folder_outlined, size: 15.5, color: scheme.primary),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    t(
+                      '服务端将自动为「${repo.name}」创建独立工作区目录',
+                      'Server creates a dedicated folder for "${repo.name}" automatically.',
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.3),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
           MewDropdownField<String>(
             labelText: t('分支', 'Branch'),
             leadingIcon: Icons.fork_right_rounded,
             value: _selectedBranch,
             options: branchOptions,
             onChanged: (v) => setState(() => _selectedBranch = v),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _cloneDirCtrl,
-            autofocus: false,
-            decoration: InputDecoration(
-              isDense: true,
-              labelText: t('拉取到远端目录', 'Target directory on server'),
-              prefixIcon: const Icon(Icons.folder_outlined, size: 19),
-              border: OutlineInputBorder(borderRadius: MewRadius.rSm),
-            ),
           ),
           const SizedBox(height: 6),
           _AutoSessionSwitch(value: _autoCreateSession, onChanged: (v) => setState(() => _autoCreateSession = v)),
@@ -722,103 +686,69 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     );
   }
 
-  Widget _buildCreateFolderTab(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      TextField(
-        key: const ValueKey('create-project-folder-name'),
-        controller: _folderNameCtrl,
-        autofocus: false,
-        onChanged: (val) {
-          if (_folderPathEdited) return;
-          final slug = val.trim().replaceAll(RegExp(r'\s+'), '-');
-          _folderPathCtrl.text = slug.isEmpty ? '$_defaultCloneDir/' : _joinRemotePath(_defaultCloneDir, slug);
-        },
-        decoration: InputDecoration(
-          isDense: true,
-          labelText: t('项目名称', 'Project name'),
-          hintText: 'my-awesome-app',
-          prefixIcon: const Icon(Icons.badge_outlined, size: 19),
-          border: OutlineInputBorder(borderRadius: MewRadius.rSm),
-        ),
-      ),
-      const SizedBox(height: 10),
-      TextField(
-        key: const ValueKey('create-project-folder-path'),
-        controller: _folderPathCtrl,
-        autofocus: false,
-        onChanged: (_) => _folderPathEdited = true,
-        decoration: InputDecoration(
-          isDense: true,
-          labelText: t('远端目录路径', 'Remote directory path'),
-          hintText: '~/projects/my-awesome-app',
-          prefixIcon: const Icon(Icons.folder_outlined, size: 19),
-          border: OutlineInputBorder(borderRadius: MewRadius.rSm),
-        ),
-      ),
-      const SizedBox(height: 6),
-      SwitchListTile(
-        dense: true,
-        contentPadding: EdgeInsets.zero,
-        title: Text(t('初始化 Git 仓库 (git init)', 'Initialize Git repository (git init)')),
-        value: _gitInit,
-        onChanged: (v) => setState(() => _gitInit = v),
-      ),
-      _AutoSessionSwitch(value: _autoCreateSession, onChanged: (v) => setState(() => _autoCreateSession = v)),
-      const SizedBox(height: 10),
-      FilledButton.icon(
-        key: const ValueKey('create-project-folder-submit'),
-        onPressed: _submitting ? null : () => unawaited(_submitCreateFolder()),
-        icon: _submitting
-            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-            : const Icon(Icons.create_new_folder_rounded, size: 18),
-        label: Text(t('创建项目目录', 'Create project')),
-      ),
-    ],
-  );
+  Widget _buildCreateFolderTab(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
 
-  Widget _buildExistingPathTab(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.stretch,
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      TextField(
-        key: const ValueKey('create-project-existing-name'),
-        controller: _existingNameCtrl,
-        autofocus: false,
-        decoration: InputDecoration(
-          isDense: true,
-          labelText: t('显示名称（可选）', 'Display name (optional)'),
-          prefixIcon: const Icon(Icons.label_outline_rounded, size: 19),
-          border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        TextField(
+          key: const ValueKey('create-project-folder-name'),
+          controller: _folderNameCtrl,
+          autofocus: false,
+          decoration: InputDecoration(
+            isDense: true,
+            labelText: t('项目名称', 'Project name'),
+            hintText: 'my-awesome-app',
+            prefixIcon: const Icon(Icons.badge_outlined, size: 19),
+            border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+          ),
         ),
-      ),
-      const SizedBox(height: 10),
-      TextField(
-        key: const ValueKey('create-project-existing-path'),
-        controller: _existingPathCtrl,
-        autofocus: false,
-        decoration: InputDecoration(
-          isDense: true,
-          labelText: t('服务器绝对路径', 'Absolute path on server'),
-          hintText: '/srv/my-project',
-          prefixIcon: const Icon(Icons.terminal_rounded, size: 19),
-          border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+          decoration: BoxDecoration(
+            color: mew.cardSurface,
+            borderRadius: MewRadius.rSm,
+            border: Border.all(color: mew.cardBorder, width: 0.8),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.info_outline_rounded, size: 15.5, color: scheme.onSurfaceVariant),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  t('服务端将自动在工作区目录下创建独立项目文件夹', 'The server automatically creates a dedicated folder for this project.'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.35),
+                ),
+              ),
+            ],
+          ),
         ),
-      ),
-      const SizedBox(height: 6),
-      _AutoSessionSwitch(value: _autoCreateSession, onChanged: (v) => setState(() => _autoCreateSession = v)),
-      const SizedBox(height: 10),
-      FilledButton.icon(
-        key: const ValueKey('create-project-existing-submit'),
-        onPressed: _submitting ? null : () => unawaited(_submitExistingPath()),
-        icon: _submitting
-            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-            : const Icon(Icons.link_rounded, size: 18),
-        label: Text(t('绑定已有项目', 'Bind project')),
-      ),
-    ],
-  );
+        const SizedBox(height: 6),
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: Text(t('初始化 Git 仓库 (git init)', 'Initialize Git repository (git init)')),
+          value: _gitInit,
+          onChanged: (v) => setState(() => _gitInit = v),
+        ),
+        _AutoSessionSwitch(value: _autoCreateSession, onChanged: (v) => setState(() => _autoCreateSession = v)),
+        const SizedBox(height: 10),
+        FilledButton.icon(
+          key: const ValueKey('create-project-folder-submit'),
+          onPressed: _submitting ? null : () => unawaited(_submitCreateFolder()),
+          icon: _submitting
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.create_new_folder_rounded, size: 18),
+          label: Text(t('创建项目', 'Create project')),
+        ),
+      ],
+    );
+  }
 }
 
 class _AutoSessionSwitch extends StatelessWidget {
@@ -926,7 +856,106 @@ class _NoNodeNotice extends StatelessWidget {
   }
 }
 
-enum _LegacyCreateAction { switchExisting, upgrade }
+// ============================================================================
+// Rename Project Dialog
+// ============================================================================
+
+class _RenameProjectDialog extends StatefulWidget {
+  const _RenameProjectDialog({required this.work, required this.workspace});
+
+  final WorkAppState work;
+  final WorkWorkspaceInfo workspace;
+
+  @override
+  State<_RenameProjectDialog> createState() => _RenameProjectDialogState();
+}
+
+class _RenameProjectDialogState extends State<_RenameProjectDialog> {
+  late final TextEditingController _nameCtrl = TextEditingController(text: widget.workspace.name);
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final next = _nameCtrl.text.trim();
+    if (next.isEmpty) {
+      toast(context, t('请填写项目名称', 'Enter a project name'), error: true);
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _submitting = true);
+    try {
+      await widget.work.updateProjectWorkspace(widget.workspace.id, name: next);
+      await widget.work.refreshActiveWorkspaces();
+      if (!mounted) return;
+      toast(context, t('已重命名项目：$next', 'Project renamed: $next'));
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    return AlertDialog(
+      backgroundColor: mew.elevatedSurface,
+      shape: const RoundedRectangleBorder(borderRadius: MewRadius.rLg),
+      icon: Container(
+        width: 42,
+        height: 42,
+        decoration: BoxDecoration(
+          color: mew.accentSoft,
+          shape: BoxShape.circle,
+          border: Border.all(color: mew.cardBorder, width: 0.8),
+        ),
+        child: Icon(Icons.drive_file_rename_outline_rounded, size: 21, color: scheme.primary),
+      ),
+      title: Text(t('重命名项目', 'Rename project')),
+      content: SizedBox(
+        width: 340,
+        child: TextField(
+          key: const ValueKey('rename-project-name'),
+          controller: _nameCtrl,
+          autofocus: true,
+          enabled: !_submitting,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) => unawaited(_submit()),
+          decoration: InputDecoration(
+            isDense: true,
+            labelText: t('项目名称', 'Project name'),
+            hintText: 'my-awesome-app',
+            prefixIcon: const Icon(Icons.badge_outlined, size: 19),
+            border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.of(context).pop(false),
+          child: Text(t('取消', 'Cancel')),
+        ),
+        FilledButton(
+          key: const ValueKey('rename-project-submit'),
+          onPressed: _submitting ? null : () => unawaited(_submit()),
+          child: _submitting
+              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+              : Text(t('保存', 'Save')),
+        ),
+      ],
+    );
+  }
+}
 
 // ============================================================================
 // Edit Project Sheet
@@ -946,9 +975,14 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
   late final TextEditingController _nameCtrl;
   late final TextEditingController _pathCtrl;
   bool _createIfMissing = true;
+  bool _moveFiles = false;
+  bool _lastPathChanged = false;
   late String _defaultEngine;
   late String _approvalPolicy;
+  late bool _sandboxNetwork;
   bool _submitting = false;
+
+  bool get _pathChanged => _normalizeRemotePath(_pathCtrl.text) != _normalizeRemotePath(widget.workspace.path);
 
   @override
   void initState() {
@@ -956,15 +990,45 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
     final ws = widget.workspace;
     _nameCtrl = TextEditingController(text: ws.name);
     _pathCtrl = TextEditingController(text: ws.path);
+    _pathCtrl.addListener(_onPathChanged);
     _defaultEngine = ws.defaultEngine.trim().isNotEmpty ? ws.defaultEngine.trim() : WorkCodingEngine.codex.id;
     _approvalPolicy = WorkApprovalPolicy.fromWire(ws.approvalPolicy, WorkApprovalPolicy.ask).wire;
+    _sandboxNetwork = ws.sandboxNetwork;
+  }
+
+  void _onPathChanged() {
+    final changed = _pathChanged;
+    if (changed != _lastPathChanged && mounted) {
+      setState(() {
+        _lastPathChanged = changed;
+        if (!changed) _moveFiles = false;
+      });
+    }
   }
 
   @override
   void dispose() {
+    _pathCtrl.removeListener(_onPathChanged);
     _nameCtrl.dispose();
     _pathCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _browseRemoteDir() async {
+    final nodeId = widget.work.activeNodeId;
+    if (nodeId == null) {
+      toast(context, t('请先连接云电脑节点', 'Connect a cloud computer first'), error: true);
+      return;
+    }
+    final initial = _normalizeRemotePath(_pathCtrl.text);
+    final picked = await _showRemoteDirPickerDialog(
+      context,
+      work: widget.work,
+      nodeId: nodeId,
+      initialPath: initial.isEmpty ? null : initial,
+    );
+    if (!mounted || picked == null || picked.trim().isEmpty) return;
+    _pathCtrl.text = picked.trim();
   }
 
   List<MewDropdownOption<String>> _engineOptions() {
@@ -1029,15 +1093,19 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
       toast(context, t('请填写远端目录路径', 'Enter a remote directory path'), error: true);
       return;
     }
+    final pathChanged = normalizedPath != _normalizeRemotePath(widget.workspace.path);
+    final shouldMove = pathChanged && _moveFiles;
     setState(() => _submitting = true);
     try {
       await widget.work.updateProjectWorkspace(
         widget.workspace.id,
         name: name,
         path: normalizedPath,
-        createIfMissing: _createIfMissing,
+        moveFiles: shouldMove,
+        createIfMissing: !shouldMove && _createIfMissing,
         defaultEngine: _defaultEngine,
         approvalPolicy: _approvalPolicy,
+        sandboxNetwork: _sandboxNetwork,
       );
       await widget.work.refreshActiveWorkspaces();
       if (!mounted) return;
@@ -1058,6 +1126,8 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
     final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
     final maxHeight = MediaQuery.sizeOf(context).height * (isDesktop ? 0.85 : 0.88);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final pathChanged = _pathChanged;
+    final movingFiles = pathChanged && _moveFiles;
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
@@ -1137,14 +1207,95 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
                         border: OutlineInputBorder(borderRadius: MewRadius.rSm),
                       ),
                     ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        if (pathChanged)
+                          MewPillBadge(label: t('路径已变更', 'Path changed'), color: mew.warning, compact: true),
+                        const Spacer(),
+                        OutlinedButton.icon(
+                          key: const ValueKey('edit-project-browse-dir'),
+                          style: OutlinedButton.styleFrom(
+                            shape: const StadiumBorder(),
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            side: BorderSide(color: mew.cardBorder, width: 0.9),
+                          ),
+                          onPressed: _submitting ? null : () => unawaited(_browseRemoteDir()),
+                          icon: const Icon(Icons.folder_open_rounded, size: 16),
+                          label: Text(
+                            t('浏览远端目录', 'Browse remote dirs'),
+                            style: const TextStyle(fontSize: 12.2, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (pathChanged) ...[
+                      const SizedBox(height: 8),
+                      Material(
+                        color: mew.cardSurface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: MewRadius.rMd,
+                          side: BorderSide(color: mew.warning.withValues(alpha: 0.4), width: 0.9),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text(
+                                t('目录变更方式', 'Directory change mode'),
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  color: scheme.onSurface,
+                                ),
+                              ),
+                              SwitchListTile(
+                                key: const ValueKey('edit-project-move-files'),
+                                dense: true,
+                                contentPadding: EdgeInsets.zero,
+                                title: Text(
+                                  t('同时迁移原目录文件到新路径', 'Move existing folder contents to new path'),
+                                  style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                                ),
+                                subtitle: Text(
+                                  _moveFiles
+                                      ? t(
+                                          '将原目录完整重命名/迁移至新路径（要求目标路径尚不存在）',
+                                          'Moves the existing folder to the new path (destination must not exist yet)',
+                                        )
+                                      : t(
+                                          '仅将项目重新绑定到新路径，保留原目录文件不动',
+                                          'Rebinds this project to the new path and leaves old files untouched',
+                                        ),
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: scheme.onSurfaceVariant,
+                                    height: 1.3,
+                                  ),
+                                ),
+                                value: _moveFiles,
+                                onChanged: _submitting ? null : (v) => setState(() => _moveFiles = v),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     SwitchListTile(
                       key: const ValueKey('edit-project-create-if-missing'),
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                       title: Text(t('不存在时自动创建目录', 'Create directory if missing')),
-                      value: _createIfMissing,
-                      onChanged: _submitting ? null : (v) => setState(() => _createIfMissing = v),
+                      subtitle: movingFiles
+                          ? Text(
+                              t('迁移文件模式下要求目标路径不存在，已自动禁用', 'Disabled while moving existing folder contents'),
+                              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                            )
+                          : null,
+                      value: movingFiles ? false : _createIfMissing,
+                      onChanged: (_submitting || movingFiles) ? null : (v) => setState(() => _createIfMissing = v),
                     ),
                     const SizedBox(height: 8),
                     MewDropdownField<String>(
@@ -1166,6 +1317,15 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
                       enabled: !_submitting,
                       onChanged: (v) => setState(() => _approvalPolicy = v),
                     ),
+                    const SizedBox(height: 6),
+                    SwitchListTile(
+                      key: const ValueKey('edit-project-sandbox-network'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(t('允许沙盒联网与实时网页搜索', 'Allow sandbox network & live web search')),
+                      value: _sandboxNetwork,
+                      onChanged: _submitting ? null : (v) => setState(() => _sandboxNetwork = v),
+                    ),
                     const SizedBox(height: 14),
                     FilledButton.icon(
                       key: const ValueKey('edit-project-submit'),
@@ -1181,6 +1341,616 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// Adopt Orphan Project Sheet
+// ============================================================================
+
+class _AdoptOrphanProjectSheet extends StatefulWidget {
+  const _AdoptOrphanProjectSheet({
+    required this.work,
+    required this.workspaceKey,
+    required this.initialName,
+    this.initialPath,
+  });
+
+  final WorkAppState work;
+  final String workspaceKey;
+  final String initialName;
+  final String? initialPath;
+
+  @override
+  State<_AdoptOrphanProjectSheet> createState() => _AdoptOrphanProjectSheetState();
+}
+
+class _AdoptOrphanProjectSheetState extends State<_AdoptOrphanProjectSheet> {
+  late final TextEditingController _nameCtrl = TextEditingController(text: widget.initialName);
+  late final TextEditingController _pathCtrl = TextEditingController(text: widget.initialPath ?? '');
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _pathCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _browseRemoteDir() async {
+    final nodeId = widget.work.activeNodeId;
+    if (nodeId == null) {
+      toast(context, t('请先连接云电脑节点', 'Connect a cloud computer first'), error: true);
+      return;
+    }
+    final initial = _normalizeRemotePath(_pathCtrl.text);
+    final picked = await _showRemoteDirPickerDialog(
+      context,
+      work: widget.work,
+      nodeId: nodeId,
+      initialPath: initial.isEmpty ? null : initial,
+    );
+    if (!mounted || picked == null || picked.trim().isEmpty) return;
+    _pathCtrl.text = picked.trim();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      toast(context, t('请填写项目显示名称', 'Enter a project display name'), error: true);
+      return;
+    }
+    final normalizedPath = _normalizeRemotePath(_pathCtrl.text);
+    setState(() => _submitting = true);
+    try {
+      await widget.work.adoptProjectWorkspace(
+        workspaceKey: widget.workspaceKey,
+        name: name,
+        path: normalizedPath.isEmpty ? null : normalizedPath,
+        createIfMissing: true,
+      );
+      if (!mounted) return;
+      toast(context, t('已纳入项目列表：$name', 'Adopted project: $name'));
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
+    final maxHeight = MediaQuery.sizeOf(context).height * (isDesktop ? 0.8 : 0.85);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, isDesktop ? 14 : 2, 16, 16 + bottomInset),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: mew.accentSoft,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: mew.cardBorder, width: 0.8),
+                  ),
+                  child: Icon(Icons.drive_folder_upload_rounded, size: 19, color: scheme.primary),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        t('纳入并配置为项目', 'Adopt as project'),
+                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        widget.workspaceKey,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: 'monospace',
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: t('关闭', 'Close'),
+                  onPressed: () => Navigator.of(context).pop(false),
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Flexible(
+              child: SingleChildScrollView(
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      key: const ValueKey('adopt-project-name'),
+                      controller: _nameCtrl,
+                      autofocus: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('项目显示名称', 'Display name'),
+                        hintText: 'my-project',
+                        prefixIcon: const Icon(Icons.badge_outlined, size: 19),
+                        border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const ValueKey('adopt-project-path'),
+                      controller: _pathCtrl,
+                      autofocus: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('远端目录路径（可选）', 'Remote directory path (optional)'),
+                        hintText: t('留空则由服务端自动创建或复用', 'Leave empty to auto-create/reuse on server'),
+                        prefixIcon: const Icon(Icons.folder_outlined, size: 19),
+                        border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            t(
+                              '留空将自动在服务端工作区目录下复用或创建目录。',
+                              'Leave blank to let the server auto-create or reuse a directory.',
+                            ),
+                            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        OutlinedButton.icon(
+                          key: const ValueKey('adopt-project-browse-dir'),
+                          style: OutlinedButton.styleFrom(
+                            shape: const StadiumBorder(),
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            side: BorderSide(color: mew.cardBorder, width: 0.9),
+                          ),
+                          onPressed: _submitting ? null : () => unawaited(_browseRemoteDir()),
+                          icon: const Icon(Icons.folder_open_rounded, size: 15),
+                          label: Text(
+                            t('浏览', 'Browse'),
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      key: const ValueKey('adopt-project-submit'),
+                      onPressed: _submitting ? null : () => unawaited(_submit()),
+                      icon: _submitting
+                          ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.check_rounded, size: 18),
+                      label: Text(t('纳入项目列表', 'Adopt project')),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ============================================================================
+// Remote Directory Picker Dialog
+// ============================================================================
+
+Future<String?> _showRemoteDirPickerDialog(
+  BuildContext context, {
+  required WorkAppState work,
+  required String nodeId,
+  String? initialPath,
+}) => showDialog<String>(
+  context: context,
+  builder: (_) => _RemoteDirPickerDialog(work: work, nodeId: nodeId, initialPath: initialPath),
+);
+
+class _RemoteDirPickerDialog extends StatefulWidget {
+  const _RemoteDirPickerDialog({required this.work, required this.nodeId, this.initialPath});
+
+  final WorkAppState work;
+  final String nodeId;
+  final String? initialPath;
+
+  @override
+  State<_RemoteDirPickerDialog> createState() => _RemoteDirPickerDialogState();
+}
+
+class _RemoteDirPickerDialogState extends State<_RemoteDirPickerDialog> {
+  WorkRemoteDirListing? _listing;
+  String? _requestedPath;
+  bool _includeHidden = false;
+  bool _loading = true;
+  bool _unsupported = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _requestedPath = widget.initialPath;
+    unawaited(_load(_requestedPath));
+  }
+
+  Future<void> _load(String? path) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _unsupported = false;
+      _requestedPath = path;
+    });
+    try {
+      final listing = await widget.work.listRemoteDirs(widget.nodeId, path: path, includeHidden: _includeHidden);
+      if (!mounted) return;
+      setState(() {
+        _listing = listing;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _unsupported = _isUnsupportedEndpointError(e);
+        _error = '$e';
+        _loading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final listing = _listing;
+    final currentPath = listing?.currentPath ?? '';
+    final parentPath = listing?.parentPath ?? '';
+    final canGoUp = parentPath.isNotEmpty && parentPath != currentPath;
+
+    return Dialog(
+      backgroundColor: mew.elevatedSurface,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(MewRadius.sheet)),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: 520, maxHeight: MediaQuery.sizeOf(context).height * 0.78),
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: mew.accentSoft,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: mew.cardBorder, width: 0.8),
+                    ),
+                    child: Icon(Icons.folder_open_rounded, size: 18, color: scheme.primary),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      t('浏览远端目录', 'Browse remote directories'),
+                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: t('关闭', 'Close'),
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (listing != null) ...[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: mew.cardSurface,
+                    borderRadius: MewRadius.rSm,
+                    border: Border.all(color: mew.cardBorder, width: 0.8),
+                  ),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        key: const ValueKey('remote-dir-picker-up'),
+                        tooltip: t('上一级 (..)', 'Parent directory (..)'),
+                        visualDensity: VisualDensity.compact,
+                        constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                        padding: EdgeInsets.zero,
+                        onPressed: (_loading || !canGoUp) ? null : () => unawaited(_load(parentPath)),
+                        icon: const Icon(Icons.arrow_upward_rounded, size: 18),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          currentPath.isEmpty ? '/' : currentPath,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontFamily: 'monospace',
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (listing.homeDir.isNotEmpty)
+                      ActionChip(
+                        key: const ValueKey('remote-dir-picker-home'),
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.home_outlined, size: 15),
+                        label: Text(t('主目录', 'Home')),
+                        onPressed: _loading ? null : () => unawaited(_load(listing.homeDir)),
+                      ),
+                    if (listing.workspacesDir.isNotEmpty)
+                      ActionChip(
+                        key: const ValueKey('remote-dir-picker-workspaces'),
+                        visualDensity: VisualDensity.compact,
+                        avatar: const Icon(Icons.workspaces_outlined, size: 15),
+                        label: Text(t('工作区目录', 'Workspaces')),
+                        onPressed: _loading ? null : () => unawaited(_load(listing.workspacesDir)),
+                      ),
+                    FilterChip(
+                      key: const ValueKey('remote-dir-picker-hidden'),
+                      visualDensity: VisualDensity.compact,
+                      selected: _includeHidden,
+                      label: Text(t('显示隐藏目录', 'Hidden')),
+                      onSelected: _loading
+                          ? null
+                          : (val) {
+                              setState(() => _includeHidden = val);
+                              unawaited(_load(currentPath.isEmpty ? _requestedPath : currentPath));
+                            },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+              ],
+              Flexible(
+                child: _loading && listing == null
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 36),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    : _unsupported
+                    ? _buildUnsupportedCard(context, theme, scheme, mew)
+                    : _error != null && listing == null
+                    ? _buildErrorCard(context, theme, scheme, mew)
+                    : Stack(
+                        children: [
+                          Material(
+                            color: mew.cardSurface,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: MewRadius.rMd,
+                              side: BorderSide(color: mew.cardBorder, width: 0.8),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: listing!.entries.isEmpty
+                                ? Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 16),
+                                    child: Center(
+                                      child: Text(
+                                        t('该目录下没有子目录。', 'No subdirectories here.'),
+                                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                      ),
+                                    ),
+                                  )
+                                : ListView.separated(
+                                    shrinkWrap: true,
+                                    itemCount: listing.entries.length,
+                                    separatorBuilder: (_, _) =>
+                                        Divider(height: 1, indent: 44, color: mew.cardBorder.withValues(alpha: 0.6)),
+                                    itemBuilder: (context, index) {
+                                      final entry = listing.entries[index];
+                                      return ListTile(
+                                        dense: true,
+                                        leading: Icon(
+                                          entry.isGitRepo ? Icons.folder_special_rounded : Icons.folder_rounded,
+                                          size: 20,
+                                          color: entry.isGitRepo ? mew.success : scheme.primary,
+                                        ),
+                                        title: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                entry.name,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme.textTheme.bodyMedium?.copyWith(
+                                                  fontWeight: FontWeight.w600,
+                                                ),
+                                              ),
+                                            ),
+                                            if (entry.isGitRepo) ...[
+                                              const SizedBox(width: 6),
+                                              MewPillBadge(label: 'Git', color: mew.success, compact: true),
+                                            ],
+                                          ],
+                                        ),
+                                        trailing: Icon(
+                                          Icons.chevron_right_rounded,
+                                          size: 18,
+                                          color: scheme.onSurfaceVariant.withValues(alpha: 0.7),
+                                        ),
+                                        onTap: _loading ? null : () => unawaited(_load(entry.path)),
+                                      );
+                                    },
+                                  ),
+                          ),
+                          if (_loading)
+                            Positioned.fill(
+                              child: ColoredBox(
+                                color: mew.elevatedSurface.withValues(alpha: 0.55),
+                                child: const Center(child: CircularProgressIndicator()),
+                              ),
+                            ),
+                        ],
+                      ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(t('取消', 'Cancel'))),
+                  const SizedBox(width: 8),
+                  FilledButton.icon(
+                    key: const ValueKey('remote-dir-picker-select'),
+                    onPressed: (_loading || currentPath.isEmpty || _unsupported)
+                        ? null
+                        : () => Navigator.of(context).pop(currentPath),
+                    icon: const Icon(Icons.check_rounded, size: 18),
+                    label: Text(t('选择当前目录', 'Select this folder')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUnsupportedCard(BuildContext context, ThemeData theme, ColorScheme scheme, MewThemeColors mew) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: mew.cardSurface,
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: mew.warning.withValues(alpha: 0.45), width: 0.9),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.system_update_alt_rounded, color: mew.warning, size: 22),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  t('需要升级云电脑服务端', 'Cloud computer update required'),
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            t(
+              '当前云电脑运行较旧版本的 mewhubd，暂不支持远程浏览目录（GET /api/v1/fs/dirs）。你可以直接手动输入路径，或升级云电脑服务端后重试。',
+              'This cloud computer runs an older mewhubd version without remote directory browsing (GET /api/v1/fs/dirs). Enter the path manually or upgrade the daemon.',
+            ),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: () {
+                  final nav = Navigator.of(context);
+                  nav.pop();
+                  unawaited(
+                    nav.push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: widget.nodeId))),
+                  );
+                },
+                icon: const Icon(Icons.upgrade_rounded, size: 17),
+                label: Text(t('前往升级云电脑', 'Upgrade node')),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_load(_requestedPath)),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: Text(t('重试', 'Retry')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildErrorCard(BuildContext context, ThemeData theme, ColorScheme scheme, MewThemeColors mew) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: mew.cardSurface,
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: scheme.error.withValues(alpha: 0.35), width: 0.9),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            t('无法读取该目录', 'Cannot read directory'),
+            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          Text(_error ?? '', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (_requestedPath != null && _requestedPath!.isNotEmpty)
+                FilledButton.tonalIcon(
+                  onPressed: () => unawaited(_load(null)),
+                  icon: const Icon(Icons.home_outlined, size: 17),
+                  label: Text(t('返回默认目录', 'Go to default')),
+                ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(_load(_requestedPath)),
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: Text(t('重试', 'Retry')),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -1208,6 +1978,7 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
   bool _loading = true;
   bool _busy = false;
   bool _showFiles = false;
+  bool _notGitRepo = false;
   String? _error;
 
   WorkGitStatus? _status;
@@ -1227,6 +1998,11 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
     final node = widget.work.activeNode;
     if (node == null) return null;
     return widget.work.transportForNode(node.id);
+  }
+
+  bool _isNotGitError(Object e) {
+    final lower = e.toString().toLowerCase();
+    return lower.contains('not a git repository') || lower.contains('not a git repo');
   }
 
   @override
@@ -1249,6 +2025,7 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
       if (!mounted) return;
       setState(() {
         _loading = false;
+        _notGitRepo = false;
         _error = t('当前云电脑未连接，请先重连。', 'Active cloud computer is offline.');
       });
       return;
@@ -1257,41 +2034,93 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
     setState(() {
       _loading = true;
       _error = null;
+      _notGitRepo = false;
     });
+
+    final WorkGitStatus status;
     try {
-      final results = await Future.wait<Object>([
-        transport.gitStatus(widget.workspaceId),
-        transport.gitBranches(widget.workspaceId),
-        transport.gitDiffSummary(widget.workspaceId),
-      ]);
-      if (!mounted) return;
-      final status = results[0] as WorkGitStatus;
-      final branches = results[1] as List<WorkGitBranch>;
-      final diffTuple = results[2] as ({List<WorkDiffFile> files, WorkDiffSummary summary});
-      final localBranchNames = _localBranchNames(branches, status.branch);
-      var nextBase = _selectedBase;
-      if (!localBranchNames.contains(nextBase)) {
-        if (localBranchNames.contains('main')) {
-          nextBase = 'main';
-        } else if (localBranchNames.contains('master')) {
-          nextBase = 'master';
-        } else if (localBranchNames.isNotEmpty) {
-          nextBase = localBranchNames.first;
-        }
-      }
-      setState(() {
-        _status = status;
-        _branches = branches;
-        _summary = diffTuple.summary;
-        _selectedBase = nextBase;
-        _loading = false;
-      });
+      status = await transport.gitStatus(widget.workspaceId);
     } catch (e) {
       if (!mounted) return;
+      if (_isNotGitError(e)) {
+        setState(() {
+          _notGitRepo = true;
+          _loading = false;
+        });
+      } else {
+        setState(() {
+          _error = '$e';
+          _loading = false;
+        });
+      }
+      return;
+    }
+
+    var branches = const <WorkGitBranch>[];
+    try {
+      branches = await transport.gitBranches(widget.workspaceId);
+    } catch (_) {
+      branches = const <WorkGitBranch>[];
+    }
+
+    if (status.branch.trim().isEmpty && status.totalChanges == 0 && branches.isEmpty) {
+      if (!mounted) return;
       setState(() {
-        _error = '$e';
+        _status = status;
+        _branches = const [];
+        _summary = const WorkDiffSummary();
+        _notGitRepo = true;
         _loading = false;
       });
+      return;
+    }
+
+    var summary = const WorkDiffSummary();
+    try {
+      final diffTuple = await transport.gitDiffSummary(widget.workspaceId);
+      summary = diffTuple.summary;
+    } catch (_) {
+      summary = const WorkDiffSummary();
+    }
+
+    if (!mounted) return;
+    final localBranchNames = _localBranchNames(branches, status.branch);
+    var nextBase = _selectedBase;
+    if (!localBranchNames.contains(nextBase)) {
+      if (localBranchNames.contains('main')) {
+        nextBase = 'main';
+      } else if (localBranchNames.contains('master')) {
+        nextBase = 'master';
+      } else if (localBranchNames.isNotEmpty) {
+        nextBase = localBranchNames.first;
+      }
+    }
+    setState(() {
+      _status = status;
+      _branches = branches;
+      _summary = summary;
+      _selectedBase = nextBase;
+      _notGitRepo = false;
+      _loading = false;
+    });
+  }
+
+  Future<void> _initGitRepo() async {
+    final transport = _transport;
+    if (transport == null || !transport.isConnected || _busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _busy = true);
+    try {
+      await transport.gitInit(widget.workspaceId);
+      await widget.work.refreshActiveWorkspaces();
+      if (!mounted) return;
+      toast(context, t('已初始化 Git 仓库', 'Git repository initialized'));
+      setState(() => _notGitRepo = false);
+      await _load();
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1504,11 +2333,13 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
               ],
             ),
             const SizedBox(height: 12),
-            if (_loading && _status == null)
+            if (_loading && _status == null && !_notGitRepo)
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 32),
                 child: Center(child: CircularProgressIndicator()),
               )
+            else if (_notGitRepo)
+              Flexible(child: SingleChildScrollView(child: _buildNotGitRepoCard(context)))
             else if (_error != null && _status == null)
               Container(
                 padding: const EdgeInsets.all(14),
@@ -1546,10 +2377,104 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
     );
   }
 
+  Widget _buildNotGitRepoCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+
+    return Container(
+      key: const ValueKey('git-not-repo-card'),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.08 : 0.04), mew.cardSurface),
+        borderRadius: MewRadius.rLg,
+        border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.9),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  color: mew.accentSoft,
+                  shape: BoxShape.circle,
+                  border: Border.all(color: scheme.primary.withValues(alpha: 0.28), width: 0.9),
+                ),
+                child: Icon(Icons.source_outlined, size: 22, color: scheme.primary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('当前项目尚未启用 Git', 'Git is not initialized yet'),
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      t('初始化后即可使用完整版本控制工作流', 'Enable version control for this workspace'),
+                      style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            t(
+              '在此目录初始化 Git 仓库后，即可切换或创建分支、审阅代码 Diff、提交推送远端并创建 GitHub Pull Request。',
+              'Initializing a Git repository enables branch switching, diff review, committing/pushing, and creating GitHub Pull Requests.',
+            ),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              OutlinedButton(
+                onPressed: _busy ? null : () => Navigator.of(context).pop(),
+                child: Text(t('关闭', 'Close')),
+              ),
+              FilledButton.icon(
+                key: const ValueKey('git-init-repo-btn'),
+                onPressed: _busy ? null : () => unawaited(_initGitRepo()),
+                icon: _busy
+                    ? SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: scheme.onPrimary),
+                      )
+                    : const Icon(Icons.add_circle_outline_rounded, size: 18),
+                label: Text(t('初始化 Git 仓库', 'Initialize Git repo')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildBody(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    SettingsStore? settingsStore;
+    try {
+      settingsStore = Provider.of<SettingsStore>(context, listen: true);
+    } on ProviderNotFoundException {
+      settingsStore = null;
+    }
+    final githubConfigured = (settingsStore?.githubToken.trim() ?? '').isNotEmpty;
     final status = _status ?? const WorkGitStatus();
     final localBranches = _localBranchNames(_branches, status.branch);
     final currentBranch = status.branch.isNotEmpty
@@ -1571,11 +2496,11 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
       children: [
         // Status summary card
         Container(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.all(13),
           decoration: BoxDecoration(
-            color: mew.cardSurface,
+            color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.08 : 0.035), mew.cardSurface),
             borderRadius: MewRadius.rMd,
-            border: Border.all(color: mew.cardBorder, width: 0.85),
+            border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.85),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1669,132 +2594,204 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
         ),
         const SizedBox(height: 12),
 
-        // Branch switcher + Create branch
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: MewDropdownField<String>(
-                key: const ValueKey('git-workflow-branch-dropdown'),
-                labelText: t('切换分支', 'Branch'),
-                leadingIcon: Icons.fork_right_rounded,
-                value: currentBranch,
-                options: branchOptions.isEmpty
-                    ? [MewDropdownOption<String>(value: currentBranch, label: currentBranch)]
-                    : branchOptions,
-                enabled: !_busy,
-                onChanged: (next) {
-                  if (next != status.branch) {
-                    unawaited(_checkoutBranch(next));
-                  }
-                },
+        // Branch & Commit / Push card
+        Container(
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: mew.cardSurface,
+            borderRadius: MewRadius.rMd,
+            border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.85),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: MewDropdownField<String>(
+                      key: const ValueKey('git-workflow-branch-dropdown'),
+                      labelText: t('切换分支', 'Branch'),
+                      leadingIcon: Icons.fork_right_rounded,
+                      value: currentBranch,
+                      options: branchOptions.isEmpty
+                          ? [MewDropdownOption<String>(value: currentBranch, label: currentBranch)]
+                          : branchOptions,
+                      enabled: !_busy,
+                      onChanged: (next) {
+                        if (next != status.branch) {
+                          unawaited(_checkoutBranch(next));
+                        }
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('git-workflow-new-branch'),
+                    onPressed: _busy ? null : () => unawaited(_promptNewBranch()),
+                    icon: const Icon(Icons.add_rounded, size: 17),
+                    label: Text(t('新建分支', 'New')),
+                  ),
+                ],
               ),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.tonalIcon(
-              key: const ValueKey('git-workflow-new-branch'),
-              onPressed: _busy ? null : () => unawaited(_promptNewBranch()),
-              icon: const Icon(Icons.add_rounded, size: 17),
-              label: Text(t('新建分支', 'New')),
-            ),
-          ],
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('git-workflow-commit-message'),
+                controller: _commitCtrl,
+                autofocus: false,
+                maxLines: 2,
+                minLines: 1,
+                decoration: InputDecoration(
+                  isDense: true,
+                  labelText: t('提交说明', 'Commit message'),
+                  hintText: t('例如：feat: 优化侧边栏节点切换体验', 'e.g. feat: refine node switcher'),
+                  prefixIcon: const Icon(Icons.edit_note_rounded, size: 20),
+                  border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('git-workflow-pull'),
+                    onPressed: _busy ? null : () => unawaited(_pull()),
+                    icon: const Icon(Icons.cloud_download_outlined, size: 18),
+                    label: Text(t('拉取最新 (Pull)', 'Pull')),
+                  ),
+                  FilledButton.icon(
+                    key: const ValueKey('git-workflow-sync'),
+                    onPressed: _busy ? null : () => unawaited(_commitAndPush()),
+                    icon: _busy
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.cloud_upload_outlined, size: 18),
+                    label: Text(t('一键提交并推送', 'Commit & Push')),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
 
-        // Commit & Push / Pull
-        TextField(
-          key: const ValueKey('git-workflow-commit-message'),
-          controller: _commitCtrl,
-          autofocus: false,
-          maxLines: 2,
-          minLines: 1,
-          decoration: InputDecoration(
-            isDense: true,
-            labelText: t('提交说明', 'Commit message'),
-            hintText: t('例如：feat: 优化侧边栏节点切换体验', 'e.g. feat: refine node switcher'),
-            prefixIcon: const Icon(Icons.edit_note_rounded, size: 20),
-            border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+        // Create GitHub PR section card
+        Container(
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(
+            color: mew.cardSurface,
+            borderRadius: MewRadius.rMd,
+            border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.85),
           ),
-        ),
-        const SizedBox(height: 10),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            OutlinedButton.icon(
-              key: const ValueKey('git-workflow-pull'),
-              onPressed: _busy ? null : () => unawaited(_pull()),
-              icon: const Icon(Icons.cloud_download_outlined, size: 18),
-              label: Text(t('拉取最新 (Pull)', 'Pull')),
-            ),
-            FilledButton.icon(
-              key: const ValueKey('git-workflow-sync'),
-              onPressed: _busy ? null : () => unawaited(_commitAndPush()),
-              icon: _busy
-                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.cloud_upload_outlined, size: 18),
-              label: Text(t('一键提交并推送', 'Commit & Push')),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.8)),
-        const SizedBox(height: 14),
-
-        // Create GitHub PR
-        Row(
-          children: [
-            Icon(Icons.merge_type_rounded, size: 18, color: scheme.primary),
-            const SizedBox(width: 6),
-            Text(
-              t('创建 GitHub Pull Request', 'Create GitHub Pull Request'),
-              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        MewDropdownField<String>(
-          key: const ValueKey('git-workflow-pr-base'),
-          labelText: t('目标分支 (Base)', 'Base branch'),
-          leadingIcon: Icons.merge_rounded,
-          value: localBranches.contains(_selectedBase) ? _selectedBase : currentBranch,
-          options: branchOptions.isEmpty
-              ? [MewDropdownOption<String>(value: currentBranch, label: currentBranch)]
-              : branchOptions,
-          enabled: !_busy,
-          onChanged: (v) => setState(() => _selectedBase = v),
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          key: const ValueKey('git-workflow-pr-title'),
-          controller: _prTitleCtrl,
-          autofocus: false,
-          decoration: InputDecoration(
-            isDense: true,
-            labelText: t('PR 标题', 'PR title'),
-            hintText: currentBranch,
-            border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.merge_type_rounded, size: 18, color: scheme.primary),
+                  const SizedBox(width: 6),
+                  Text(
+                    t('创建 GitHub Pull Request', 'Create GitHub Pull Request'),
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              if (!githubConfigured)
+                Container(
+                  key: const ValueKey('git-workflow-github-missing'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.09 : 0.05), mew.elevatedSurface),
+                    borderRadius: MewRadius.rSm,
+                    border: Border.all(color: scheme.primary.withValues(alpha: 0.25), width: 0.85),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.hub_outlined, size: 18, color: scheme.primary),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              t('尚未配置 GitHub Token', 'GitHub token not configured'),
+                              style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        t(
+                          '连接 GitHub 账号后即可直接从此面板发起 Pull Request。',
+                          'Connect your GitHub token to open Pull Requests directly from here.',
+                        ),
+                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
+                      ),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: FilledButton.tonalIcon(
+                          key: const ValueKey('git-workflow-configure-github'),
+                          onPressed: () {
+                            Navigator.of(context).pop();
+                            unawaited(Navigator.of(context).pushNamed('/work/github'));
+                          },
+                          icon: const Icon(Icons.key_rounded, size: 17),
+                          label: Text(t('前往配置 GitHub', 'Configure GitHub')),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else ...[
+                MewDropdownField<String>(
+                  key: const ValueKey('git-workflow-pr-base'),
+                  labelText: t('目标分支 (Base)', 'Base branch'),
+                  leadingIcon: Icons.merge_rounded,
+                  value: localBranches.contains(_selectedBase) ? _selectedBase : currentBranch,
+                  options: branchOptions.isEmpty
+                      ? [MewDropdownOption<String>(value: currentBranch, label: currentBranch)]
+                      : branchOptions,
+                  enabled: !_busy,
+                  onChanged: (v) => setState(() => _selectedBase = v),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const ValueKey('git-workflow-pr-title'),
+                  controller: _prTitleCtrl,
+                  autofocus: false,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: t('PR 标题', 'PR title'),
+                    hintText: currentBranch,
+                    border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  key: const ValueKey('git-workflow-pr-body'),
+                  controller: _prBodyCtrl,
+                  autofocus: false,
+                  minLines: 2,
+                  maxLines: 4,
+                  decoration: InputDecoration(
+                    isDense: true,
+                    labelText: t('PR 描述（可选）', 'PR description (optional)'),
+                    border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                FilledButton.tonalIcon(
+                  key: const ValueKey('git-workflow-create-pr'),
+                  onPressed: _busy ? null : () => unawaited(_createPr()),
+                  icon: const Icon(Icons.add_box_outlined, size: 18),
+                  label: Text(t('创建 GitHub PR', 'Create GitHub PR')),
+                ),
+              ],
+            ],
           ),
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          key: const ValueKey('git-workflow-pr-body'),
-          controller: _prBodyCtrl,
-          autofocus: false,
-          minLines: 2,
-          maxLines: 4,
-          decoration: InputDecoration(
-            isDense: true,
-            labelText: t('PR 描述（可选）', 'PR description (optional)'),
-            border: OutlineInputBorder(borderRadius: MewRadius.rSm),
-          ),
-        ),
-        const SizedBox(height: 10),
-        FilledButton.tonalIcon(
-          key: const ValueKey('git-workflow-create-pr'),
-          onPressed: _busy ? null : () => unawaited(_createPr()),
-          icon: const Icon(Icons.add_box_outlined, size: 18),
-          label: Text(t('创建 GitHub PR', 'Create GitHub PR')),
         ),
         if (_createdPr != null) ...[
           const SizedBox(height: 12),

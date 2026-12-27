@@ -560,24 +560,36 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
                 ),
               );
 
+        final scheme = Theme.of(context).colorScheme;
         final chatContent = GestureDetector(
           behavior: HitTestBehavior.translucent,
           onTap: _dismissFocus,
           child: Stack(
             fit: StackFit.expand,
             children: [
-              ShaderMask(
-                key: const ValueKey('chat-top-fade'),
-                blendMode: BlendMode.dstIn,
-                shaderCallback: (bounds) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  // Let the conversation show faintly behind the title,
-                  // then ease back to full contrast below the controls.
-                  colors: [Colors.transparent, Color(0x1C000000), Color(0x46000000), Colors.black],
-                  stops: [0, .6, .78, 1],
-                ).createShader(Rect.fromLTWH(0, 0, bounds.width, math.min(_readingInset, bounds.height))),
-                child: _messages(context, c, conv),
+              RepaintBoundary(key: const ValueKey('chat-top-fade'), child: _messages(context, c, conv)),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: _readingInset,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    key: const ValueKey('chat-top-fade-overlay'),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          scheme.surface,
+                          scheme.surface.withValues(alpha: 0.88),
+                          scheme.surface.withValues(alpha: 0.0),
+                        ],
+                        stops: const [0.0, 0.58, 1.0],
+                      ),
+                    ),
+                  ),
+                ),
               ),
               // Floating controls keep clear of the dock as it grows.
               ValueListenableBuilder<double>(
@@ -791,7 +803,7 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
         return Row(
           children: [
             if (_sidebarOpen) ...[
-              const SizedBox(width: 320, child: ChatDrawer(embedded: true)),
+              const SizedBox(width: 320, child: RepaintBoundary(child: ChatDrawer(embedded: true))),
               VerticalDivider(width: 1, color: Theme.of(context).colorScheme.outlineVariant),
             ],
             Expanded(child: page),

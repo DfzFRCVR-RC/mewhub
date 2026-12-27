@@ -184,10 +184,22 @@ for raw in sys.stdin:
 		return false
 	}, "approval timeout auto-decline")
 
-	// 3. Wait for idle sleep (250ms) and verify worker sleeps (PID == 0).
+	// 3. Wait for idle sleep (250ms) and verify worker sleeps silently (PID == 0, no idle sleep notice).
 	waitFor(t, 2*time.Second, func() bool {
 		return w.PID() == 0
 	}, "idle sleep process shutdown")
+	mu.Lock()
+	for _, e := range events {
+		if e.Type == protocol.EventSystemNotice {
+			code, _ := e.Payload["code"].(string)
+			msg, _ := e.Payload["message"].(string)
+			if code == "worker_idle_sleep" || strings.Contains(strings.ToLower(msg), "idle sleep") {
+				mu.Unlock()
+				t.Fatalf("unexpected idle sleep system.notice: %+v", e)
+			}
+		}
+	}
+	mu.Unlock()
 
 	// 4. Transparent wake: next turn respawns process and calls thread/resume with "thr_real_1"!
 	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "wake up"}); err != nil {
@@ -462,6 +474,7 @@ func TestWriteCodexConfigTOMLPoliciesEffortAndUltra(t *testing.T) {
 	for _, want := range []string{
 		`approval_policy = "never"`,
 		`sandbox_mode = "danger-full-access"`,
+		`web_search = "live"`,
 		`model_reasoning_effort = "high"`,
 		`[features]`,
 		`multi_agent = true`,
@@ -492,7 +505,7 @@ func TestWriteCodexConfigTOMLPoliciesEffortAndUltra(t *testing.T) {
 	}
 	rawPlan, _ := os.ReadFile(pathPlan)
 	txtPlan := string(rawPlan)
-	for _, want := range []string{`approval_policy = "on-request"`, `sandbox_mode = "read-only"`, `network_access = false`} {
+	for _, want := range []string{`approval_policy = "on-request"`, `sandbox_mode = "read-only"`, `web_search = "cached"`, `network_access = false`} {
 		if !strings.Contains(txtPlan, want) {
 			t.Fatalf("plan config.toml missing %q:\n%s", want, txtPlan)
 		}
@@ -627,9 +640,9 @@ func TestMapCodexReasoningEffortAndUltraConfig(t *testing.T) {
 		{"high", "high"},
 		{"xhigh", "xhigh"},
 		{"x_high", "xhigh"},
-		{"max", "xhigh"},
-		{"ultra", "xhigh"},
-		{"ULTRA", "xhigh"},
+		{"max", "max"},
+		{"ultra", "ultra"},
+		{"ULTRA", "ultra"},
 		{"custom_level", "custom_level"},
 	}
 	for _, tc := range cases {
@@ -649,7 +662,7 @@ func TestMapCodexReasoningEffortAndUltraConfig(t *testing.T) {
 	}
 	ultraRaw, _ := os.ReadFile(ultraPath)
 	ultraTxt := string(ultraRaw)
-	for _, want := range []string{`model_reasoning_effort = "xhigh"`, `[features]`, `multi_agent = true`} {
+	for _, want := range []string{`model_reasoning_effort = "ultra"`, `[features]`, `multi_agent = true`, `web_search = "cached"`, `[sandbox_workspace_write]`, `network_access = false`} {
 		if !strings.Contains(ultraTxt, want) {
 			t.Fatalf("ultra effort config.toml missing %q:\n%s", want, ultraTxt)
 		}
@@ -660,14 +673,17 @@ func TestMapCodexReasoningEffortAndUltraConfig(t *testing.T) {
 		CodexHome:       maxHome,
 		ReasoningEffort: "max",
 		ExecutionTier:   "standard",
+		SandboxNetwork:  true,
 	})
 	if err != nil {
 		t.Fatalf("WriteCodexConfigTOML max: %v", err)
 	}
 	maxRaw, _ := os.ReadFile(maxPath)
 	maxTxt := string(maxRaw)
-	if !strings.Contains(maxTxt, `model_reasoning_effort = "xhigh"`) {
-		t.Fatalf("max effort config.toml should map to xhigh:\n%s", maxTxt)
+	for _, want := range []string{`model_reasoning_effort = "max"`, `web_search = "live"`, `[sandbox_workspace_write]`, `network_access = true`} {
+		if !strings.Contains(maxTxt, want) {
+			t.Fatalf("max effort config.toml missing %q:\n%s", want, maxTxt)
+		}
 	}
 	if strings.Contains(maxTxt, "multi_agent") {
 		t.Fatalf("max effort with standard tier must not enable multi_agent:\n%s", maxTxt)
@@ -684,4 +700,78 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string)
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
+	root := t.TempDir()
+	realRelease := filepath.Join(root, "releases", "2.3.0")
+	realBinDir := filepath.Join(realRelease, "bin")
+	realCodexPath := filepath.Join(realRelease, "codex-path")
+	if err := os.MkdirAll(realBinDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.MkdirAll(realCodexPath, 0o755); err != nil {
+		t.Fatalf("mkdir codex-path: %v", err)
+	}
+	realCodex := filepath.Join(realBinDir, "codex")
+	if err := os.WriteFile(realCodex, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write codex: %v", err)
+	}
+	currentLink := filepath.Join(root, "current")
+	if err := os.Symlink(realRelease, currentLink); err != nil {
+		t.Fatalf("symlink current: %v", err)
+	}
+	linkCodex := filepath.Join(currentLink, "bin", "codex")
+
+	// ResolveCanonicalBinary must resolve symlinked release paths (and resolve via PATH).
+	got := ResolveCanonicalBinary(linkCodex)
+	want, err := filepath.EvalSymlinks(realCodex)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if got != want {
+		t.Fatalf("ResolveCanonicalBinary(%q) = %q, want %q", linkCodex, got, want)
+	}
+
+	// BuildSubprocessEnv must strip CODEX_CLI_PATH and prepend canonical bin + codex-path without duplicates.
+	otherDir := filepath.Join(root, "other-bin")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatalf("mkdir other-bin: %v", err)
+	}
+	t.Setenv("CODEX_CLI_PATH", "/stale/override/codex")
+	t.Setenv("PATH", strings.Join([]string{otherDir, realBinDir + string(os.PathSeparator), realCodexPath, otherDir}, string(os.PathListSeparator)))
+
+	// Verify PATH lookup branch of ResolveCanonicalBinary too.
+	if gotByName := ResolveCanonicalBinary("codex"); gotByName != want {
+		t.Fatalf("ResolveCanonicalBinary(\"codex\") = %q, want %q", gotByName, want)
+	}
+
+	env := BuildSubprocessEnv(LaunchConfig{
+		CodexHome:   t.TempDir(),
+		CodexBinary: linkCodex,
+	})
+	var gotPath string
+	var pathCount int
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "CODEX_CLI_PATH=") {
+			t.Fatalf("CODEX_CLI_PATH must be stripped, got %q", kv)
+		}
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
+			pathCount++
+			gotPath = kv[eq+1:]
+		}
+	}
+	if pathCount != 1 {
+		t.Fatalf("expected exactly 1 PATH entry, got %d", pathCount)
+	}
+	wantPrefix := []string{filepath.Dir(want), filepath.Join(filepath.Dir(filepath.Dir(want)), "codex-path"), otherDir}
+	parts := filepath.SplitList(gotPath)
+	if len(parts) != len(wantPrefix) {
+		t.Fatalf("PATH entries = %v, want %v (no duplicates)", parts, wantPrefix)
+	}
+	for i := range wantPrefix {
+		if filepath.Clean(parts[i]) != filepath.Clean(wantPrefix[i]) {
+			t.Fatalf("PATH[%d] = %q, want %q (full=%v)", i, parts[i], wantPrefix[i], parts)
+		}
+	}
 }

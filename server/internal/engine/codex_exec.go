@@ -135,12 +135,18 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 	}
 	args = append(args, req.Prompt)
 
+	resolvedBin := ResolveCanonicalBinary(w.cfg.CodexBinary)
+	if resolvedBin == "" {
+		resolvedBin = w.cfg.CodexBinary
+	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(runCtx, w.cfg.CodexBinary, args...)
+	cmd := exec.CommandContext(runCtx, resolvedBin, args...)
 	if w.cfg.WorkspacePath != "" {
 		cmd.Dir = w.cfg.WorkspacePath
 	}
-	cmd.Env = BuildSubprocessEnv(w.cfg)
+	envCfg := w.cfg
+	envCfg.CodexBinary = resolvedBin
+	cmd.Env = BuildSubprocessEnv(envCfg)
 	sandbox.ConfigureProcessGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()

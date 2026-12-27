@@ -116,8 +116,13 @@ type Session struct {
 	Deletions         int     `json:"deletions"`
 	CreatedAt         int64   `json:"created_at"`
 	UpdatedAt         int64   `json:"updated_at"`
-	Archived          bool    `json:"archived"`
-	MetaJSON          string  `json:"meta_json,omitempty"`
+	Archived            bool    `json:"archived"`
+	LastCompletedSeq    int64   `json:"last_completed_seq"`
+	LastCompletedAt     int64   `json:"last_completed_at"`
+	LastReadSeq         int64   `json:"last_read_seq"`
+	LastReadAt          int64   `json:"last_read_at"`
+	HasUnreadCompletion bool    `json:"has_unread_completion"`
+	MetaJSON            string  `json:"meta_json,omitempty"`
 }
 
 // AgentRecord tracks a primary, coordinator, or helper sub-agent inside a session.
@@ -132,6 +137,7 @@ type AgentRecord struct {
 	ModelRef        string `json:"model_ref,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	TaskSummary     string `json:"task_summary,omitempty"`
+	Prompt          string `json:"prompt,omitempty"`
 	CurrentAction   string `json:"current_action,omitempty"`
 	OutputPreview   string `json:"output_preview,omitempty"`
 	TokensUsed      int64  `json:"tokens_used,omitempty"`

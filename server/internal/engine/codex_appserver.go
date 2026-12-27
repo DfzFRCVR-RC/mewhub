@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,8 @@ import (
 	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/sandbox"
 )
+
+var codexSkillRefRe = regexp.MustCompile(`(?:\s|^)\$([A-Za-z0-9_-]{1,80})`)
 
 // CodexAppServerAdapter drives Tier-1 `codex app-server --listen stdio://`.
 type CodexAppServerAdapter struct {
@@ -99,6 +103,21 @@ type rpcErrorObj struct {
 	Message string `json:"message"`
 }
 
+type rpcCallError struct {
+	Method  string
+	Code    int
+	Message string
+}
+
+func (e *rpcCallError) Error() string {
+	return fmt.Sprintf("codex rpc %s error %d: %s", e.Method, e.Code, e.Message)
+}
+
+func isRPCCodeError(err error, code int) bool {
+	var re *rpcCallError
+	return errors.As(err, &re) && re.Code == code
+}
+
 type pendingTurnMeta struct {
 	prompt      string
 	images      []string
@@ -110,6 +129,8 @@ type activeApproval struct {
 	approvalID string
 	rpcID      json.RawMessage
 	turnID     string
+	method     string
+	rawParams  map[string]any
 	timer      *time.Timer
 	resolved   bool
 }
@@ -127,6 +148,8 @@ type codexAppServerWorker struct {
 	closed          bool
 	threadID        string
 	activeTurnID    string
+	inPlanMode      bool
+	turnHistory     []string
 	pendingTurns    map[string]*pendingTurnMeta
 	lastPendingTurn *pendingTurnMeta
 	lastActivity    time.Time
@@ -139,6 +162,16 @@ type codexAppServerWorker struct {
 
 	apprMu          sync.Mutex
 	pendingApproval map[string]*activeApproval
+}
+
+func (w *codexAppServerWorker) recordTurnHistoryLocked(turnID string) {
+	if turnID == "" {
+		return
+	}
+	if len(w.turnHistory) > 0 && w.turnHistory[len(w.turnHistory)-1] == turnID {
+		return
+	}
+	w.turnHistory = append(w.turnHistory, turnID)
 }
 
 func (w *codexAppServerWorker) EngineID() string { return EngineCodexAppServer }
@@ -175,11 +208,17 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 		return err
 	}
 
-	cmd := exec.Command(w.cfg.CodexBinary, "app-server", "--listen", "stdio://")
+	resolvedBin := ResolveCanonicalBinary(w.cfg.CodexBinary)
+	if resolvedBin == "" {
+		resolvedBin = w.cfg.CodexBinary
+	}
+	cmd := exec.Command(resolvedBin, "app-server", "--listen", "stdio://")
 	if w.cfg.WorkspacePath != "" {
 		cmd.Dir = w.cfg.WorkspacePath
 	}
-	cmd.Env = BuildSubprocessEnv(w.cfg)
+	envCfg := w.cfg
+	envCfg.CodexBinary = resolvedBin
+	cmd.Env = BuildSubprocessEnv(envCfg)
 	sandbox.ConfigureProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -200,7 +239,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 
 	if err := cmd.Start(); err != nil {
 		w.procMu.Unlock()
-		return fmt.Errorf("start codex app-server (%s): %w", w.cfg.CodexBinary, err)
+		return fmt.Errorf("start codex app-server (%s): %w", resolvedBin, err)
 	}
 
 	w.cmd = cmd
@@ -225,7 +264,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.2.0",
+			"version": "2.3.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -273,11 +312,6 @@ func (w *codexAppServerWorker) idleMonitorLoop() {
 
 			if shouldSleep && w.pendingApprovalCount() == 0 {
 				_ = w.stopProcess()
-				w.emit(protocol.EventSystemNotice, "", "", map[string]any{
-					"severity": "info",
-					"code":     "worker_idle_sleep",
-					"message":  "Codex worker entered idle sleep to conserve memory; will auto-resume on next message",
-				})
 			}
 		}
 	}
@@ -358,6 +392,8 @@ func (w *codexAppServerWorker) StartThread(ctx context.Context) (string, error) 
 	}
 	w.procMu.Lock()
 	w.threadID = tid
+	w.inPlanMode = false
+	w.turnHistory = nil
 	w.procMu.Unlock()
 	return tid, nil
 }
@@ -397,7 +433,8 @@ func (w *codexAppServerWorker) ForkThread(ctx context.Context, threadID string) 
 	return newID, nil
 }
 
-// CompactThread invokes Codex app-server's native thread/compact JSON-RPC method.
+// CompactThread invokes Codex 0.180.0's thread/compact/start JSON-RPC method,
+// falling back to legacy thread/compact only on -32601 (method not found).
 func (w *codexAppServerWorker) CompactThread(ctx context.Context) error {
 	if err := w.ensureStarted(ctx); err != nil {
 		return err
@@ -409,14 +446,25 @@ func (w *codexAppServerWorker) CompactThread(ctx context.Context) error {
 	if tid == "" {
 		return errors.New("no active thread to compact")
 	}
-	_, err := w.callWithRetry(ctx, "thread/compact", map[string]any{
+	_, err := w.callWithRetry(ctx, "thread/compact/start", map[string]any{
 		"threadId": tid,
 	})
+	if err != nil && isRPCCodeError(err, -32601) {
+		_, err = w.callWithRetry(ctx, "thread/compact", map[string]any{
+			"threadId": tid,
+		})
+	}
 	return err
 }
 
 // StartReview invokes Codex app-server's native review/start JSON-RPC method in inline delivery mode.
 func (w *codexAppServerWorker) StartReview(ctx context.Context, instructions, baseBranch string) (string, error) {
+	return w.StartReviewWithTarget(ctx, instructions, baseBranch, "")
+}
+
+// StartReviewWithTarget invokes Codex 0.180.0 review/start matching ReviewStartParams
+// (threadId, delivery, and target only — no invalid top-level instructions field).
+func (w *codexAppServerWorker) StartReviewWithTarget(ctx context.Context, instructions, baseBranch, commitSHA string) (string, error) {
 	if err := w.ensureStarted(ctx); err != nil {
 		return "", err
 	}
@@ -432,7 +480,9 @@ func (w *codexAppServerWorker) StartReview(ctx context.Context, instructions, ba
 		}
 	}
 	target := map[string]any{"type": "uncommittedChanges"}
-	if br := strings.TrimSpace(baseBranch); br != "" {
+	if sha := strings.TrimSpace(commitSHA); sha != "" {
+		target = map[string]any{"type": "commit", "sha": sha}
+	} else if br := strings.TrimSpace(baseBranch); br != "" {
 		target = map[string]any{"type": "baseBranch", "branch": br}
 	} else if inst := strings.TrimSpace(instructions); inst != "" {
 		target = map[string]any{"type": "custom", "instructions": inst}
@@ -441,9 +491,6 @@ func (w *codexAppServerWorker) StartReview(ctx context.Context, instructions, ba
 		"threadId": tid,
 		"delivery": "inline",
 		"target":   target,
-	}
-	if inst := strings.TrimSpace(instructions); inst != "" {
-		params["instructions"] = inst
 	}
 	raw, err := w.callWithRetry(ctx, "review/start", params)
 	if err != nil {
@@ -458,8 +505,171 @@ func (w *codexAppServerWorker) StartReview(ctx context.Context, instructions, ba
 	}
 	w.procMu.Lock()
 	w.activeTurnID = turnID
+	w.recordTurnHistoryLocked(turnID)
 	w.procMu.Unlock()
 	return turnID, nil
+}
+
+// RevertThread reverts the active Codex thread before the specified turn (defaulting to the latest recorded turn).
+func (w *codexAppServerWorker) RevertThread(ctx context.Context, beforeTurnID string) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	beforeTurnID = strings.TrimSpace(beforeTurnID)
+	w.procMu.Lock()
+	tid := w.threadID
+	if beforeTurnID == "" && len(w.turnHistory) > 0 {
+		beforeTurnID = w.turnHistory[len(w.turnHistory)-1]
+	}
+	w.procMu.Unlock()
+	if tid == "" {
+		return errors.New("no active thread to revert")
+	}
+	if beforeTurnID == "" {
+		return errors.New("no turn_id available to revert")
+	}
+	if _, err := w.callWithRetry(ctx, "thread/revert", map[string]any{
+		"threadId":     tid,
+		"beforeTurnId": beforeTurnID,
+	}); err != nil {
+		return err
+	}
+	w.procMu.Lock()
+	for i, id := range w.turnHistory {
+		if id == beforeTurnID {
+			for _, removed := range w.turnHistory[i:] {
+				if w.activeTurnID == removed {
+					w.activeTurnID = ""
+				}
+			}
+			w.turnHistory = w.turnHistory[:i]
+			break
+		}
+	}
+	if w.activeTurnID == beforeTurnID {
+		w.activeTurnID = ""
+	}
+	w.procMu.Unlock()
+	w.emit(protocol.EventSystemNotice, beforeTurnID, "", map[string]any{
+		"severity":       "info",
+		"code":           "thread_reverted",
+		"before_turn_id": beforeTurnID,
+		"message":        fmt.Sprintf("Reverted thread before turn %s.", beforeTurnID),
+	})
+	return nil
+}
+
+// RunShellCommand executes a shell command natively inside the Codex app-server thread.
+func (w *codexAppServerWorker) RunShellCommand(ctx context.Context, command string, timeoutMs int64) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return errors.New("command is required")
+	}
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		var err error
+		tid, err = w.StartThread(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	params := map[string]any{
+		"threadId": tid,
+		"command":  command,
+	}
+	if timeoutMs > 0 {
+		params["timeoutMs"] = timeoutMs
+	}
+	_, err := w.callWithRetry(ctx, "thread/shellCommand", params)
+	return err
+}
+
+// ListMCPStatus queries live MCP server status via mcpServerStatus/list.
+func (w *codexAppServerWorker) ListMCPStatus(ctx context.Context) ([]map[string]any, error) {
+	if err := w.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	w.touch()
+	raw, err := w.callWithRetry(ctx, "mcpServerStatus/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	return extractDataSlice(raw), nil
+}
+
+// ReloadMCPServers reloads MCP server configurations via config/mcpServer/reload.
+func (w *codexAppServerWorker) ReloadMCPServers(ctx context.Context) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	_, err := w.callWithRetry(ctx, "config/mcpServer/reload", map[string]any{})
+	return err
+}
+
+// ListBackgroundTerminals lists running background terminals for the active thread.
+func (w *codexAppServerWorker) ListBackgroundTerminals(ctx context.Context) ([]map[string]any, error) {
+	if err := w.ensureStarted(ctx); err != nil {
+		return nil, err
+	}
+	w.touch()
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		return []map[string]any{}, nil
+	}
+	raw, err := w.callWithRetry(ctx, "thread/backgroundTerminals/list", map[string]any{
+		"threadId": tid,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return extractDataSlice(raw), nil
+}
+
+// TerminateBackgroundTerminal terminates a running background terminal by process ID.
+func (w *codexAppServerWorker) TerminateBackgroundTerminal(ctx context.Context, processID string) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		return errors.New("no active thread")
+	}
+	_, err := w.callWithRetry(ctx, "thread/backgroundTerminals/terminate", map[string]any{
+		"threadId":  tid,
+		"processId": processID,
+	})
+	return err
+}
+
+// CleanBackgroundTerminals cleans up completed background terminals for the active thread.
+func (w *codexAppServerWorker) CleanBackgroundTerminals(ctx context.Context) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		return nil
+	}
+	_, err := w.callWithRetry(ctx, "thread/backgroundTerminals/clean", map[string]any{
+		"threadId": tid,
+	})
+	return err
 }
 
 func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (string, error) {
@@ -483,18 +693,61 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 		{"type": "text", "text": req.Prompt},
 	}
 	for _, img := range req.Images {
-		if img != "" {
+		img = strings.TrimSpace(img)
+		if img == "" {
+			continue
+		}
+		lower := strings.ToLower(img)
+		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:") {
 			input = append(input, map[string]any{"type": "image", "url": img})
+		} else {
+			input = append(input, map[string]any{"type": "localImage", "path": img})
 		}
 	}
+	if w.cfg.CodexHome != "" {
+		seenSkills := make(map[string]struct{})
+		for _, m := range codexSkillRefRe.FindAllStringSubmatch(req.Prompt, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			slug := m[1]
+			if _, ok := seenSkills[slug]; ok {
+				continue
+			}
+			seenSkills[slug] = struct{}{}
+			skillMdPath := filepath.Join(w.cfg.CodexHome, "skills", slug, "SKILL.md")
+			if info, err := os.Stat(skillMdPath); err == nil && !info.IsDir() {
+				input = append(input, map[string]any{
+					"type": "skill",
+					"name": slug,
+					"path": skillMdPath,
+				})
+			}
+		}
+	}
+
 	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
 	if effectivePolicy == "" {
 		effectivePolicy = w.cfg.ApprovalPolicy
 	}
+	isPlanMode := strings.EqualFold(effectivePolicy, "plan")
+	var sandboxPolicy map[string]any
+	if sandbox.IsFullBypassPolicy(effectivePolicy) {
+		sandboxPolicy = map[string]any{"type": "dangerFullAccess"}
+	} else if isPlanMode {
+		sandboxPolicy = map[string]any{"type": "readOnly", "networkAccess": w.cfg.SandboxNetwork}
+	} else {
+		sandboxPolicy = map[string]any{"type": "workspaceWrite", "networkAccess": w.cfg.SandboxNetwork}
+		if w.cfg.WorkspacePath != "" {
+			sandboxPolicy["writableRoots"] = []string{w.cfg.WorkspacePath}
+		}
+	}
+
 	params := map[string]any{
 		"threadId":       tid,
 		"input":          input,
 		"approvalPolicy": NormalizeCodexApprovalPolicy(effectivePolicy),
+		"sandboxPolicy":  sandboxPolicy,
 	}
 	if req.ModelID != "" {
 		params["model"] = req.ModelID
@@ -503,8 +756,38 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	if strings.TrimSpace(effRaw) == "" {
 		effRaw = w.cfg.ReasoningEffort
 	}
-	if eff := MapCodexReasoningEffort(effRaw); eff != "" {
+	eff := MapCodexReasoningEffort(effRaw)
+	if eff != "" {
 		params["effort"] = eff
+	}
+
+	effectiveModel := strings.TrimSpace(req.ModelID)
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(w.cfg.ModelID)
+	}
+	if effectiveModel == "" {
+		effectiveModel = "gpt-5.3-codex"
+	}
+	settings := map[string]any{
+		"model":                  effectiveModel,
+		"developer_instructions": nil,
+	}
+	if eff != "" {
+		settings["reasoning_effort"] = eff
+	}
+	w.procMu.Lock()
+	wasInPlanMode := w.inPlanMode
+	w.procMu.Unlock()
+	if isPlanMode {
+		params["collaborationMode"] = map[string]any{
+			"mode":     "plan",
+			"settings": settings,
+		}
+	} else if wasInPlanMode {
+		params["collaborationMode"] = map[string]any{
+			"mode":     "default",
+			"settings": settings,
+		}
 	}
 
 	meta := &pendingTurnMeta{
@@ -544,6 +827,8 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	}
 	w.procMu.Lock()
 	w.activeTurnID = turnID
+	w.inPlanMode = isPlanMode
+	w.recordTurnHistoryLocked(turnID)
 	if !meta.consumed {
 		w.pendingTurns[turnID] = meta
 		if req.TurnID != "" && req.TurnID != turnID && w.pendingTurns[req.TurnID] == meta {
@@ -567,10 +852,17 @@ func (w *codexAppServerWorker) SteerTurn(ctx context.Context, turnID, text strin
 	w.procMu.Unlock()
 
 	_, err := w.callWithRetry(ctx, "turn/steer", map[string]any{
-		"threadId": tid,
-		"turnId":   turnID,
-		"input":    []map[string]any{{"type": "text", "text": text}},
+		"threadId":       tid,
+		"expectedTurnId": turnID,
+		"input":          []map[string]any{{"type": "text", "text": text}},
 	})
+	if err != nil && isRPCCodeError(err, -32602) {
+		_, err = w.callWithRetry(ctx, "turn/steer", map[string]any{
+			"threadId": tid,
+			"turnId":   turnID,
+			"input":    []map[string]any{{"type": "text", "text": text}},
+		})
+	}
 	if err == nil {
 		w.emit(protocol.EventTurnSteered, turnID, "", map[string]any{"text": text})
 	}
@@ -602,6 +894,10 @@ func (w *codexAppServerWorker) InterruptTurn(ctx context.Context, turnID string)
 }
 
 func (w *codexAppServerWorker) ResolveApproval(ctx context.Context, approvalID, decision, steerText string) error {
+	return w.ResolveApprovalWithAnswers(ctx, approvalID, decision, steerText, nil)
+}
+
+func (w *codexAppServerWorker) ResolveApprovalWithAnswers(ctx context.Context, approvalID, decision, steerText string, answers map[string][]string) error {
 	w.apprMu.Lock()
 	appr, ok := w.pendingApproval[approvalID]
 	if !ok || appr.resolved {
@@ -615,8 +911,7 @@ func (w *codexAppServerWorker) ResolveApproval(ctx context.Context, approvalID, 
 	delete(w.pendingApproval, approvalID)
 	w.apprMu.Unlock()
 
-	codexDecision := mapDecisionToCodex(decision)
-	result := map[string]any{"decision": codexDecision}
+	result := buildServerRequestResponse(appr.method, appr.rawParams, decision, answers)
 	if err := w.sendJSONRPCResponse(appr.rpcID, result); err != nil {
 		return err
 	}
@@ -634,12 +929,81 @@ func (w *codexAppServerWorker) ResolveApproval(ctx context.Context, approvalID, 
 	return nil
 }
 
+func buildServerRequestResponse(method string, rawParams map[string]any, decision string, answers map[string][]string) map[string]any {
+	decLower := strings.ToLower(strings.TrimSpace(decision))
+	switch method {
+	case "item/tool/requestUserInput":
+		ansMap := map[string]any{}
+		if decLower != "deny" && decLower != "decline" && decLower != "cancel" && decLower != "deny_and_steer" {
+			for qid, vals := range answers {
+				if vals == nil {
+					vals = []string{}
+				}
+				ansMap[qid] = map[string]any{"answers": vals}
+			}
+		}
+		return map[string]any{"answers": ansMap}
+
+	case "item/permissions/requestApproval":
+		codexDec := mapDecisionToCodex(decision)
+		if codexDec == "accept" || codexDec == "acceptForSession" {
+			var perms any = map[string]any{}
+			if rawParams != nil && rawParams["permissions"] != nil {
+				perms = rawParams["permissions"]
+			}
+			scope := "turn"
+			if codexDec == "acceptForSession" {
+				scope = "session"
+			}
+			return map[string]any{
+				"permissions": perms,
+				"scope":       scope,
+			}
+		}
+		return map[string]any{
+			"permissions": map[string]any{},
+			"scope":       "turn",
+		}
+
+	case "mcpServer/elicitation/request":
+		action := "decline"
+		switch decLower {
+		case "allow_once", "accept", "approve", "allow_session", "acceptforsession", "allow_rule":
+			action = "accept"
+		case "cancel":
+			action = "cancel"
+		}
+		var content any
+		if action == "accept" && len(answers) > 0 {
+			m := make(map[string]any, len(answers))
+			for k, vals := range answers {
+				if len(vals) == 1 {
+					m[k] = vals[0]
+				} else {
+					m[k] = vals
+				}
+			}
+			content = m
+		}
+		return map[string]any{
+			"action":  action,
+			"content": content,
+			"_meta":   nil,
+		}
+
+	default:
+		return map[string]any{"decision": mapDecisionToCodex(decision)}
+	}
+}
+
 func mapDecisionToCodex(decision string) string {
 	switch strings.ToLower(strings.TrimSpace(decision)) {
 	case "allow_once", "accept", "approve":
 		return "accept"
 	case "allow_session", "acceptforsession", "allow_rule":
 		return "acceptForSession"
+	case "cancel":
+		return "cancel"
 	default:
 		return "decline"
 	}
@@ -665,7 +1029,11 @@ func (w *codexAppServerWorker) callWithRetry(ctx context.Context, method string,
 				continue
 			}
 		}
-		return nil, fmt.Errorf("codex rpc %s error %d: %s", method, rpcErr.Code, rpcErr.Message)
+		return nil, &rpcCallError{
+			Method:  method,
+			Code:    rpcErr.Code,
+			Message: rpcErr.Message,
+		}
 	}
 	return nil, fmt.Errorf("codex rpc %s exhausted retries", method)
 }
@@ -813,10 +1181,24 @@ func (w *codexAppServerWorker) readStdoutLoop(r io.Reader, ownerCmd *exec.Cmd) {
 func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	var params map[string]any
 	_ = json.Unmarshal(msg.Params, &params)
+	if params == nil {
+		params = map[string]any{}
+	}
+
+	// Dynamic client tools are unsupported — reply immediately so Codex never hangs.
+	if msg.Method == "item/tool/call" {
+		_ = w.sendJSONRPCResponse(msg.ID, map[string]any{
+			"errorMessage": "client dynamic tools are not supported",
+			"success":      false,
+		})
+		return
+	}
 
 	kind := "command"
+	title := ""
 	cmdStr := firstString(params, "command", "cmd", "parsedCmd")
 	diffPreview := firstString(params, "diff", "patch", "changes")
+	var questions []map[string]any
 	turnID := extractTurnID(params)
 	if turnID == "" {
 		w.procMu.Lock()
@@ -825,29 +1207,103 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	}
 
 	switch {
+	case msg.Method == "item/tool/requestUserInput":
+		kind = "user_input"
+		questions = extractQuestions(params["questions"])
+		if len(questions) > 0 {
+			hdr := firstString(questions[0], "header")
+			qtxt := firstString(questions[0], "question")
+			switch {
+			case hdr != "" && qtxt != "":
+				title = hdr + ": " + qtxt
+			case qtxt != "":
+				title = qtxt
+			case hdr != "":
+				title = hdr
+			}
+		}
+		if title == "" {
+			title = firstString(params, "title", "message", "prompt")
+		}
+		if title == "" {
+			title = "Agent requested user input"
+		}
+		cmdStr = title
+
 	case strings.Contains(msg.Method, "fileChange"):
 		kind = "file_change"
-	case strings.Contains(msg.Method, "mcp") || strings.Contains(msg.Method, "elicitation"):
+		title = firstString(params, "title", "reason")
+		if title == "" {
+			title = cmdStr
+		}
+
+	case msg.Method == "mcpServer/elicitation/request" || strings.Contains(msg.Method, "mcp") || strings.Contains(msg.Method, "elicitation"):
 		kind = "mcp_tool"
-	case strings.Contains(msg.Method, "permission"):
+		srvName := firstString(params, "serverName", "server_name", "server")
+		msgText := firstString(params, "message", "prompt", "description", "title")
+		switch {
+		case srvName != "" && msgText != "":
+			title = srvName + ": " + msgText
+		case msgText != "":
+			title = msgText
+		case srvName != "":
+			title = srvName
+		default:
+			title = "MCP server request"
+		}
+		if cmdStr == "" {
+			cmdStr = title
+		}
+
+	case msg.Method == "item/permissions/requestApproval" || strings.Contains(msg.Method, "permission"):
 		kind = "permission_escalation"
+		reason := firstString(params, "reason", "title", "message")
+		cwd := firstString(params, "cwd")
+		permSummary := summarizePermissions(params["permissions"])
+		var parts []string
+		if reason != "" {
+			parts = append(parts, reason)
+		}
+		if permSummary != "" {
+			parts = append(parts, permSummary)
+		}
+		if cwd != "" {
+			parts = append(parts, "cwd="+cwd)
+		}
+		title = strings.Join(parts, " | ")
+		if title == "" {
+			title = "Permission escalation request"
+		}
+		if cmdStr == "" {
+			cmdStr = title
+		}
+
+	default:
+		title = firstString(params, "title", "reason")
+		if title == "" {
+			title = cmdStr
+		}
 	}
 
 	var risk sandbox.RiskAssessment
-	if kind == "command" {
+	switch kind {
+	case "command":
 		risk = sandbox.ClassifyCommand(cmdStr, w.cfg.WorkspacePath)
-	} else if kind == "file_change" {
+	case "file_change":
 		risk = sandbox.RiskAssessment{Level: sandbox.RiskL1, Reasons: []string{"workspace file edit"}}
-	} else {
+	case "user_input":
+		risk = sandbox.RiskAssessment{Level: sandbox.RiskL1, Reasons: []string{"agent requested user input"}}
+	default:
 		risk = sandbox.RiskAssessment{Level: sandbox.RiskL2, Reasons: []string{"external tool or permission request"}}
 	}
 
-	// Enforce auto-approval policy (L3 NEVER auto-approves!).
-	if sandbox.ShouldAutoApprove(w.cfg.ApprovalPolicy, risk.Level) {
-		_ = w.sendJSONRPCResponse(msg.ID, map[string]any{"decision": "accept"})
+	// Enforce auto-approval policy (user_input NEVER auto-approves, even in full_bypass!).
+	if kind != "user_input" && sandbox.ShouldAutoApprove(w.cfg.ApprovalPolicy, risk.Level) {
+		_ = w.sendJSONRPCResponse(msg.ID, buildServerRequestResponse(msg.Method, params, "allow_once", nil))
 		w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
 			"approval_id": "auto_" + uuid.NewString(),
 			"kind":        kind,
+			"method":      msg.Method,
 			"risk_level":  string(risk.Level),
 			"decision":    "allow_once",
 			"resolved_by": "policy_auto",
@@ -862,8 +1318,10 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 		approvalID: approvalID,
 		rpcID:      msg.ID,
 		turnID:     turnID,
+		method:     msg.Method,
+		rawParams:  params,
 	}
-	// Anti-zombie 30-minute timeout automatically replies "decline" if unanswered.
+	// Anti-zombie 30-minute timeout automatically replies with schema-appropriate decline if unanswered.
 	appr.timer = time.AfterFunc(w.cfg.ApprovalTimeout, func() {
 		w.apprMu.Lock()
 		if appr.resolved {
@@ -874,10 +1332,7 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 		delete(w.pendingApproval, approvalID)
 		w.apprMu.Unlock()
 
-		_ = w.sendJSONRPCResponse(appr.rpcID, map[string]any{
-			"decision": "decline",
-			"reason":   "approval_timeout",
-		})
+		_ = w.sendJSONRPCResponse(appr.rpcID, buildServerRequestResponse(appr.method, appr.rawParams, "deny", nil))
 		if w.cb.OnApprovalResolved != nil {
 			w.cb.OnApprovalResolved(approvalID, "deny", "timeout")
 		}
@@ -899,23 +1354,33 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 			TurnID:      turnID,
 			RPCID:       string(msg.ID),
 			Kind:        kind,
+			Method:      msg.Method,
+			Title:       title,
 			Command:     cmdStr,
 			DiffPreview: diffPreview,
 			RiskLevel:   string(risk.Level),
 			RiskReasons: risk.Reasons,
+			Questions:   questions,
+			RawParams:   params,
 			ExpiresAt:   expiresAt,
 		})
 	}
 
-	w.emit(protocol.EventApprovalRequested, turnID, "", map[string]any{
+	evPayload := map[string]any{
 		"approval_id":  approvalID,
 		"kind":         kind,
+		"method":       msg.Method,
+		"title":        title,
 		"risk_level":   string(risk.Level),
 		"risk_reasons": risk.Reasons,
 		"command":      cmdStr,
 		"diff_preview": diffPreview,
 		"expires_at":   expiresAt,
-	})
+	}
+	if len(questions) > 0 {
+		evPayload["questions"] = questions
+	}
+	w.emit(protocol.EventApprovalRequested, turnID, "", evPayload)
 }
 
 func (w *codexAppServerWorker) handleNotification(method string, rawParams json.RawMessage) {
@@ -1006,7 +1471,7 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			w.emit(protocol.EventTurnCompleted, turnID, "", p)
 		}
 
-	case "item/agentMessage/delta":
+	case "item/agentMessage/delta", "item/plan/delta":
 		w.emit(protocol.EventMessageDelta, turnID, itemID, map[string]any{
 			"delta": firstString(p, "delta", "text"),
 		})
@@ -1017,9 +1482,63 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		})
 
 	case "item/commandExecution/outputDelta":
+		delta := firstString(p, "delta", "chunk", "output")
+		stream := firstString(p, "stream")
 		w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
-			"delta":  firstString(p, "delta", "chunk", "output"),
-			"stream": firstString(p, "stream"),
+			"delta":  delta,
+			"stream": stream,
+		})
+		w.emit(protocol.EventTerminalChunk, turnID, itemID, map[string]any{
+			"data":   delta,
+			"stream": stream,
+		})
+
+	case "item/commandExecution/terminalInteraction":
+		w.emit(protocol.EventTerminalChunk, turnID, itemID, map[string]any{
+			"data": firstString(p, "stdin", "output", "text"),
+		})
+
+	case "item/fileChange/outputDelta", "item/mcpToolCall/progress":
+		w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
+			"delta": firstString(p, "delta", "message", "chunk", "output"),
+		})
+
+	case "thread/compacted":
+		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+			"severity": "info",
+			"code":     "context_compacted",
+			"message":  "Context compacted.",
+		})
+
+	case "model/rerouted":
+		fromModel := firstString(p, "fromModel", "from_model")
+		toModel := firstString(p, "toModel", "to_model")
+		reason := firstString(p, "reason")
+		msg := fmt.Sprintf("Model rerouted: %s -> %s", fromModel, toModel)
+		if fromModel == "" && toModel != "" {
+			msg = fmt.Sprintf("Model rerouted to %s", toModel)
+		}
+		if reason != "" {
+			msg += " (" + reason + ")"
+		}
+		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+			"severity":   "info",
+			"code":       "model_rerouted",
+			"message":    msg,
+			"from_model": fromModel,
+			"to_model":   toModel,
+			"reason":     reason,
+		})
+
+	case "warning", "configWarning", "deprecationNotice":
+		msg := strings.TrimSpace(firstString(p, "message", "summary", "text"))
+		if msg == "" {
+			return
+		}
+		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+			"severity": "warning",
+			"code":     strings.ToLower(method),
+			"message":  msg,
 		})
 
 	case "turn/plan/updated":
@@ -1046,12 +1565,21 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			return
 		}
 		switch strings.ToLower(itemType) {
-		case "commandexecution", "command_execution", "filechange", "file_change", "mcptoolcall", "mcp_tool_call", "websearch", "web_search":
+		case "commandexecution", "command_execution",
+			"filechange", "file_change",
+			"mcptoolcall", "mcp_tool_call",
+			"websearch", "web_search",
+			"dynamictoolcall", "dynamic_tool_call",
+			"imageview", "image_view",
+			"imagegeneration", "image_generation",
+			"sleep",
+			"enteredreviewmode", "entered_review_mode",
+			"exitedreviewmode", "exited_review_mode":
 			w.emit(protocol.EventToolStarted, turnID, iid, map[string]any{
 				"call_id":      iid,
 				"kind":         mapCodexItemKind(itemType),
-				"title":        firstString(item, "command", "tool", "title", "query", "path", "type"),
-				"args_preview": firstString(item, "command", "query", "path"),
+				"title":        firstString(item, "command", "tool", "title", "query", "path", "review", "type"),
+				"args_preview": firstString(item, "command", "query", "path", "review"),
 				"item":         item,
 			})
 		}
@@ -1077,7 +1605,7 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			return
 		}
 		switch strings.ToLower(itemType) {
-		case "usermessage", "user_message":
+		case "usermessage", "user_message", "functioncalloutput", "function_call_output", "hookprompt", "hook_prompt":
 			return
 		case "agentmessage", "agent_message":
 			w.emit(protocol.EventMessageCompleted, turnID, iid, map[string]any{
@@ -1090,7 +1618,49 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				"item": item,
 			})
 		case "plan":
-			w.emit(protocol.EventPlanUpdated, turnID, iid, item)
+			planText := extractNestedText(item, "text", "content")
+			planPayload := make(map[string]any, len(item)+1)
+			for k, v := range item {
+				planPayload[k] = v
+			}
+			if !hasNonEmptySteps(planPayload["steps"]) && strings.TrimSpace(planText) != "" {
+				if steps := parsePlanStepsFromText(planText); len(steps) > 0 {
+					planPayload["steps"] = steps
+				}
+			}
+			w.emit(protocol.EventPlanUpdated, turnID, iid, planPayload)
+			if strings.TrimSpace(planText) != "" {
+				w.emit(protocol.EventMessageCompleted, turnID, iid, map[string]any{
+					"text": planText,
+					"item": item,
+				})
+			}
+		case "contextcompaction", "context_compaction":
+			w.emit(protocol.EventSystemNotice, turnID, iid, map[string]any{
+				"severity": "info",
+				"code":     "context_compacted",
+				"message":  "Context compacted.",
+			})
+		case "enteredreviewmode", "entered_review_mode":
+			msg := strings.TrimSpace(firstString(item, "review", "text", "summary"))
+			if msg == "" {
+				msg = "Entered review mode."
+			}
+			w.emit(protocol.EventSystemNotice, turnID, iid, map[string]any{
+				"severity": "info",
+				"code":     "review_mode",
+				"message":  msg,
+			})
+		case "exitedreviewmode", "exited_review_mode":
+			msg := strings.TrimSpace(firstString(item, "review", "text", "summary"))
+			if msg == "" {
+				msg = "Exited review mode."
+			}
+			w.emit(protocol.EventSystemNotice, turnID, iid, map[string]any{
+				"severity": "info",
+				"code":     "review_mode",
+				"message":  msg,
+			})
 		case "filechange", "file_change":
 			diffPayload := make(map[string]any, len(item)+1)
 			for k, v := range item {
@@ -1162,9 +1732,131 @@ func mapCodexItemKind(itemType string) string {
 		return "mcp"
 	case "websearch", "web_search":
 		return "web_search"
+	case "imageview", "image_view":
+		return "image_view"
+	case "imagegeneration", "image_generation":
+		return "image_gen"
+	case "dynamictoolcall", "dynamic_tool_call":
+		return "dynamic_tool"
+	case "sleep":
+		return "sleep"
+	case "enteredreviewmode", "entered_review_mode", "exitedreviewmode", "exited_review_mode":
+		return "review"
 	default:
 		return "tool"
 	}
+}
+
+func extractQuestions(v any) []map[string]any {
+	raw, ok := v.([]any)
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, el := range raw {
+		if m, ok := el.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func summarizePermissions(v any) string {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 {
+		return ""
+	}
+	var keys []string
+	for k, val := range m {
+		if val == nil {
+			continue
+		}
+		if b, ok := val.(bool); ok && !b {
+			continue
+		}
+		if sub, ok := val.(map[string]any); ok && len(sub) == 0 {
+			continue
+		}
+		if arr, ok := val.([]any); ok && len(arr) == 0 {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	// Stable ordering without importing sort.
+	for i := 0; i < len(keys); i++ {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[j] < keys[i] {
+				keys[i], keys[j] = keys[j], keys[i]
+			}
+		}
+	}
+	return "permissions: " + strings.Join(keys, ", ")
+}
+
+func extractDataSlice(raw json.RawMessage) []map[string]any {
+	var m struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &m); err == nil && m.Data != nil {
+		return m.Data
+	}
+	return []map[string]any{}
+}
+
+func hasNonEmptySteps(v any) bool {
+	switch s := v.(type) {
+	case []any:
+		return len(s) > 0
+	case []map[string]any:
+		return len(s) > 0
+	default:
+		return false
+	}
+}
+
+var (
+	planCheckboxRe = regexp.MustCompile(`^[-*•]\s*\[([ xX])\]\s+(.+)$`)
+	planNumberedRe = regexp.MustCompile(`^\d+[.)]\s+(.+)$`)
+	planBulletRe   = regexp.MustCompile(`^[-*•]\s+(.+)$`)
+)
+
+func parsePlanStepsFromText(text string) []map[string]any {
+	var steps []map[string]any
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var title, status string
+		if m := planCheckboxRe.FindStringSubmatch(line); len(m) == 3 {
+			title = strings.TrimSpace(m[2])
+			if strings.EqualFold(m[1], "x") {
+				status = "completed"
+			} else {
+				status = "pending"
+			}
+		} else if m := planNumberedRe.FindStringSubmatch(line); len(m) == 2 {
+			title = strings.TrimSpace(m[1])
+			status = "pending"
+		} else if m := planBulletRe.FindStringSubmatch(line); len(m) == 2 {
+			title = strings.TrimSpace(m[1])
+			status = "pending"
+		}
+		if title != "" {
+			steps = append(steps, map[string]any{
+				"id":     fmt.Sprintf("%d", len(steps)+1),
+				"title":  title,
+				"status": status,
+			})
+		}
+	}
+	return steps
 }
 
 func extractTurnID(p map[string]any) string {

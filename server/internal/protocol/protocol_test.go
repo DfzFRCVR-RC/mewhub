@@ -331,3 +331,169 @@ func TestLegacySchemaMigrationAndEnrichedSessionSync(t *testing.T) {
 		_ = st.Close()
 	}
 }
+
+func TestCloudReadTrackingAndWorkspaceSessionQueries(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v23.db")
+	st, err := OpenStore(StoreOptions{DBPath: dbPath, NodeID: "n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	sess, err := st.CreateSession(Session{
+		WorkspaceID:   "ws_a",
+		WorkspacePath: "/tmp/proj-a",
+		Title:         "Unread Test",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if sess.HasUnreadCompletion || sess.LastCompletedSeq != 0 || sess.LastReadSeq != 0 {
+		t.Fatalf("expected clean initial read state, got %+v", sess)
+	}
+
+	ev1, _ := st.AppendEvent(sess.SessionID, "t1", "m1", EventTurnStarted, map[string]any{"prompt": "hi"})
+	ev2, _ := st.AppendEvent(sess.SessionID, "t1", "m1", EventTurnCompleted, map[string]any{"ok": true})
+
+	// While running, HasUnreadCompletion must remain false even if last_completed_seq > last_read_seq.
+	_ = st.UpdateSessionState(sess.SessionID, SessionStateRunning, "")
+	running, err := st.MarkSessionCompleted(sess.SessionID, ev2.Seq)
+	if err != nil {
+		t.Fatalf("MarkSessionCompleted: %v", err)
+	}
+	if running.HasUnreadCompletion {
+		t.Fatalf("expected HasUnreadCompletion=false while running, got %+v", running)
+	}
+	// Transitioning to waiting_approval or draining also suppresses unread badge.
+	_ = st.UpdateSessionState(sess.SessionID, SessionStateWaitingApproval, "")
+	if wait, _ := st.GetSession(sess.SessionID); wait.HasUnreadCompletion {
+		t.Fatalf("expected HasUnreadCompletion=false while waiting_approval")
+	}
+	_ = st.UpdateSessionState(sess.SessionID, SessionStateDraining, "")
+	if drain, _ := st.GetSession(sess.SessionID); drain.HasUnreadCompletion {
+		t.Fatalf("expected HasUnreadCompletion=false while draining")
+	}
+	// Once idle, HasUnreadCompletion becomes true.
+	_ = st.UpdateSessionState(sess.SessionID, SessionStateIdle, "")
+	idle, _ := st.GetSession(sess.SessionID)
+	if !idle.HasUnreadCompletion || idle.LastCompletedSeq != ev2.Seq || idle.LastCompletedAt == 0 {
+		t.Fatalf("expected HasUnreadCompletion=true at seq %d, got %+v", ev2.Seq, idle)
+	}
+
+	// MarkSessionRead monotonicity: Device A reads ev2.Seq; Device B sends stale ev1.Seq -> stays ev2.Seq.
+	readA, err := st.MarkSessionRead(sess.SessionID, ev2.Seq)
+	if err != nil {
+		t.Fatalf("MarkSessionRead A: %v", err)
+	}
+	if readA.HasUnreadCompletion || readA.LastReadSeq != ev2.Seq || readA.LastReadAt == 0 {
+		t.Fatalf("expected read cursor at %d with unread=false, got %+v", ev2.Seq, readA)
+	}
+	readB, err := st.MarkSessionRead(sess.SessionID, ev1.Seq)
+	if err != nil {
+		t.Fatalf("MarkSessionRead B: %v", err)
+	}
+	if readB.LastReadSeq != ev2.Seq || readB.LastReadAt < readA.LastReadAt {
+		t.Fatalf("stale MarkSessionRead regressed cursor: before=%+v after=%+v", readA, readB)
+	}
+
+	// New completion without seq uses last_seq.
+	ev3, _ := st.AppendEvent(sess.SessionID, "t2", "m2", EventTurnFailed, map[string]any{"error": "boom"})
+	compFallback, _ := st.MarkSessionCompleted(sess.SessionID, 0)
+	if compFallback.LastCompletedSeq != ev3.Seq || !compFallback.HasUnreadCompletion {
+		t.Fatalf("expected fallback completed seq=%d unread=true, got %+v", ev3.Seq, compFallback)
+	}
+
+	// MarkSessionRead with seq<=0 advances to MAX(last_seq, last_completed_seq).
+	readZero, _ := st.MarkSessionRead(sess.SessionID, 0)
+	if readZero.LastReadSeq != ev3.Seq || readZero.HasUnreadCompletion {
+		t.Fatalf("expected MarkSessionRead(0) to advance to %d, got %+v", ev3.Seq, readZero)
+	}
+
+	// UpdateSessionFields Archived=true/false toggles archived & state cleanly.
+	archTrue := true
+	archived, err := st.UpdateSessionFields(sess.SessionID, SessionUpdate{Archived: &archTrue})
+	if err != nil || !archived.Archived || archived.State != SessionStateArchived {
+		t.Fatalf("expected archived=true state=archived, got %+v err=%v", archived, err)
+	}
+	archFalse := false
+	unarchived, err := st.UpdateSessionFields(sess.SessionID, SessionUpdate{Archived: &archFalse})
+	if err != nil || unarchived.Archived || unarchived.State != SessionStateIdle {
+		t.Fatalf("expected archived=false state=idle, got %+v err=%v", unarchived, err)
+	}
+
+	// ListSessionIDsByWorkspace matches by ID or non-empty path (and ignores empty path).
+	other, _ := st.CreateSession(Session{WorkspaceID: "ws_other", WorkspacePath: "", Title: "NoPath"})
+	byID, err := st.ListSessionIDsByWorkspace("ws_a", "")
+	if err != nil || len(byID) != 1 || byID[0] != sess.SessionID {
+		t.Fatalf("ListSessionIDsByWorkspace by id got %v err=%v", byID, err)
+	}
+	byPath, err := st.ListSessionIDsByWorkspace("ws_different", "/tmp/proj-a")
+	if err != nil || len(byPath) != 1 || byPath[0] != sess.SessionID {
+		t.Fatalf("ListSessionIDsByWorkspace by path got %v err=%v", byPath, err)
+	}
+	_ = other
+}
+
+func TestWorkspaceSessionMatchingAdoptAndScratchNormalization(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "projfix.db")
+	st, err := OpenStore(StoreOptions{DBPath: dbPath, NodeID: "n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	// Seed diverse legacy sessions.
+	sByID, _ := st.CreateSession(Session{WorkspaceID: "ws_1", WorkspaceName: "Old One", WorkspacePath: "/old/one", Title: "ByID"})
+	sByOldPath, _ := st.CreateSession(Session{WorkspaceID: "ws_stale", WorkspaceName: "Stale", WorkspacePath: "/old/one", Title: "ByOldPath"})
+	sOrphan, _ := st.CreateSession(Session{WorkspaceID: "ws_orphan", WorkspaceName: "Orphan", WorkspacePath: "/orphan/dir", Title: "Orphan"})
+	sScratchDirty, _ := st.CreateSession(Session{WorkspaceID: "_none", WorkspaceName: "No Project", WorkspacePath: "/data/scratch", Title: "ScratchDirty"})
+	sScratchByPath, _ := st.CreateSession(Session{WorkspaceID: "ws_legacy_scratch", WorkspaceName: "Scratch", WorkspacePath: "/data/scratch", Title: "ScratchByPath"})
+	sOther, _ := st.CreateSession(Session{WorkspaceID: "ws_keep", WorkspaceName: "Keep", WorkspacePath: "/keep/dir", Title: "Keep"})
+
+	// UpdateWorkspaceSessionsMatching updates both matching workspace_id and matching oldPath.
+	if err := st.UpdateWorkspaceSessionsMatching("ws_1", "/old/one", "New One", "/new/one"); err != nil {
+		t.Fatalf("UpdateWorkspaceSessionsMatching: %v", err)
+	}
+	for _, sid := range []string{sByID.SessionID, sByOldPath.SessionID} {
+		got, _ := st.GetSession(sid)
+		if got.WorkspaceID != "ws_1" || got.WorkspaceName != "New One" || got.WorkspacePath != "/new/one" {
+			t.Fatalf("session %s not updated: %+v", sid, got)
+		}
+	}
+	if keep, _ := st.GetSession(sOther.SessionID); keep.WorkspaceID != "ws_keep" || keep.WorkspacePath != "/keep/dir" {
+		t.Fatalf("unrelated session modified: %+v", keep)
+	}
+
+	// Empty guards are safe no-ops.
+	if err := st.UpdateWorkspaceSessionsMatching("", "", "Bad", "/bad"); err != nil {
+		t.Fatalf("empty UpdateWorkspaceSessionsMatching err=%v", err)
+	}
+	if n, err := st.AdoptWorkspaceSessions("", "ws_1", "New One", "/new/one"); err != nil || n != 0 {
+		t.Fatalf("empty AdoptWorkspaceSessions = (%d, %v)", n, err)
+	}
+
+	// AdoptWorkspaceSessions matches by workspace_id OR workspace_path and returns rows affected.
+	nAdopted, err := st.AdoptWorkspaceSessions("/orphan/dir", "ws_adopted", "Adopted", "/adopted/dir")
+	if err != nil || nAdopted != 1 {
+		t.Fatalf("AdoptWorkspaceSessions = (%d, %v), want (1, nil)", nAdopted, err)
+	}
+	if got, _ := st.GetSession(sOrphan.SessionID); got.WorkspaceID != "ws_adopted" || got.WorkspaceName != "Adopted" || got.WorkspacePath != "/adopted/dir" {
+		t.Fatalf("adopted session mismatch: %+v", got)
+	}
+
+	// NormalizeScratchSessions clears _none rows and rows pointing to scratch dirs (deduped, ignoring empties).
+	nNorm, err := st.NormalizeScratchSessions([]string{"", "  ", "/data/scratch", "/data/scratch"})
+	if err != nil || nNorm != 2 {
+		t.Fatalf("NormalizeScratchSessions = (%d, %v), want (2, nil)", nNorm, err)
+	}
+	for _, sid := range []string{sScratchDirty.SessionID, sScratchByPath.SessionID} {
+		got, _ := st.GetSession(sid)
+		if got.WorkspaceID != "_none" || got.WorkspaceName != "" || got.WorkspacePath != "" {
+			t.Fatalf("scratch session %s not normalized: %+v", sid, got)
+		}
+	}
+	// Second run is idempotent (0 rows affected).
+	if nAgain, err := st.NormalizeScratchSessions([]string{"/data/scratch"}); err != nil || nAgain != 0 {
+		t.Fatalf("second NormalizeScratchSessions = (%d, %v), want (0, nil)", nAgain, err)
+	}
+}

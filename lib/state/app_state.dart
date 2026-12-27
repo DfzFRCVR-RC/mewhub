@@ -35,6 +35,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   List<ConversationSummary> conversations = [];
+  List<ConversationSummary> _archivedConversations = [];
+  List<ConversationSummary> get archivedConversations => List<ConversationSummary>.unmodifiable(_archivedConversations);
   Set<String> favoriteIds = {};
   ChatController? _chat;
   final Map<String, ChatController> _sessions = {};
@@ -94,6 +96,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> refreshList() async {
     conversations = await db.listConversations();
+    _archivedConversations = await db.listArchivedConversations();
     listRevision.value++;
     notifyListeners();
   }
@@ -260,6 +263,24 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
     await db.deleteConversation(id);
     if (_chat?.conversation.id == id) newChat();
+    await refreshList();
+  }
+
+  Future<void> archiveConversation(String id) async {
+    final wasOpen = _chat?.conversation.id == id;
+    await db.setConversationArchived(id, true);
+    await refreshList();
+    if (wasOpen) {
+      if (conversations.isNotEmpty) {
+        await openConversation(conversations.first.id);
+      } else {
+        newChat();
+      }
+    }
+  }
+
+  Future<void> unarchiveConversation(String id) async {
+    await db.setConversationArchived(id, false);
     await refreshList();
   }
 

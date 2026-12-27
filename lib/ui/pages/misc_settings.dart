@@ -71,6 +71,8 @@ class DefaultModelsPage extends StatelessWidget {
       },
     );
 
+    final effectiveChat = s.findModel(s.chatModelId) ?? s.allModels(type: ModelType.chat).firstOrNull;
+
     return Scaffold(
       appBar: AppBar(title: Text(t('默认模型', 'Default models'))),
       body: ListView(
@@ -82,9 +84,9 @@ class DefaultModelsPage extends StatelessWidget {
               row(
                 Icons.chat_bubble_outline_rounded,
                 t('对话模型', 'Chat model'),
-                t('未设置', 'Not set'),
-                s.chatModelId,
-                (v) => s.copyWith(chatModelId: v, lastChatModelId: null),
+                t('未添加模型', 'No models yet'),
+                effectiveChat?.model.id,
+                (v) => s.copyWith(chatModelId: v ?? s.chatModelId, lastChatModelId: null),
                 allowNone: false,
                 color: scheme.primary,
               ),

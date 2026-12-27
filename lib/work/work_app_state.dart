@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../core/accent_colors.dart';
 import '../core/net.dart';
 import '../core/util.dart';
 import '../data/database.dart';
 import '../data/proxy_config.dart';
+import '../state/notifications.dart';
 import '../state/settings_store.dart';
 import 'work_crypto.dart';
 import 'work_models.dart';
@@ -69,6 +71,7 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
   final Map<String, Timer> _updateDismissTimers = {};
   final Set<String> _remoteRestartSignaled = {};
+  final Set<String> _notifiedCompletions = {};
   final Map<String, List<WorkSyncConflict>> _conflictsByNode = {};
   final Map<String, WorkVaultSyncStatus> _syncStatusByNode = {};
   final Map<String, Future<void>> _syncingSessionsByNode = {};
@@ -78,6 +81,7 @@ class WorkAppState extends ChangeNotifier {
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
+  bool _isAppInForeground = true;
   bool _initialized = false;
   bool _disposed = false;
 
@@ -85,8 +89,13 @@ class WorkAppState extends ChangeNotifier {
 
   AppWorkspaceMode get mode => _mode;
   bool get isWorkMode => _mode == AppWorkspaceMode.work;
+  bool get isAppInForeground => _isAppInForeground;
   bool get isInitialized => _initialized;
   String get clientAppVersion => _clientAppVersion;
+
+  void setAppInForeground(bool inForeground) {
+    _isAppInForeground = inForeground;
+  }
 
   @visibleForTesting
   void setClientAppVersionForTest(String version) {
@@ -113,6 +122,47 @@ class WorkAppState extends ChangeNotifier {
 
   List<WorkSession> get sessions => List<WorkSession>.unmodifiable(_sessions);
   List<WorkSession> sessionsForNode(String nodeId) => _sessions.where((s) => s.nodeId == nodeId).toList();
+
+  List<WorkSession> runningSessionsForNode(String nodeId) => _sessions.where((s) {
+    if (s.nodeId != nodeId || s.archived) return false;
+    final controller = _controllers[s.id];
+    final effectiveState = controller != null ? controller.sessionState : s.state;
+    return effectiveState.isActive;
+  }).toList();
+
+  List<WorkSession> unreadCompletedSessionsForNode(String nodeId) => _sessions.where((s) {
+    if (s.nodeId != nodeId || s.archived) return false;
+    final controller = _controllers[s.id];
+    final effectiveState = controller != null ? controller.sessionState : s.state;
+    final effectiveCompleted = controller != null && controller.session.lastCompletedSeq > s.lastCompletedSeq
+        ? controller.session.lastCompletedSeq
+        : s.lastCompletedSeq;
+    final effectiveRead = controller != null && controller.session.lastReadSeq > s.lastReadSeq
+        ? controller.session.lastReadSeq
+        : s.lastReadSeq;
+    return effectiveCompleted > 0 && effectiveCompleted > effectiveRead && !effectiveState.isActive;
+  }).toList();
+
+  int get unreadCompletedSessionCount {
+    var count = 0;
+    for (final s in _sessions) {
+      if (s.archived) continue;
+      final controller = _controllers[s.id];
+      final effectiveState = controller != null ? controller.sessionState : s.state;
+      final effectiveCompleted = controller != null && controller.session.lastCompletedSeq > s.lastCompletedSeq
+          ? controller.session.lastCompletedSeq
+          : s.lastCompletedSeq;
+      final effectiveRead = controller != null && controller.session.lastReadSeq > s.lastReadSeq
+          ? controller.session.lastReadSeq
+          : s.lastReadSeq;
+      if (effectiveCompleted > 0 && effectiveCompleted > effectiveRead && !effectiveState.isActive) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  int unreadCompletedCountForNode(String nodeId) => unreadCompletedSessionsForNode(nodeId).length;
 
   String? get activeSessionId => _activeSessionId;
   WorkSession? get activeSession {
@@ -268,6 +318,7 @@ class WorkAppState extends ChangeNotifier {
   /// Called when the mobile app returns to foreground to immediately reconnect
   /// strictly the active node and refresh its sessions, workspaces, and skills.
   Future<void> onAppResumed() async {
+    _isAppInForeground = true;
     if (_disposed) return;
     final nodeId = _activeNodeId;
     if (nodeId == null) return;
@@ -289,6 +340,12 @@ class WorkAppState extends ChangeNotifier {
   void setMode(AppWorkspaceMode next) {
     if (_mode == next) return;
     _mode = next;
+    if (next == AppWorkspaceMode.work && _isAppInForeground && _activeSessionId != null) {
+      final s = activeSession;
+      if (s != null && s.lastCompletedSeq > s.lastReadSeq) {
+        unawaited(markSessionRead(s.id));
+      }
+    }
     notifyListeners();
   }
 
@@ -596,6 +653,7 @@ class WorkAppState extends ChangeNotifier {
     String? branch,
     bool gitInit = false,
     String? githubToken,
+    String? adoptKey,
   }) async {
     final nodeId = _activeNodeId;
     if (nodeId == null) throw StateError('No active Work node selected');
@@ -603,16 +661,42 @@ class WorkAppState extends ChangeNotifier {
     final effectiveToken = (githubToken != null && githubToken.trim().isNotEmpty)
         ? githubToken.trim()
         : (mode == 'clone' ? await store.getGithubToken() : '');
-    final created = await transport.createWorkspace(
-      mode: mode,
-      name: name,
-      path: path,
-      repoUrl: repoUrl,
-      branch: branch,
-      gitInit: gitInit,
-      githubToken: effectiveToken.isEmpty ? null : effectiveToken,
-    );
+    final trimmedPath = path?.trim();
+    final hasPath = trimmedPath != null && trimmedPath.isNotEmpty;
+    WorkWorkspaceInfo created;
+    try {
+      created = await transport.createWorkspace(
+        mode: mode,
+        name: name,
+        path: hasPath ? trimmedPath : null,
+        repoUrl: repoUrl,
+        branch: branch,
+        gitInit: gitInit,
+        githubToken: effectiveToken.isEmpty ? null : effectiveToken,
+        adoptKey: adoptKey,
+      );
+    } on ApiException catch (e) {
+      if (hasPath || (mode != 'create' && mode != 'clone') || !_isPathRequiredError(e)) {
+        rethrow;
+      }
+      final base = store.value.work.githubDefaultCloneDir.trim();
+      final slug = mode == 'clone' ? _deriveRepoSlug(repoUrl, name) : _sanitizeWorkspaceSlug(name ?? '');
+      final fallbackPath = _legacyFallbackWorkspacePath(base, slug);
+      created = await transport.createWorkspace(
+        mode: mode,
+        name: name,
+        path: fallbackPath,
+        repoUrl: repoUrl,
+        branch: branch,
+        gitInit: gitInit,
+        githubToken: effectiveToken.isEmpty ? null : effectiveToken,
+        adoptKey: adoptKey,
+      );
+    }
     await refreshActiveWorkspaces();
+    if (adoptKey != null && adoptKey.trim().isNotEmpty) {
+      await refreshNodeSessions(nodeId);
+    }
     return created;
   }
 
@@ -624,9 +708,11 @@ class WorkAppState extends ChangeNotifier {
     String? name,
     String? path,
     bool createIfMissing = false,
+    bool moveFiles = false,
     String? defaultEngine,
     String? defaultModel,
     String? approvalPolicy,
+    bool? sandboxNetwork,
   }) async {
     final nodeId = _activeNodeId;
     if (nodeId == null) throw StateError('No active Work node selected');
@@ -639,15 +725,19 @@ class WorkAppState extends ChangeNotifier {
       }
     }
     final oldPath = oldWorkspace?.path;
+    final normalizedOldPath = oldPath == null ? '' : _normalizeWorkspacePath(oldPath);
     final updated = await transport.updateWorkspace(
       workspaceId,
       name: name,
       path: path,
       createIfMissing: createIfMissing,
+      moveFiles: moveFiles,
       defaultEngine: defaultEngine,
       defaultModel: defaultModel,
       approvalPolicy: approvalPolicy,
+      sandboxNetwork: sandboxNetwork,
     );
+    final normalizedUpdatedPath = _normalizeWorkspacePath(updated.path);
     if (!_disposed && _activeNodeId == nodeId) {
       final nextWorkspaces = [..._activeWorkspaces];
       final idx = nextWorkspaces.indexWhere((w) => w.id == workspaceId || w.id == updated.id);
@@ -657,14 +747,18 @@ class WorkAppState extends ChangeNotifier {
         nextWorkspaces.add(updated);
       }
       _activeWorkspaces = nextWorkspaces;
+      final selectedFilter = _selectedWorkspaceFilter;
       if (updated.id.isNotEmpty &&
-          ((oldPath != null && oldPath.isNotEmpty && _selectedWorkspaceFilter == oldPath) ||
-              _selectedWorkspaceFilter == workspaceId)) {
+          ((normalizedOldPath.isNotEmpty &&
+                  selectedFilter != null &&
+                  _normalizeWorkspacePath(selectedFilter) == normalizedOldPath) ||
+              selectedFilter == workspaceId)) {
         _selectedWorkspaceFilter = updated.id;
       }
     }
 
-    final pathChanged = oldPath != null && oldPath.isNotEmpty && updated.path.isNotEmpty && updated.path != oldPath;
+    final pathChanged =
+        normalizedOldPath.isNotEmpty && normalizedUpdatedPath.isNotEmpty && normalizedUpdatedPath != normalizedOldPath;
     final seenIds = <String>{};
     final candidates = <WorkSession>[];
     for (final session in _sessions) {
@@ -680,7 +774,8 @@ class WorkAppState extends ChangeNotifier {
     }
     for (final session in candidates) {
       final matchesId = session.workspacePath == workspaceId;
-      final matchesOldPath = oldPath != null && oldPath.isNotEmpty && session.workspacePath == oldPath;
+      final matchesOldPath =
+          normalizedOldPath.isNotEmpty && _normalizeWorkspacePath(session.workspacePath) == normalizedOldPath;
       if (!matchesId && !matchesOldPath) continue;
       final nextPath = (matchesOldPath && pathChanged) ? updated.path : session.workspacePath;
       final nextName = updated.name.isNotEmpty ? updated.name : session.workspaceName;
@@ -697,13 +792,153 @@ class WorkAppState extends ChangeNotifier {
     return updated;
   }
 
-  /// Deletes a workspace registration on the active node and refreshes caches.
-  Future<void> deleteProjectWorkspace(String workspaceId, {bool deleteFiles = false}) async {
+  /// Adopts an orphaned workspace key or unregistered directory on the active
+  /// node, falling back to [WorkTransportClient.createWorkspace] on older
+  /// daemons without `POST /api/v1/workspaces/adopt`.
+  Future<WorkWorkspaceInfo> adoptProjectWorkspace({
+    required String workspaceKey,
+    String? name,
+    String? path,
+    bool createIfMissing = false,
+  }) async {
     final nodeId = _activeNodeId;
     if (nodeId == null) throw StateError('No active Work node selected');
     final transport = await _requireTransport(nodeId);
-    await transport.deleteWorkspace(workspaceId, deleteFiles: deleteFiles);
-    if (_selectedWorkspaceFilter == workspaceId) {
+    final trimmedKey = workspaceKey.trim();
+    final trimmedPath = path?.trim();
+    final effectivePath = (trimmedPath != null && trimmedPath.isNotEmpty) ? trimmedPath : null;
+    WorkWorkspaceInfo adopted;
+    try {
+      adopted = await transport.adoptWorkspace(
+        workspaceKey: trimmedKey,
+        name: name,
+        path: effectivePath,
+        createIfMissing: createIfMissing,
+      );
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      adopted = await transport.createWorkspace(
+        mode: createIfMissing ? 'create' : 'existing',
+        name: name,
+        path: effectivePath ?? trimmedKey,
+      );
+    }
+    await refreshActiveWorkspaces();
+    await refreshNodeSessions(nodeId);
+    return adopted;
+  }
+
+  /// Lists subdirectories on [nodeId] for remote folder browsing.
+  Future<WorkRemoteDirListing> listRemoteDirs(String nodeId, {String? path, bool includeHidden = false}) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.listRemoteDirs(path: path, includeHidden: includeHidden);
+  }
+
+  /// Deletes a workspace registration on the active node and refreshes caches.
+  ///
+  /// When [deleteSessions] is true, passes `delete_sessions=1` to the server,
+  /// falls back to [WorkTransportClient.bulkDeleteSessions] on older daemons if
+  /// matching sessions remain, and cleans matching local sessions & controllers.
+  Future<void> deleteProjectWorkspace(
+    String workspaceId, {
+    bool deleteFiles = false,
+    bool deleteSessions = false,
+  }) async {
+    final nodeId = _activeNodeId;
+    if (nodeId == null) throw StateError('No active Work node selected');
+    final transport = await _requireTransport(nodeId);
+
+    WorkWorkspaceInfo? existingWs;
+    for (final ws in _activeWorkspaces) {
+      if (ws.id == workspaceId || ws.path == workspaceId) {
+        existingWs = ws;
+        break;
+      }
+    }
+    final wsPath = existingWs?.path ?? '';
+    final wsId = existingWs?.id ?? workspaceId;
+
+    final matchingIds = <String>{};
+    if (deleteSessions) {
+      for (final s in _sessions) {
+        if (s.nodeId == nodeId &&
+            (s.workspacePath == workspaceId ||
+                s.workspacePath == wsId ||
+                (wsPath.isNotEmpty && s.workspacePath == wsPath))) {
+          matchingIds.add(s.id);
+        }
+      }
+      final stored = await db.listWorkSessions(nodeId: nodeId);
+      for (final s in stored) {
+        if (s.workspacePath == workspaceId ||
+            s.workspacePath == wsId ||
+            (wsPath.isNotEmpty && s.workspacePath == wsPath)) {
+          matchingIds.add(s.id);
+        }
+      }
+    }
+
+    await transport.deleteWorkspace(workspaceId, deleteFiles: deleteFiles, deleteSessions: deleteSessions);
+
+    if (deleteSessions && matchingIds.isNotEmpty) {
+      try {
+        final remoteAll = await transport.listRemoteSessions(includeArchived: true);
+        final stillThere = remoteAll.where((s) => matchingIds.contains(s.id)).map((s) => s.id).toList();
+        if (stillThere.isNotEmpty) {
+          await transport.bulkDeleteSessions(stillThere, hardDelete: true);
+        }
+      } catch (_) {}
+      for (final sid in matchingIds) {
+        unawaited(transport.unsubscribeSession(sid).catchError((Object _) {}));
+        await _removeLocalSession(sid);
+      }
+    }
+
+    if (_selectedWorkspaceFilter == workspaceId || (wsPath.isNotEmpty && _selectedWorkspaceFilter == wsPath)) {
+      _selectedWorkspaceFilter = null;
+    }
+    await refreshActiveWorkspaces();
+  }
+
+  /// Purges an orphaned project group (workspace key not in registered list),
+  /// falling back to `bulkDeleteSessions` on older servers without `purge-orphan`.
+  Future<void> deleteOrphanProject(
+    String workspaceKey,
+    List<String> sessionIds, {
+    bool deleteFiles = true,
+    bool deleteSessions = true,
+  }) async {
+    final nodeId = _activeNodeId;
+    if (nodeId == null) throw StateError('No active Work node selected');
+    final transport = await _requireTransport(nodeId);
+
+    try {
+      await transport.purgeOrphanWorkspace(workspaceKey, deleteFiles: deleteFiles, deleteSessions: deleteSessions);
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      if (deleteSessions && sessionIds.isNotEmpty) {
+        try {
+          await transport.bulkDeleteSessions(sessionIds, hardDelete: true);
+        } on ApiException catch (bulkErr) {
+          if (bulkErr.status != 404 && bulkErr.status != 405) rethrow;
+        }
+      }
+    }
+
+    if (deleteSessions) {
+      final toRemove = <String>{...sessionIds};
+      for (final s in _sessions) {
+        if (s.nodeId == nodeId && s.workspacePath == workspaceKey) {
+          toRemove.add(s.id);
+        }
+      }
+      for (final sid in toRemove) {
+        unawaited(transport.unsubscribeSession(sid).catchError((Object _) {}));
+        await _removeLocalSession(sid);
+      }
+    }
+
+    if (_selectedWorkspaceFilter == workspaceKey) {
       _selectedWorkspaceFilter = null;
     }
     await refreshActiveWorkspaces();
@@ -712,7 +947,8 @@ class WorkAppState extends ChangeNotifier {
   // ---------------------------------------------------------------- sessions
 
   /// Opens [sessionId], ensuring its [WorkSessionController] is hydrated from
-  /// SQLite, catches up missing remote history when connected, and subscribes
+  /// SQLite, auto-binding a concrete model if unset, marking unread completions
+  /// read, catching up missing remote history when connected, and subscribing
   /// from its latest locally persisted sequence cursor.
   Future<WorkSessionController> openSession(String sessionId) async {
     final session = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
@@ -722,6 +958,25 @@ class WorkAppState extends ChangeNotifier {
     _activeSessionId = session.id;
     _activeNodeId = session.nodeId;
     final controller = await _ensureController(session);
+
+    if (controller.session.modelRef.trim().isEmpty) {
+      final resolvedModel = resolveEffectiveWorkModelRef(
+        store.value,
+        controller: controller,
+        session: controller.session,
+        node: _findNode(session.nodeId),
+        nodeSessions: sessionsForNode(session.nodeId),
+      );
+      if (resolvedModel.isNotEmpty) {
+        await controller.updateModelRef(resolvedModel);
+      }
+    }
+
+    if (controller.session.lastCompletedSeq > controller.session.lastReadSeq ||
+        session.lastCompletedSeq > session.lastReadSeq) {
+      unawaited(markSessionRead(session.id));
+    }
+
     final transport = _transports[session.nodeId];
     if (transport != null && transport.isConnected) {
       unawaited(
@@ -730,6 +985,12 @@ class WorkAppState extends ChangeNotifier {
             .catchError((Object _) => 0)
             .then((_) async {
               if (_disposed || !transport.isConnected) return;
+              if (_activeSessionId == session.id &&
+                  _mode == AppWorkspaceMode.work &&
+                  _isAppInForeground &&
+                  controller.session.lastCompletedSeq > controller.session.lastReadSeq) {
+                unawaited(markSessionRead(session.id));
+              }
               await transport.subscribeSession(session.id, lastSeq: controller.lastSeq);
             })
             .catchError((Object _) {}),
@@ -737,6 +998,79 @@ class WorkAppState extends ChangeNotifier {
     }
     notifyListeners();
     return controller;
+  }
+
+  /// Marks [sessionId] read locally immediately and notifies the remote daemon
+  /// so read state stays synced across devices.
+  Future<void> markSessionRead(String sessionId, {int? seq}) async {
+    final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (existing == null) return;
+    final controller = _controllers[sessionId];
+    final base = controller?.session ?? existing;
+    var targetSeq = seq ?? 0;
+    if (base.lastCompletedSeq > targetSeq) targetSeq = base.lastCompletedSeq;
+    if (existing.lastCompletedSeq > targetSeq) targetSeq = existing.lastCompletedSeq;
+    if ((controller?.lastSeq ?? 0) > targetSeq) targetSeq = controller!.lastSeq;
+    if (base.lastReadSeq > targetSeq) targetSeq = base.lastReadSeq;
+    if (targetSeq <= 0 || targetSeq <= base.lastReadSeq) return;
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final updated = base.copyWith(lastReadSeq: targetSeq, lastReadAtMs: nowMs);
+    await db.saveWorkSession(updated);
+    _upsertSessionInMemory(updated);
+    controller?.mergeRemoteMetadata(updated);
+    if (!_disposed) notifyListeners();
+
+    final transport = _transports[existing.nodeId];
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.markSessionRead(sessionId, lastReadSeq: targetSeq).catchError((Object _) {}));
+    }
+  }
+
+  /// Lists archived remote sessions on [nodeId].
+  Future<List<WorkSession>> listArchivedRemoteSessions(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    final all = await transport.listRemoteSessions(includeArchived: true);
+    return all.where((s) => s.archived || s.state == WorkSessionState.archived).toList();
+  }
+
+  /// Restores an archived remote session into local storage and memory.
+  Future<WorkSession?> unarchiveSession(String sessionId, {String? nodeId}) async {
+    final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    final targetNodeId = nodeId ?? existing?.nodeId ?? _activeNodeId;
+    if (targetNodeId == null) return null;
+    final transport = await _requireTransport(targetNodeId);
+    final restored = await transport.unarchiveRemoteSession(sessionId);
+    if (restored != null) {
+      final normalized = restored.copyWith(nodeId: targetNodeId, archived: false);
+      await db.saveWorkSession(normalized);
+      _upsertSessionInMemory(normalized);
+      if (!_disposed) notifyListeners();
+      return normalized;
+    }
+    await refreshNodeSessions(targetNodeId);
+    return _findSession(sessionId);
+  }
+
+  /// Downloads a file from a remote workspace on [nodeId] with progress callbacks.
+  Future<DownloadedWorkFile> downloadWorkspaceFile(
+    String nodeId,
+    String workspaceId,
+    String path, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.downloadWorkspaceFile(workspaceId, path, onProgress: onProgress);
+  }
+
+  /// Downloads a file from the remote scratch cache on [nodeId] with progress callbacks.
+  Future<DownloadedWorkFile> downloadScratchFile(
+    String nodeId,
+    String relPath, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.downloadScratchFile(relPath, onProgress: onProgress);
   }
 
   /// Creates a new remote (or offline-ready local) work session on [nodeId].
@@ -755,9 +1089,31 @@ class WorkAppState extends ChangeNotifier {
       throw StateError('No remote Work node configured');
     }
 
-    final effectiveWorkspace = (workspacePath != null && workspacePath.trim().isNotEmpty)
-        ? workspacePath.trim()
-        : targetNode.defaultWorkspace;
+    final String effectiveWorkspace;
+    if (workspacePath != null && workspacePath.trim().isNotEmpty) {
+      effectiveWorkspace = workspacePath.trim();
+    } else {
+      final defaultWs = targetNode.defaultWorkspace.trim();
+      if (_activeNodeId == targetNode.id &&
+          _activeWorkspaces.isNotEmpty &&
+          defaultWs.isNotEmpty &&
+          defaultWs != '_none') {
+        final normalizedDefault = _normalizeWorkspacePath(defaultWs);
+        final matches = _activeWorkspaces.any(
+          (ws) =>
+              ws.id == defaultWs ||
+              (ws.path.trim().isNotEmpty && _normalizeWorkspacePath(ws.path) == normalizedDefault),
+        );
+        if (matches) {
+          effectiveWorkspace = defaultWs;
+        } else {
+          final first = _activeWorkspaces.first;
+          effectiveWorkspace = first.id.isNotEmpty ? first.id : first.path;
+        }
+      } else {
+        effectiveWorkspace = defaultWs;
+      }
+    }
     final effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
     final effectiveEffort = reasoningEffort ?? targetNode.defaultReasoningEffort;
     final effectiveTier = effectiveEffort.isUltra
@@ -766,8 +1122,13 @@ class WorkAppState extends ChangeNotifier {
     final effectiveEngineId = (engineId != null && engineId.trim().isNotEmpty)
         ? engineId.trim()
         : targetNode.defaultEngineId;
-    final rawModel = modelRef ?? targetNode.defaultModelRef;
-    final effectiveModel = rawModel.isEmpty ? '' : canonicalWorkModelRef(store.value, rawModel);
+    final explicitModel = modelRef?.trim() ?? '';
+    final effectiveModel = explicitModel.isNotEmpty
+        ? canonicalWorkModelRef(store.value, explicitModel)
+        : resolveEffectiveWorkModelRef(store.value, node: targetNode, nodeSessions: sessionsForNode(targetNode.id));
+    if (effectiveModel.isNotEmpty) {
+      _rememberNodeModel(targetNode.id, effectiveModel);
+    }
 
     WorkSession session;
     final transport = _transports[targetNode.id];
@@ -1677,7 +2038,7 @@ class WorkAppState extends ChangeNotifier {
     final mergedList = <WorkSession>[];
 
     for (final remote in remoteSessions) {
-      if (remote.state == WorkSessionState.archived) continue;
+      if (remote.archived || remote.state == WorkSessionState.archived) continue;
       remoteIds.add(remote.id);
       remoteSeqById[remote.id] = remote.lastAckedSeq;
 
@@ -1742,13 +2103,31 @@ class WorkAppState extends ChangeNotifier {
   }
 
   WorkSession _mergeRemoteSession(String nodeId, WorkSession remote, WorkSession? local, int localMaxSeq) {
-    final effectiveWorkspaceName = remote.workspaceName.isNotEmpty
-        ? remote.workspaceName
-        : (local?.workspaceName ?? '');
+    final isNoProject = remote.isNoProject;
+    final effectiveWorkspacePath = isNoProject
+        ? '_none'
+        : (remote.workspacePath.isNotEmpty ? remote.workspacePath : (local?.workspacePath ?? ''));
+    final effectiveWorkspaceName = isNoProject
+        ? ''
+        : (remote.workspaceName.isNotEmpty ? remote.workspaceName : (local?.workspaceName ?? ''));
+    final localCompletedSeq = local?.lastCompletedSeq ?? 0;
+    final localCompletedAtMs = local?.lastCompletedAtMs ?? 0;
+    final mergedCompletedSeq = remote.lastCompletedSeq > localCompletedSeq
+        ? remote.lastCompletedSeq
+        : localCompletedSeq;
+    final mergedCompletedAtMs = remote.lastCompletedSeq > localCompletedSeq
+        ? remote.lastCompletedAtMs
+        : (remote.lastCompletedAtMs > localCompletedAtMs ? remote.lastCompletedAtMs : localCompletedAtMs);
+    final localReadSeq = local?.lastReadSeq ?? 0;
+    final localReadAtMs = local?.lastReadAtMs ?? 0;
+    final mergedReadSeq = remote.lastReadSeq > localReadSeq ? remote.lastReadSeq : localReadSeq;
+    final mergedReadAtMs = remote.lastReadSeq > localReadSeq
+        ? remote.lastReadAtMs
+        : (remote.lastReadAtMs > localReadAtMs ? remote.lastReadAtMs : localReadAtMs);
     return WorkSession(
       id: remote.id,
       nodeId: nodeId,
-      workspacePath: remote.workspacePath.isNotEmpty ? remote.workspacePath : (local?.workspacePath ?? ''),
+      workspacePath: effectiveWorkspacePath,
       workspaceName: effectiveWorkspaceName,
       gitBranch: remote.gitBranch.isNotEmpty ? remote.gitBranch : (local?.gitBranch ?? ''),
       title: remote.title,
@@ -1770,6 +2149,11 @@ class WorkAppState extends ChangeNotifier {
       filesChanged: remote.filesChanged > 0 ? remote.filesChanged : (local?.filesChanged ?? 0),
       additions: remote.additions > 0 ? remote.additions : (local?.additions ?? 0),
       deletions: remote.deletions > 0 ? remote.deletions : (local?.deletions ?? 0),
+      lastCompletedSeq: mergedCompletedSeq,
+      lastCompletedAtMs: mergedCompletedAtMs,
+      lastReadSeq: mergedReadSeq,
+      lastReadAtMs: mergedReadAtMs,
+      archived: remote.archived,
       createdAt: local?.createdAt ?? remote.createdAt,
       updatedAt: remote.updatedAt,
       snapshotJson: local?.snapshotJson ?? remote.snapshotJson,
@@ -1911,6 +2295,13 @@ class WorkAppState extends ChangeNotifier {
     }
     final controller = await _ensureController(session);
     await controller.applyIncomingEvent(ev);
+    if (ev.type == 'turn.completed' || ev.type == 'turn.failed') {
+      if (ev.sessionId == _activeSessionId && _mode == AppWorkspaceMode.work && _isAppInForeground) {
+        unawaited(markSessionRead(ev.sessionId, seq: ev.seq));
+      } else {
+        _maybeNotifyCompletion(controller.session);
+      }
+    }
   }
 
   Future<void> _handleNodeBroadcastEvent(String nodeId, WorkEvent ev) async {
@@ -1924,7 +2315,7 @@ class WorkAppState extends ChangeNotifier {
           ...sessMap,
           if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': nodeId,
         });
-        if (parsed.state == WorkSessionState.archived) {
+        if (parsed.archived || parsed.state == WorkSessionState.archived) {
           await _removeLocalSession(parsed.id);
           return;
         }
@@ -1936,6 +2327,13 @@ class WorkAppState extends ChangeNotifier {
         _upsertSessionInMemory(merged);
         _controllers[merged.id]?.mergeRemoteMetadata(merged);
         notifyListeners();
+        if (merged.hasUnreadCompletion) {
+          if (merged.id == _activeSessionId && _mode == AppWorkspaceMode.work && _isAppInForeground) {
+            unawaited(markSessionRead(merged.id, seq: merged.lastCompletedSeq));
+          } else {
+            _maybeNotifyCompletion(merged);
+          }
+        }
         final transport = _transports[nodeId];
         if (transport != null && transport.isConnected && (merged.id == _activeSessionId || merged.state.isActive)) {
           if (remoteSeq > localMaxSeq) {
@@ -1996,6 +2394,35 @@ class WorkAppState extends ChangeNotifier {
     }
   }
 
+  void _maybeNotifyCompletion(WorkSession session) {
+    if (!store.value.display.notifyOnFinish) return;
+    if (!session.hasUnreadCompletion) return;
+    final dedupKey = '${session.id}:${session.lastCompletedSeq}';
+    if (!_notifiedCompletions.add(dedupKey)) return;
+    final title = session.title.trim().isEmpty ? 'MewHub Work' : session.title.trim();
+    final body = session.lastPreview.trim().isNotEmpty
+        ? session.lastPreview.trim()
+        : (session.state == WorkSessionState.error ? 'Task failed' : 'Task completed');
+    unawaited(
+      Notifier.showDone(
+        title,
+        body,
+        conversationId: 'work:${session.id}',
+        accent: accentColorAt(store.value.accentIndex),
+      ),
+    );
+  }
+
+  void _rememberNodeModel(String nodeId, String modelRef) {
+    final canonical = canonicalWorkModelRef(store.value, modelRef);
+    if (canonical.isEmpty) return;
+    final node = _findNode(nodeId);
+    if (node == null || node.defaultModelRef == canonical) return;
+    final updated = node.copyWith(defaultModelRef: canonical);
+    _upsertNodeInMemory(updated);
+    unawaited(db.saveWorkNode(updated).catchError((Object _) {}));
+  }
+
   Future<void> _removeLocalSession(String sessionId) async {
     _controllers.remove(sessionId)?.dispose();
     await db.deleteWorkSession(sessionId);
@@ -2017,6 +2444,7 @@ class WorkAppState extends ChangeNotifier {
       db: db,
       transportProvider: () => _transports[session.nodeId],
       modelRefNormalizer: (ref) => canonicalWorkModelRef(store.value, ref),
+      onModelUsed: (ref) => _rememberNodeModel(session.nodeId, ref),
       onSessionChanged: (updated) {
         _upsertSessionInMemory(updated);
         notifyListeners();
@@ -2131,4 +2559,50 @@ class WorkAppState extends ChangeNotifier {
     _transports.clear();
     super.dispose();
   }
+}
+
+String _normalizeWorkspacePath(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed == '/') return trimmed;
+  final stripped = trimmed.replaceAll(RegExp(r'/+$'), '');
+  return stripped.isEmpty ? '/' : stripped;
+}
+
+String _sanitizeWorkspaceSlug(String raw) {
+  var s = raw.trim();
+  s = s.replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1f\x7f\s]+'), '-');
+  s = s.replaceAll('..', '-');
+  s = s.replaceAll(RegExp(r'-{2,}'), '-');
+  s = s.replaceAll(RegExp(r'^[\s.\-]+|[\s.\-]+$'), '');
+  return s.isEmpty ? 'project' : s;
+}
+
+String _deriveRepoSlug(String? repoUrl, String? fallbackName) {
+  final raw = repoUrl?.trim() ?? '';
+  if (raw.isNotEmpty) {
+    final cleaned = raw.replaceAll(RegExp(r'/+$'), '');
+    final slashIdx = cleaned.lastIndexOf('/');
+    final colonIdx = cleaned.lastIndexOf(':');
+    final cut = slashIdx >= colonIdx ? slashIdx : colonIdx;
+    var segment = (cut >= 0 && cut < cleaned.length - 1) ? cleaned.substring(cut + 1) : cleaned;
+    if (segment.toLowerCase().endsWith('.git')) {
+      segment = segment.substring(0, segment.length - 4);
+    }
+    if (segment.trim().isNotEmpty) {
+      return _sanitizeWorkspaceSlug(segment);
+    }
+  }
+  return _sanitizeWorkspaceSlug(fallbackName ?? '');
+}
+
+String _legacyFallbackWorkspacePath(String baseDir, String slug) {
+  final normalizedBase = _normalizeWorkspacePath(baseDir.isEmpty ? '~/projects' : baseDir);
+  if (normalizedBase == '/') return '/$slug';
+  return '$normalizedBase/$slug';
+}
+
+bool _isPathRequiredError(ApiException e) {
+  if (e.status != 400) return false;
+  return e.message.toLowerCase().contains('path is required') ||
+      (e.body ?? '').toLowerCase().contains('path is required');
 }

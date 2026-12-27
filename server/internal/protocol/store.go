@@ -195,6 +195,10 @@ func migrateSchema(db *sql.DB) error {
 		`ALTER TABLE sessions ADD COLUMN files_changed INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE sessions ADD COLUMN additions INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE sessions ADD COLUMN deletions INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN last_completed_seq INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN last_completed_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN last_read_at INTEGER NOT NULL DEFAULT 0;`,
 	}
 	for _, stmt := range alterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -215,12 +219,21 @@ type SessionUpdate struct {
 	ReasoningEffort *string
 	ExecutionTier   *string
 	Pinned          *bool
+	Archived        *bool
 	WorkspaceName   *string
 	WorkspacePath   *string
 	GitBranch       *string
 }
 
-const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, meta_json`
+const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, meta_json`
+
+func computeHasUnreadCompletion(sess *Session) bool {
+	return sess.LastCompletedSeq > 0 &&
+		sess.LastCompletedSeq > sess.LastReadSeq &&
+		sess.State != SessionStateRunning &&
+		sess.State != SessionStateWaitingApproval &&
+		sess.State != SessionStateDraining
+}
 
 func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
 	var sess Session
@@ -231,10 +244,13 @@ func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) 
 		&sess.ReasoningEffort, &sess.ExecutionTier, &pinned, &sess.WorktreePath, &sess.LastSeq,
 		&sess.TotalInputTokens, &sess.TotalOutputTokens, &sess.EstimatedUSD, &sess.LastPreview,
 		&sess.ActiveAgentCount, &sess.FilesChanged, &sess.Additions, &sess.Deletions,
-		&sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON,
+		&sess.CreatedAt, &sess.UpdatedAt, &archived,
+		&sess.LastCompletedSeq, &sess.LastCompletedAt, &sess.LastReadSeq, &sess.LastReadAt,
+		&sess.MetaJSON,
 	)
 	sess.Pinned = pinned != 0
 	sess.Archived = archived != 0
+	sess.HasUnreadCompletion = computeHasUnreadCompletion(&sess)
 	return sess, err
 }
 
@@ -279,16 +295,19 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 		sess.CreatedAt = now
 	}
 	sess.UpdatedAt = now
+	sess.HasUnreadCompletion = computeHasUnreadCompletion(&sess)
 
 	_, err := s.db.Exec(`
-		INSERT INTO sessions (session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, meta_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO sessions (session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, meta_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sess.SessionID, sess.WorkspaceID, sess.WorkspaceName, sess.WorkspacePath, sess.GitBranch,
 		sess.Title, sess.EngineID, sess.ThreadID, sess.State, sess.ModelRef, sess.ApprovalPolicy,
 		sess.ReasoningEffort, sess.ExecutionTier, boolToInt(sess.Pinned), sess.WorktreePath, sess.LastSeq,
 		sess.TotalInputTokens, sess.TotalOutputTokens, sess.EstimatedUSD, sess.LastPreview,
 		sess.ActiveAgentCount, sess.FilesChanged, sess.Additions, sess.Deletions,
-		sess.CreatedAt, sess.UpdatedAt, boolToInt(sess.Archived), sess.MetaJSON,
+		sess.CreatedAt, sess.UpdatedAt, boolToInt(sess.Archived),
+		sess.LastCompletedSeq, sess.LastCompletedAt, sess.LastReadSeq, sess.LastReadAt,
+		sess.MetaJSON,
 	)
 	if err != nil {
 		return nil, err
@@ -381,6 +400,17 @@ func (s *Store) UpdateSessionFields(sessionID string, opts SessionUpdate) (*Sess
 		setClauses = append(setClauses, "pinned = ?")
 		args = append(args, boolToInt(*opts.Pinned))
 	}
+	if opts.Archived != nil {
+		setClauses = append(setClauses, "archived = ?")
+		args = append(args, boolToInt(*opts.Archived))
+		if *opts.Archived {
+			setClauses = append(setClauses, "state = ?")
+			args = append(args, SessionStateArchived)
+		} else {
+			setClauses = append(setClauses, "state = CASE WHEN state = ? THEN ? ELSE state END")
+			args = append(args, SessionStateArchived, SessionStateIdle)
+		}
+	}
 	if opts.WorkspaceName != nil {
 		setClauses = append(setClauses, "workspace_name = ?")
 		args = append(args, *opts.WorkspaceName)
@@ -417,6 +447,88 @@ func (s *Store) UpdateWorkspaceSessions(workspaceID, newName, newPath string) er
 		newName, newPath, workspaceID,
 	)
 	return err
+}
+
+// UpdateWorkspaceSessionsMatching updates workspace_id, workspace_name, and workspace_path
+// for all sessions matching workspaceID or a non-empty oldPath so edits never strand orphan rows.
+func (s *Store) UpdateWorkspaceSessionsMatching(workspaceID, oldPath, newName, newPath string) error {
+	oldPath = strings.TrimSpace(oldPath)
+	if workspaceID == "" && oldPath == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE sessions SET workspace_id = ?, workspace_name = ?, workspace_path = ? WHERE (? != '' AND workspace_id = ?) OR (? != '' AND workspace_path = ?)`,
+		workspaceID, newName, newPath, workspaceID, workspaceID, oldPath, oldPath,
+	)
+	return err
+}
+
+// AdoptWorkspaceSessions reassigns all sessions matching oldKey (by workspace_id or workspace_path)
+// to the target workspace and returns the number of updated rows.
+func (s *Store) AdoptWorkspaceSessions(oldKey, newWorkspaceID, newName, newPath string) (int, error) {
+	oldKey = strings.TrimSpace(oldKey)
+	if oldKey == "" {
+		return 0, nil
+	}
+	res, err := s.db.Exec(
+		`UPDATE sessions SET workspace_id = ?, workspace_name = ?, workspace_path = ? WHERE workspace_id = ? OR workspace_path = ?`,
+		newWorkspaceID, newName, newPath, oldKey, oldKey,
+	)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// NormalizeScratchSessions clears workspace_name and workspace_path on _none sessions and any
+// session whose workspace_path points to one of scratchDirs (ignoring trailing slashes),
+// preventing scratch paths from appearing as folders.
+func (s *Store) NormalizeScratchSessions(scratchDirs []string) (int, error) {
+	cleaned := make([]string, 0, len(scratchDirs))
+	for _, raw := range scratchDirs {
+		d := strings.TrimSpace(raw)
+		if d == "" {
+			continue
+		}
+		trimmed := strings.TrimRight(d, `/\`)
+		if trimmed == "" {
+			continue
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	dirs := dedupeNonEmptyStrings(cleaned)
+	var (
+		res sql.Result
+		err error
+	)
+	if len(dirs) == 0 {
+		res, err = s.db.Exec(
+			`UPDATE sessions
+			 SET workspace_id = '_none', workspace_name = '', workspace_path = ''
+			 WHERE workspace_id = '_none'
+			   AND (workspace_name != '' OR workspace_path != '')`,
+		)
+	} else {
+		ph := make([]string, len(dirs))
+		args := make([]any, len(dirs))
+		for i, d := range dirs {
+			ph[i] = "?"
+			args[i] = d
+		}
+		res, err = s.db.Exec(
+			`UPDATE sessions
+			 SET workspace_id = '_none', workspace_name = '', workspace_path = ''
+			 WHERE (workspace_id = '_none' OR RTRIM(workspace_path, '/\') IN (`+strings.Join(ph, ",")+`))
+			   AND (workspace_id != '_none' OR workspace_name != '' OR workspace_path != '')`,
+			args...,
+		)
+	}
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 // AddSessionUsage increments cumulative token and cost totals on a session row.
@@ -467,6 +579,125 @@ func (s *Store) UpdateSessionLastPreview(sessionID, preview string) error {
 	now := time.Now().UnixMilli()
 	_, err := s.db.Exec(`UPDATE sessions SET last_preview = ?, updated_at = ? WHERE session_id = ?`, preview, now, sessionID)
 	return err
+}
+
+// MarkSessionCompleted monotonically advances last_completed_seq (falling back to last_seq when seq <= 0)
+// and updates last_completed_at.
+func (s *Store) MarkSessionCompleted(sessionID string, seq int64) (*Session, error) {
+	now := time.Now().UnixMilli()
+	var res sql.Result
+	var err error
+	if seq <= 0 {
+		res, err = s.db.Exec(`
+			UPDATE sessions
+			SET last_completed_seq = MAX(last_completed_seq, last_seq),
+			    last_completed_at = ?,
+			    updated_at = ?
+			WHERE session_id = ?`, now, now, sessionID)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE sessions
+			SET last_completed_seq = MAX(last_completed_seq, ?),
+			    last_completed_at = ?,
+			    updated_at = ?
+			WHERE session_id = ?`, seq, now, now, sessionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrSessionNotFound
+	}
+	return s.GetSession(sessionID)
+}
+
+// MarkSessionRead monotonically advances last_read_seq (using MAX(last_seq, last_completed_seq) when seq <= 0)
+// and last_read_at so older clients never overwrite a newer read cursor.
+func (s *Store) MarkSessionRead(sessionID string, seq int64) (*Session, error) {
+	now := time.Now().UnixMilli()
+	var res sql.Result
+	var err error
+	if seq <= 0 {
+		res, err = s.db.Exec(`
+			UPDATE sessions
+			SET last_read_seq = MAX(last_read_seq, MAX(last_seq, last_completed_seq)),
+			    last_read_at = MAX(last_read_at, ?),
+			    updated_at = ?
+			WHERE session_id = ?`, now, now, sessionID)
+	} else {
+		res, err = s.db.Exec(`
+			UPDATE sessions
+			SET last_read_seq = MAX(last_read_seq, ?),
+			    last_read_at = MAX(last_read_at, ?),
+			    updated_at = ?
+			WHERE session_id = ?`, seq, now, now, sessionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrSessionNotFound
+	}
+	return s.GetSession(sessionID)
+}
+
+// ListSessionIDsByWorkspace returns all session IDs (including archived) belonging to workspaceID or non-empty workspacePath.
+func (s *Store) ListSessionIDsByWorkspace(workspaceID, workspacePath string) ([]string, error) {
+	rows, err := s.db.Query(
+		`SELECT session_id FROM sessions WHERE workspace_id = ? OR (? != '' AND workspace_path = ?)`,
+		workspaceID, workspacePath, workspacePath,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := []string{}
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			return nil, err
+		}
+		ids = append(ids, sid)
+	}
+	return ids, rows.Err()
+}
+
+// ListEventsByTypePrefixes returns events for sessionID whose type starts with any prefix in prefixes, ordered ascending by seq.
+func (s *Store) ListEventsByTypePrefixes(sessionID string, prefixes []string) ([]EventEnvelope, error) {
+	if len(prefixes) == 0 {
+		return []EventEnvelope{}, nil
+	}
+	clauses := make([]string, 0, len(prefixes))
+	args := make([]any, 0, len(prefixes)+1)
+	args = append(args, sessionID)
+	for _, p := range prefixes {
+		clauses = append(clauses, "type LIKE ?")
+		args = append(args, p+"%")
+	}
+	query := `SELECT session_id, seq, event_id, turn_id, item_id, ts_ms, type, payload_json
+		FROM events
+		WHERE session_id = ? AND (` + strings.Join(clauses, " OR ") + `)
+		ORDER BY seq ASC`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []EventEnvelope{}
+	for rows.Next() {
+		var env EventEnvelope
+		var payloadStr string
+		if err := rows.Scan(&env.SessionID, &env.Seq, &env.EventID, &env.TurnID, &env.ItemID, &env.TSMs, &env.Type, &payloadStr); err != nil {
+			return nil, err
+		}
+		env.Proto = ProtocolVersion
+		env.NodeID = s.nodeID
+		env.Payload = json.RawMessage(payloadStr)
+		out = append(out, env)
+	}
+	return out, rows.Err()
 }
 
 // ArchiveSession marks a session archived.

@@ -8,8 +8,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -172,8 +174,8 @@ func TestV22MetricsFeaturesAndScratchSecurity(t *testing.T) {
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.2.0" {
-		t.Fatalf("expected pack_version 2.2.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.3.0" {
+		t.Fatalf("expected pack_version 2.3.0, got %v", caps["pack_version"])
 	}
 	rawFeats, _ := caps["features"].([]any)
 	featSet := map[string]bool{}
@@ -182,7 +184,7 @@ func TestV22MetricsFeaturesAndScratchSecurity(t *testing.T) {
 			featSet[s] = true
 		}
 	}
-	for _, want := range []string{"node_metrics_v1", "storage_mgmt_v1", "codex_slash_v1"} {
+	for _, want := range []string{"node_metrics_v1", "storage_mgmt_v1", "codex_slash_v1", "file_download_v1", "cloud_read_state_v1", "agent_transcript_v1"} {
 		if !featSet[want] {
 			t.Fatalf("missing feature %q in %v", want, rawFeats)
 		}
@@ -318,12 +320,16 @@ func TestV22StorageOverviewCleanDeletePruneBulkDeleteAndSlash(t *testing.T) {
 		t.Fatalf("add ws_alpha status %d", addWs.StatusCode)
 	}
 
-	// Register a dangerous workspace pointing to MEWHUB_HOME and verify delete_files=1 is refused.
+	// POST /api/v1/workspaces must reject protected MEWHUB_HOME.
 	addDanger := doAuthed(http.MethodPost, "/api/v1/workspaces", []byte(`{"id":"ws_danger","name":"Danger","path":"`+paths.HomeDir+`"}`))
 	_ = addDanger.Body.Close()
-	if addDanger.StatusCode != http.StatusCreated {
-		t.Fatalf("add ws_danger status %d", addDanger.StatusCode)
+	if addDanger.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting ws_danger at MEWHUB_HOME, got %d", addDanger.StatusCode)
 	}
+	// Simulate a legacy workspace entry pointing to MEWHUB_HOME and verify delete_files=1 is still refused.
+	srv.cfgMu.Lock()
+	srv.cfg.Workspaces = append(srv.cfg.Workspaces, config.WorkspaceConfig{ID: "ws_danger", Name: "Danger", Path: paths.HomeDir})
+	srv.cfgMu.Unlock()
 	refusedResp := doAuthed(http.MethodDelete, "/api/v1/workspaces/ws_danger?delete_files=1", nil)
 	_ = refusedResp.Body.Close()
 	if refusedResp.StatusCode != http.StatusBadRequest {
@@ -506,3 +512,218 @@ func TestV22StorageOverviewCleanDeletePruneBulkDeleteAndSlash(t *testing.T) {
 		t.Fatalf("expected ws_alpha directory removed on disk, err=%v", err)
 	}
 }
+
+func TestV23CascadeDeletePurgeOrphanAndDownloads(t *testing.T) {
+	_, srv, store, paths, tmp, doAuthed := setupV22TestServer(t)
+
+	// 1. Hardened isSafeToDeleteWorkspaceDir refuses $MEWHUB_HOME/workspaces itself but allows children.
+	wsRoot := filepath.Join(paths.HomeDir, "workspaces")
+	childProj := filepath.Join(wsRoot, "child_proj")
+	if err := os.MkdirAll(childProj, 0o755); err != nil {
+		t.Fatalf("mkdir child_proj: %v", err)
+	}
+	if isSafeToDeleteWorkspaceDir(wsRoot, paths) {
+		t.Fatalf("expected $MEWHUB_HOME/workspaces itself to be protected")
+	}
+	if !isSafeToDeleteWorkspaceDir(childProj, paths) {
+		t.Fatalf("expected child project dir %q to be deletable", childProj)
+	}
+
+	// 2. Cascade delete_sessions=1 & delete_files=1 on workspace delete.
+	subNode, err := srv.hub.Subscribe(protocol.NodeSessionID, 0)
+	if err != nil {
+		t.Fatalf("subscribe _node: %v", err)
+	}
+	defer subNode.Cancel()
+
+	addResp := doAuthed(http.MethodPost, "/api/v1/workspaces", []byte(`{"id":"ws_child","name":"Child","path":"`+childProj+`"}`))
+	_ = addResp.Body.Close()
+	if addResp.StatusCode != http.StatusCreated {
+		t.Fatalf("add ws_child status %d", addResp.StatusCode)
+	}
+	sByID, _ := store.CreateSession(protocol.Session{WorkspaceID: "ws_child", WorkspacePath: "", Title: "ByID"})
+	sByPath, _ := store.CreateSession(protocol.Session{WorkspaceID: "ws_stale_id", WorkspacePath: childProj, Title: "ByPath"})
+	_, _ = store.AppendEvent(sByID.SessionID, "t1", "i1", protocol.EventMessageCompleted, map[string]any{"text": "a"})
+	_, _ = store.AppendEvent(sByPath.SessionID, "t2", "i2", protocol.EventMessageCompleted, map[string]any{"text": "b"})
+
+	delResp := doAuthed(http.MethodDelete, "/api/v1/workspaces/ws_child?delete_files=1&delete_sessions=1", nil)
+	var delOut map[string]any
+	_ = json.NewDecoder(delResp.Body).Decode(&delOut)
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK || delOut["files_deleted"] != true || delOut["deleted_sessions"].(float64) != 2 || delOut["freed_events"].(float64) != 2 {
+		t.Fatalf("unexpected cascade delete result: status=%d body=%+v", delResp.StatusCode, delOut)
+	}
+	if _, err := os.Stat(childProj); !os.IsNotExist(err) {
+		t.Fatalf("expected child_proj removed, err=%v", err)
+	}
+	if _, err := store.GetSession(sByID.SessionID); err == nil {
+		t.Fatalf("expected sByID hard-deleted")
+	}
+	if _, err := store.GetSession(sByPath.SessionID); err == nil {
+		t.Fatalf("expected sByPath hard-deleted")
+	}
+	hardDeletedEvents := 0
+	drain := time.After(150 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case ev := <-subNode.Live:
+			if ev.Type == protocol.EventSessionArchived && strings.Contains(string(ev.Payload), `"hard_deleted":true`) {
+				hardDeletedEvents++
+			}
+		case <-drain:
+			break drainLoop
+		}
+	}
+	if hardDeletedEvents < 2 {
+		t.Fatalf("expected >=2 hard_deleted session.archived events, got %d", hardDeletedEvents)
+	}
+
+	// 3. purge-orphan rejects empty and _none, purges unregistered dir + sessions, preserves registered/symlink/protected dirs.
+	for _, badKey := range []string{"", "   ", "_none"} {
+		r := doAuthed(http.MethodPost, "/api/v1/workspaces/purge-orphan", []byte(`{"workspace_key":"`+badKey+`","delete_files":true,"delete_sessions":true}`))
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for purge-orphan key=%q, got %d", badKey, r.StatusCode)
+		}
+	}
+
+	orphanDir := filepath.Join(wsRoot, "orphan_proj")
+	_ = os.MkdirAll(orphanDir, 0o755)
+	_ = os.WriteFile(filepath.Join(orphanDir, "old.txt"), []byte("bye"), 0o644)
+	sOrphan, _ := store.CreateSession(protocol.Session{WorkspaceID: orphanDir, WorkspacePath: orphanDir, Title: "Orphan"})
+	_, _ = store.AppendEvent(sOrphan.SessionID, "t1", "i1", protocol.EventTurnCompleted, map[string]any{"ok": true})
+
+	purgeResp := doAuthed(http.MethodPost, "/api/v1/workspaces/purge-orphan", []byte(`{"workspace_key":"`+orphanDir+`","delete_files":true,"delete_sessions":true}`))
+	var purgeOut map[string]any
+	_ = json.NewDecoder(purgeResp.Body).Decode(&purgeOut)
+	_ = purgeResp.Body.Close()
+	if purgeResp.StatusCode != http.StatusOK || purgeOut["files_deleted"] != true || purgeOut["deleted_sessions"].(float64) != 1 || purgeOut["freed_events"].(float64) != 1 {
+		t.Fatalf("unexpected purge-orphan result: status=%d body=%+v", purgeResp.StatusCode, purgeOut)
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan_proj removed, err=%v", err)
+	}
+
+	// Protected wsRoot must NOT be deleted.
+	protResp := doAuthed(http.MethodPost, "/api/v1/workspaces/purge-orphan", []byte(`{"workspace_key":"`+wsRoot+`","delete_files":true,"delete_sessions":false}`))
+	var protOut map[string]any
+	_ = json.NewDecoder(protResp.Body).Decode(&protOut)
+	_ = protResp.Body.Close()
+	if protResp.StatusCode != http.StatusOK || protOut["files_deleted"] != false {
+		t.Fatalf("expected protected wsRoot not deleted, status=%d body=%+v", protResp.StatusCode, protOut)
+	}
+	if _, err := os.Stat(wsRoot); err != nil {
+		t.Fatalf("wsRoot must remain on disk: %v", err)
+	}
+
+	// Registered workspace dir must NOT be deleted by purge-orphan.
+	regDir := filepath.Join(tmp, "registered_proj")
+	_ = os.MkdirAll(regDir, 0o755)
+	_ = os.WriteFile(filepath.Join(regDir, "keep.txt"), []byte("stay"), 0o644)
+	rReg := doAuthed(http.MethodPost, "/api/v1/workspaces", []byte(`{"id":"ws_reg","name":"Reg","path":"`+regDir+`"}`))
+	_ = rReg.Body.Close()
+
+	regPurge := doAuthed(http.MethodPost, "/api/v1/workspaces/purge-orphan", []byte(`{"workspace_key":"`+regDir+`","delete_files":true,"delete_sessions":false}`))
+	var regPurgeOut map[string]any
+	_ = json.NewDecoder(regPurge.Body).Decode(&regPurgeOut)
+	_ = regPurge.Body.Close()
+	if regPurgeOut["files_deleted"] != false {
+		t.Fatalf("expected registered workspace dir preserved, got %+v", regPurgeOut)
+	}
+	if _, err := os.Stat(regDir); err != nil {
+		t.Fatalf("registered workspace dir must survive purge-orphan: %v", err)
+	}
+
+	// Symlink target must NOT be deleted by purge-orphan.
+	symTarget := filepath.Join(tmp, "sym_target")
+	_ = os.MkdirAll(symTarget, 0o755)
+	symPath := filepath.Join(wsRoot, "sym_orphan")
+	_ = os.Symlink(symTarget, symPath)
+	symPurge := doAuthed(http.MethodPost, "/api/v1/workspaces/purge-orphan", []byte(`{"workspace_key":"`+symPath+`","delete_files":true,"delete_sessions":false}`))
+	var symPurgeOut map[string]any
+	_ = json.NewDecoder(symPurge.Body).Decode(&symPurgeOut)
+	_ = symPurge.Body.Close()
+	if symPurgeOut["files_deleted"] != false {
+		t.Fatalf("expected symlink not deleted, got %+v", symPurgeOut)
+	}
+	if _, err := os.Stat(symTarget); err != nil {
+		t.Fatalf("symlink target must survive: %v", err)
+	}
+
+	// 4. Remote binary & Chinese UTF-8 filename downloads (workspace + _none + . + scratch).
+	binData := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff}
+	cnName := "中文报告.png"
+	_ = os.WriteFile(filepath.Join(regDir, cnName), binData, 0o644)
+	_ = os.MkdirAll(filepath.Join(regDir, "subdir"), 0o755)
+	outside := filepath.Join(tmp, "secret_dl.txt")
+	_ = os.WriteFile(outside, []byte("SECRET"), 0o600)
+	_ = os.Symlink(outside, filepath.Join(regDir, "escape_dl.txt"))
+
+	dlResp := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_reg/download?path="+url.QueryEscape(cnName), nil)
+	gotBytes, _ := io.ReadAll(dlResp.Body)
+	_ = dlResp.Body.Close()
+	cd := dlResp.Header.Get("Content-Disposition")
+	if dlResp.StatusCode != http.StatusOK || !bytes.Equal(gotBytes, binData) {
+		t.Fatalf("workspace binary download failed: status=%d bytes=%x", dlResp.StatusCode, gotBytes)
+	}
+	if dlResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if !strings.Contains(cd, "filename*=UTF-8''"+url.PathEscape(cnName)) {
+		t.Fatalf("expected RFC 5987 UTF-8 filename in Content-Disposition, got %q", cd)
+	}
+	if !strings.HasPrefix(dlResp.Header.Get("Content-Type"), "image/png") {
+		t.Fatalf("expected image/png Content-Type, got %q", dlResp.Header.Get("Content-Type"))
+	}
+
+	// Default workspace "." resolves cleanly.
+	dotResp := doAuthed(http.MethodGet, "/api/v1/workspaces/./download?path="+url.QueryEscape(cnName), nil)
+	dotBytes, _ := io.ReadAll(dotResp.Body)
+	_ = dotResp.Body.Close()
+	if dotResp.StatusCode != http.StatusOK || !bytes.Equal(dotBytes, binData) {
+		t.Fatalf("dot workspace download failed: status=%d", dotResp.StatusCode)
+	}
+
+	// Directory, traversal, and symlink escape rejected.
+	if r := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_reg/download?path=subdir", nil); r.StatusCode != http.StatusBadRequest {
+		_ = r.Body.Close()
+		t.Fatalf("expected 400 downloading dir, got %d", r.StatusCode)
+	} else {
+		_ = r.Body.Close()
+	}
+	for _, bad := range []string{"../secret_dl.txt", "escape_dl.txt"} {
+		r := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_reg/download?path="+url.QueryEscape(bad), nil)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 downloading %q, got %d", bad, r.StatusCode)
+		}
+	}
+
+	// Scratch download (both direct scratch endpoint and _none workspace alias) + traversal/symlink rejection.
+	scratchDir := filepath.Join(paths.DataDir, "scratch")
+	_ = os.MkdirAll(scratchDir, 0o755)
+	_ = os.WriteFile(filepath.Join(scratchDir, cnName), binData, 0o644)
+	_ = os.Symlink(outside, filepath.Join(scratchDir, "escape.txt"))
+
+	scResp := doAuthed(http.MethodGet, "/api/v1/storage/scratch/download?path="+url.QueryEscape(cnName), nil)
+	scBytes, _ := io.ReadAll(scResp.Body)
+	_ = scResp.Body.Close()
+	if scResp.StatusCode != http.StatusOK || !bytes.Equal(scBytes, binData) || scResp.Header.Get("X-Content-Type-Options") != "nosniff" || !strings.Contains(scResp.Header.Get("Content-Disposition"), "filename*=UTF-8''"+url.PathEscape(cnName)) {
+		t.Fatalf("scratch download failed: status=%d headers=%v", scResp.StatusCode, scResp.Header)
+	}
+	noneDl := doAuthed(http.MethodGet, "/api/v1/workspaces/_none/download?path="+url.QueryEscape(cnName), nil)
+	noneBytes, _ := io.ReadAll(noneDl.Body)
+	_ = noneDl.Body.Close()
+	if noneDl.StatusCode != http.StatusOK || !bytes.Equal(noneBytes, binData) {
+		t.Fatalf("_none download failed: status=%d", noneDl.StatusCode)
+	}
+	for _, bad := range []string{"../config.json", "escape.txt"} {
+		r := doAuthed(http.MethodGet, "/api/v1/storage/scratch/download?path="+url.QueryEscape(bad), nil)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 scratch download %q, got %d", bad, r.StatusCode)
+		}
+	}
+}
+

@@ -7,9 +7,54 @@
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
+  FlView* view;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+// Drains pending GLib main context events during teardown.
+static void drain_main_context() {
+  while (g_main_context_pending(nullptr)) {
+    g_main_context_iteration(nullptr, FALSE);
+  }
+}
+
+// Resolves mewhub.png relative to the executable and applies it as window icon.
+static void set_window_icon(GtkWindow* window) {
+  g_autofree gchar* exe_path = g_file_read_link("/proc/self/exe", nullptr);
+  if (exe_path == nullptr) {
+    return;
+  }
+  g_autofree gchar* exe_dir = g_path_get_dirname(exe_path);
+  g_autofree gchar* data_icon =
+      g_build_filename(exe_dir, "data", "mewhub.png", nullptr);
+  g_autofree gchar* sibling_icon =
+      g_build_filename(exe_dir, "mewhub.png", nullptr);
+  g_autofree gchar* parent_icon =
+      g_build_filename(exe_dir, "..", "mewhub.png", nullptr);
+  const gchar* candidates[] = {data_icon, sibling_icon, parent_icon};
+  for (const gchar* path : candidates) {
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+      g_autoptr(GError) error = nullptr;
+      if (gtk_window_set_icon_from_file(window, path, &error)) {
+        return;
+      }
+      if (error != nullptr) {
+        g_warning("Failed to set window icon from %s: %s", path,
+                  error->message);
+      }
+    }
+  }
+}
+
+static void window_destroy_cb(GtkWidget* /*widget*/, gpointer user_data) {
+  MyApplication* self = MY_APPLICATION(user_data);
+  if (self->view != nullptr) {
+    FlView* view = self->view;
+    gtk_widget_destroy(GTK_WIDGET(view));
+  }
+  drain_main_context();
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -34,6 +79,7 @@ static void my_application_activate(GApplication* application) {
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
   gtk_window_set_title(window, "MewHub");
+  set_window_icon(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
@@ -41,10 +87,13 @@ static void my_application_activate(GApplication* application) {
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
-  // Background defaults to black, override it here if necessary, e.g. #00000000
-  // for transparent.
-  gdk_rgba_parse(&background_color, "#000000");
+  // Match MewHub's warm cream light canvas instead of flashing black.
+  gdk_rgba_parse(&background_color, "#FBF7F1");
   fl_view_set_background_color(view, &background_color);
+  self->view = view;
+  g_object_add_weak_pointer(G_OBJECT(view),
+                            reinterpret_cast<gpointer*>(&self->view));
+  g_signal_connect(window, "destroy", G_CALLBACK(window_destroy_cb), self);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
@@ -91,9 +140,12 @@ static void my_application_startup(GApplication* application) {
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
+  MyApplication* self = MY_APPLICATION(application);
+  if (self->view != nullptr) {
+    FlView* view = self->view;
+    gtk_widget_destroy(GTK_WIDGET(view));
+  }
+  drain_main_context();
 
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
@@ -101,6 +153,11 @@ static void my_application_shutdown(GApplication* application) {
 // Implements GObject::dispose.
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
+  if (self->view != nullptr) {
+    g_object_remove_weak_pointer(G_OBJECT(self->view),
+                                 reinterpret_cast<gpointer*>(&self->view));
+    self->view = nullptr;
+  }
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
 }
@@ -114,7 +171,9 @@ static void my_application_class_init(MyApplicationClass* klass) {
   G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
 }
 
-static void my_application_init(MyApplication* self) {}
+static void my_application_init(MyApplication* self) {
+  self->view = nullptr;
+}
 
 MyApplication* my_application_new() {
   // Set the program name to the application ID, which helps various systems

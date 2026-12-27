@@ -40,6 +40,7 @@ Future<void> showDiffReviewerSheet(
   Future<void> Function(String path, int hunkIndex)? onRevertHunk,
   Future<void> Function(String reviewPrompt)? onSendReviewFeedback,
   Future<List<WorkDiffFile>> Function()? onRefresh,
+  Future<void> Function(String path)? onDownloadFile,
   VoidCallback? onOpenGitWorkflow,
 }) => showModalBottomSheet<void>(
   context: context,
@@ -76,6 +77,7 @@ Future<void> showDiffReviewerSheet(
             initialPath: initialPath,
             onRevertHunk: onRevertHunk,
             onRefresh: onRefresh,
+            onDownloadFile: onDownloadFile,
             onOpenGitWorkflow: onOpenGitWorkflow == null
                 ? null
                 : () {
@@ -105,6 +107,7 @@ class DiffReviewerView extends StatefulWidget {
     this.onRevertHunk,
     this.onSendReviewFeedback,
     this.onRefresh,
+    this.onDownloadFile,
     this.onOpenGitWorkflow,
   });
 
@@ -113,6 +116,7 @@ class DiffReviewerView extends StatefulWidget {
   final Future<void> Function(String path, int hunkIndex)? onRevertHunk;
   final Future<void> Function(String reviewPrompt)? onSendReviewFeedback;
   final Future<List<WorkDiffFile>> Function()? onRefresh;
+  final Future<void> Function(String path)? onDownloadFile;
   final VoidCallback? onOpenGitWorkflow;
 
   @override
@@ -126,6 +130,7 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
   final List<DiffLineAnnotation> _annotations = [];
   bool _refreshing = false;
   bool _sendingFeedback = false;
+  bool _downloading = false;
 
   @override
   void initState() {
@@ -150,6 +155,19 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
       if (f.path == _selectedPath) return f;
     }
     return _files.first;
+  }
+
+  Future<void> _downloadActiveFile(WorkDiffFile file) async {
+    final cb = widget.onDownloadFile;
+    if (cb == null || _downloading || file.status.toUpperCase() == 'D') return;
+    setState(() => _downloading = true);
+    try {
+      await cb(file.path);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
   }
 
   Future<void> _refresh() async {
@@ -342,6 +360,16 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
                 onSelectionChanged: (set) => setState(() => _mode = set.first),
               ),
               const Spacer(),
+              if (widget.onDownloadFile != null && file != null && file.status.toUpperCase() != 'D')
+                IconButton(
+                  key: ValueKey('diff-download-${file.path}'),
+                  tooltip: t('下载当前文件', 'Download file'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _downloading ? null : () => unawaited(_downloadActiveFile(file)),
+                  icon: _downloading
+                      ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.download_rounded, size: 19),
+                ),
               if (widget.onRefresh != null)
                 IconButton(
                   tooltip: t('刷新 Diff', 'Refresh diff'),
@@ -470,10 +498,45 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
     final dark = theme.brightness == Brightness.dark;
 
     if (file.binary) {
+      final canDownload = widget.onDownloadFile != null && file.status.toUpperCase() != 'D';
       return Center(
-        child: Text(
-          t('二进制文件变更（${file.path}）', 'Binary file changed (${file.path})'),
-          style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Container(
+            padding: const EdgeInsets.all(20),
+            constraints: const BoxConstraints(maxWidth: 360),
+            decoration: BoxDecoration(
+              color: mew.cardSurface,
+              borderRadius: MewRadius.rLg,
+              border: Border.all(color: mew.cardBorder, width: 0.9),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.insert_drive_file_outlined, size: 28, color: scheme.primary),
+                const SizedBox(height: 10),
+                Text(
+                  t('二进制文件变更（${file.path}）', 'Binary file changed (${file.path})'),
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+                if (canDownload) ...[
+                  const SizedBox(height: 14),
+                  FilledButton.icon(
+                    onPressed: _downloading ? null : () => unawaited(_downloadActiveFile(file)),
+                    icon: _downloading
+                        ? SizedBox(
+                            width: 15,
+                            height: 15,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: scheme.onPrimary),
+                          )
+                        : const Icon(Icons.download_rounded, size: 17),
+                    label: Text(t('下载文件', 'Download file')),
+                  ),
+                ],
+              ],
+            ),
+          ),
         ),
       );
     }

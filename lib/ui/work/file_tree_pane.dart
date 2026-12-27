@@ -30,6 +30,7 @@ class _FileTreePaneState extends State<FileTreePane> {
   List<WorkFileEntry> _entries = const [];
   bool _loading = false;
   String? _error;
+  final Set<String> _downloadingPaths = <String>{};
 
   @override
   void initState() {
@@ -80,6 +81,25 @@ class _FileTreePaneState extends State<FileTreePane> {
       if (mounted) setState(() => _error = e.toString());
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _downloadEntry(WorkFileEntry entry) async {
+    final transport = widget.transport;
+    if (transport == null) {
+      toast(context, t('节点离线，无法下载远程文件', 'Node offline; cannot download remote file'), error: true);
+      return;
+    }
+    if (_downloadingPaths.contains(entry.path)) return;
+    setState(() => _downloadingPaths.add(entry.path));
+    try {
+      final file = await transport.downloadWorkspaceFile(widget.workspaceId, entry.path);
+      if (!mounted) return;
+      await WorkFileDownloader.saveBytes(context, filename: file.filename, bytes: file.bytes, mimeType: file.mimeType);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _downloadingPaths.remove(entry.path));
     }
   }
 
@@ -299,6 +319,26 @@ class _FileTreePaneState extends State<FileTreePane> {
                               formatBytes(entry.size),
                               style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                             ),
+                          if (!entry.isDir) ...[
+                            const SizedBox(width: 2),
+                            IconButton(
+                              key: ValueKey('file-download-${entry.path}'),
+                              tooltip: t('下载文件', 'Download file'),
+                              visualDensity: VisualDensity.compact,
+                              constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+                              padding: EdgeInsets.zero,
+                              onPressed: _downloadingPaths.contains(entry.path)
+                                  ? null
+                                  : () => unawaited(_downloadEntry(entry)),
+                              icon: _downloadingPaths.contains(entry.path)
+                                  ? SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                                    )
+                                  : Icon(Icons.download_rounded, size: 17, color: scheme.onSurfaceVariant),
+                            ),
+                          ],
                           if (entry.isDir) Icon(Icons.chevron_right_rounded, size: 17, color: scheme.onSurfaceVariant),
                         ],
                       ),
@@ -370,15 +410,58 @@ class _RemoteFileViewerSheet extends StatefulWidget {
 
 class _RemoteFileViewerSheetState extends State<_RemoteFileViewerSheet> {
   late final Future<WorkFileContent> _future = widget.transport.readFile(widget.workspaceId, widget.entry.path);
+  bool _downloading = false;
+  bool _sharing = false;
 
   String? _ext(String path) {
     final dot = path.lastIndexOf('.');
     return dot > 0 && dot < path.length - 1 ? path.substring(dot + 1) : null;
   }
 
+  Future<void> _downloadOrShare({required bool share}) async {
+    if (_downloading || _sharing) return;
+    setState(() {
+      if (share) {
+        _sharing = true;
+      } else {
+        _downloading = true;
+      }
+    });
+    try {
+      final downloaded = await widget.transport.downloadWorkspaceFile(widget.workspaceId, widget.entry.path);
+      if (!mounted) return;
+      if (share) {
+        await WorkFileDownloader.shareBytes(
+          context,
+          filename: downloaded.filename,
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+        );
+      } else {
+        await WorkFileDownloader.saveBytes(
+          context,
+          filename: downloaded.filename,
+          bytes: downloaded.bytes,
+          mimeType: downloaded.mimeType,
+        );
+      }
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloading = false;
+          _sharing = false;
+        });
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
     return DraggableScrollableSheet(
       expand: false,
       initialChildSize: 0.78,
@@ -388,31 +471,64 @@ class _RemoteFileViewerSheetState extends State<_RemoteFileViewerSheet> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 0, 10, 8),
+            padding: const EdgeInsets.fromLTRB(18, 0, 8, 8),
             child: Row(
               children: [
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(widget.entry.name, style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+                      Text(
+                        widget.entry.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                      ),
                       Text(
                         widget.entry.path,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                     ],
                   ),
                 ),
                 if (widget.onMention != null)
-                  TextButton.icon(
+                  IconButton(
+                    tooltip: t('引用路径', 'Mention path'),
+                    visualDensity: VisualDensity.compact,
                     onPressed: widget.onMention,
-                    icon: const Icon(Icons.alternate_email_rounded, size: 16),
-                    label: Text(t('引用路径', 'Mention')),
+                    icon: const Icon(Icons.alternate_email_rounded, size: 18),
                   ),
                 IconButton(
+                  key: const ValueKey('file-viewer-download'),
+                  tooltip: t('下载', 'Download'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: (_downloading || _sharing) ? null : () => unawaited(_downloadOrShare(share: false)),
+                  icon: _downloading
+                      ? SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                        )
+                      : const Icon(Icons.download_rounded, size: 18),
+                ),
+                IconButton(
+                  key: const ValueKey('file-viewer-share'),
+                  tooltip: t('分享', 'Share'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: (_downloading || _sharing) ? null : () => unawaited(_downloadOrShare(share: true)),
+                  icon: _sharing
+                      ? SizedBox(
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                        )
+                      : const Icon(Icons.ios_share_rounded, size: 18),
+                ),
+                IconButton(
                   tooltip: t('复制路径', 'Copy path'),
+                  visualDensity: VisualDensity.compact,
                   onPressed: () => unawaited(copyText(ctx, widget.entry.path)),
                   icon: const Icon(Icons.copy_rounded, size: 18),
                 ),
@@ -431,15 +547,106 @@ class _RemoteFileViewerSheetState extends State<_RemoteFileViewerSheet> {
                   return Center(
                     child: Padding(
                       padding: const EdgeInsets.all(20),
-                      child: Text('${snapshot.error}', style: TextStyle(color: theme.colorScheme.error)),
+                      child: Text('${snapshot.error}', style: TextStyle(color: scheme.error)),
                     ),
                   );
                 }
                 final file = snapshot.data!;
                 if (file.isBinary) {
+                  final effectiveSize = file.size > 0 ? file.size : widget.entry.size;
                   return Center(
-                    child: Text(
-                      t('二进制文件（${formatBytes(file.size)}），不支持文本预览', 'Binary file (${formatBytes(file.size)})'),
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 360),
+                        child: Container(
+                          key: const ValueKey('file-viewer-binary-card'),
+                          padding: const EdgeInsets.all(22),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rLg,
+                            border: Border.all(color: mew.cardBorder, width: 0.9),
+                            boxShadow: MewShadows.soft(context),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 52,
+                                height: 52,
+                                decoration: BoxDecoration(
+                                  color: mew.accentSoft,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: mew.cardBorder, width: 0.8),
+                                ),
+                                child: Icon(Icons.insert_drive_file_outlined, size: 25, color: scheme.primary),
+                              ),
+                              const SizedBox(height: 14),
+                              Text(
+                                widget.entry.name,
+                                textAlign: TextAlign.center,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 6),
+                              MewPillBadge(
+                                label: effectiveSize > 0 ? formatBytes(effectiveSize) : t('二进制文件', 'Binary file'),
+                                color: scheme.onSurfaceVariant,
+                                compact: true,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                t(
+                                  '此文件为二进制格式，暂不支持文本预览，可直接下载或分享。',
+                                  'Binary files cannot be previewed as text. Download or share it to open locally.',
+                                ),
+                                textAlign: TextAlign.center,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                  height: 1.45,
+                                ),
+                              ),
+                              const SizedBox(height: 18),
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 10,
+                                alignment: WrapAlignment.center,
+                                children: [
+                                  FilledButton.icon(
+                                    key: const ValueKey('file-viewer-binary-download'),
+                                    onPressed: (_downloading || _sharing)
+                                        ? null
+                                        : () => unawaited(_downloadOrShare(share: false)),
+                                    icon: _downloading
+                                        ? SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(strokeWidth: 2, color: scheme.onPrimary),
+                                          )
+                                        : const Icon(Icons.download_rounded, size: 18),
+                                    label: Text(t('下载到本机', 'Download')),
+                                  ),
+                                  OutlinedButton.icon(
+                                    key: const ValueKey('file-viewer-binary-share'),
+                                    onPressed: (_downloading || _sharing)
+                                        ? null
+                                        : () => unawaited(_downloadOrShare(share: true)),
+                                    icon: _sharing
+                                        ? SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                                          )
+                                        : const Icon(Icons.ios_share_rounded, size: 18),
+                                    label: Text(t('分享文件', 'Share')),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   );
                 }

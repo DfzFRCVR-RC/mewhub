@@ -299,7 +299,7 @@ void main() {
         home: Scaffold(
           body: ApprovalDock(
             approvals: [l1Req],
-            onRespond: (id, decision, {rulePattern, feedback}) async {
+            onRespond: (id, decision, {rulePattern, feedback, answers}) async {
               l1Decision = decision;
               l1Feedback = feedback;
             },
@@ -340,7 +340,7 @@ void main() {
         home: Scaffold(
           body: ApprovalDock(
             approvals: [l3Req],
-            onRespond: (id, decision, {rulePattern, feedback}) async {
+            onRespond: (id, decision, {rulePattern, feedback, answers}) async {
               l3Decision = decision;
             },
           ),

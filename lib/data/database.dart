@@ -22,6 +22,7 @@ class ConversationSummary {
     required this.createdAt,
     required this.preview,
     this.folder,
+    this.archived = false,
   });
 
   final String id;
@@ -32,6 +33,7 @@ class ConversationSummary {
   final DateTime createdAt;
   final String preview;
   final String? folder;
+  final bool archived;
 }
 
 class SearchHit {
@@ -72,13 +74,14 @@ class AppDatabase {
   static Future<AppDatabase> open([String? path]) async {
     final db = await openDatabase(
       path ?? AppPaths.dbPath,
-      version: 4,
+      version: 5,
       onCreate: (db, v) async {
         await db.execute('''CREATE TABLE conversations(
           id TEXT PRIMARY KEY,
           assistant_id TEXT NOT NULL,
           title TEXT NOT NULL DEFAULT '',
           pinned INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
           folder TEXT,
           created_at INTEGER NOT NULL,
           updated_at INTEGER NOT NULL,
@@ -142,6 +145,9 @@ class AppDatabase {
         if (oldVersion < 4) {
           await _migrateWorkV4(db);
         }
+        if (oldVersion < 5) {
+          await _migrateV5(db);
+        }
       },
     );
     return AppDatabase._(db);
@@ -189,6 +195,10 @@ class AppDatabase {
       files_changed INTEGER NOT NULL DEFAULT 0,
       additions INTEGER NOT NULL DEFAULT 0,
       deletions INTEGER NOT NULL DEFAULT 0,
+      last_completed_seq INTEGER NOT NULL DEFAULT 0,
+      last_completed_at INTEGER NOT NULL DEFAULT 0,
+      last_read_seq INTEGER NOT NULL DEFAULT 0,
+      last_read_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       snapshot_json TEXT)''');
@@ -235,6 +245,14 @@ class AppDatabase {
     await _safeAddColumn(db, 'work_sessions', 'deletions INTEGER NOT NULL DEFAULT 0');
   }
 
+  static Future<void> _migrateV5(Database db) async {
+    await _safeAddColumn(db, 'conversations', 'archived INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'last_completed_seq INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'last_completed_at INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'last_read_seq INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'last_read_at INTEGER NOT NULL DEFAULT 0');
+  }
+
   static Future<void> _safeAddColumn(Database db, String table, String columnDef) async {
     try {
       await db.execute('ALTER TABLE $table ADD COLUMN $columnDef');
@@ -260,14 +278,15 @@ class AppDatabase {
     final pin = restorePin ? '?' : 'COALESCE((SELECT pinned FROM conversations WHERE id = ?), ?)';
     await _db.rawInsert(
       'INSERT OR REPLACE INTO conversations '
-      '(id, assistant_id, title, pinned, folder, created_at, updated_at, preview, search_text, data) '
-      'VALUES (?, ?, ?, $pin, ?, ?, ?, ?, ?, ?)',
+      '(id, assistant_id, title, pinned, archived, folder, created_at, updated_at, preview, search_text, data) '
+      'VALUES (?, ?, ?, $pin, COALESCE((SELECT archived FROM conversations WHERE id = ?), 0), ?, ?, ?, ?, ?, ?)',
       [
         c.id,
         c.assistantId,
         c.title,
         if (!restorePin) c.id,
         c.pinned ? 1 : 0,
+        c.id,
         c.folder,
         c.createdAt.millisecondsSinceEpoch,
         c.updatedAt.millisecondsSinceEpoch,
@@ -297,11 +316,43 @@ class AppDatabase {
     return rows.isEmpty ? null : _conversation(rows.first);
   }
 
-  Future<List<ConversationSummary>> listConversations({String? assistantId, int limit = 500, int offset = 0}) async {
+  Future<List<ConversationSummary>> listConversations({
+    String? assistantId,
+    int limit = 500,
+    int offset = 0,
+    bool includeArchived = false,
+  }) async {
+    final clauses = <String>[];
+    final args = <Object?>[];
+    if (assistantId != null) {
+      clauses.add('assistant_id = ?');
+      args.add(assistantId);
+    }
+    if (!includeArchived) {
+      clauses.add('archived = 0');
+    }
     final rows = await _db.query(
       'conversations',
-      columns: ['id', 'assistant_id', 'title', 'pinned', 'created_at', 'updated_at', 'preview', 'folder'],
-      where: assistantId == null ? null : 'assistant_id = ?',
+      columns: ['id', 'assistant_id', 'title', 'pinned', 'archived', 'created_at', 'updated_at', 'preview', 'folder'],
+      where: clauses.isEmpty ? null : clauses.join(' AND '),
+      whereArgs: args.isEmpty ? null : args,
+      orderBy: 'pinned DESC, updated_at DESC',
+      limit: limit,
+      offset: offset,
+    );
+    return rows.map(_summary).toList();
+  }
+
+  Future<List<ConversationSummary>> listArchivedConversations({
+    String? assistantId,
+    int limit = 500,
+    int offset = 0,
+  }) async {
+    final where = assistantId == null ? 'archived = 1' : 'assistant_id = ? AND archived = 1';
+    final rows = await _db.query(
+      'conversations',
+      columns: ['id', 'assistant_id', 'title', 'pinned', 'archived', 'created_at', 'updated_at', 'preview', 'folder'],
+      where: where,
       whereArgs: assistantId == null ? null : [assistantId],
       orderBy: 'pinned DESC, updated_at DESC',
       limit: limit,
@@ -309,6 +360,9 @@ class AppDatabase {
     );
     return rows.map(_summary).toList();
   }
+
+  Future<void> setConversationArchived(String id, bool archived) =>
+      _db.update('conversations', {'archived': archived ? 1 : 0}, where: 'id = ?', whereArgs: [id]);
 
   ConversationSummary _summary(Map<String, Object?> r) => ConversationSummary(
     id: r['id'] as String,
@@ -319,6 +373,7 @@ class AppDatabase {
     createdAt: DateTime.fromMillisecondsSinceEpoch(r['created_at'] as int),
     preview: r['preview'] as String,
     folder: r['folder'] as String?,
+    archived: asInt(r['archived']) == 1,
   );
 
   Future<List<SearchHit>> search(
@@ -573,8 +628,8 @@ class AppDatabase {
   Future<List<ConversationSummary>> recent(String assistantId, {String? excludeId, int limit = 10}) async {
     final rows = await _db.query(
       'conversations',
-      columns: ['id', 'assistant_id', 'title', 'pinned', 'created_at', 'updated_at', 'preview', 'folder'],
-      where: excludeId == null ? 'assistant_id = ?' : 'assistant_id = ? AND id != ?',
+      columns: ['id', 'assistant_id', 'title', 'pinned', 'archived', 'created_at', 'updated_at', 'preview', 'folder'],
+      where: excludeId == null ? 'assistant_id = ? AND archived = 0' : 'assistant_id = ? AND id != ? AND archived = 0',
       whereArgs: excludeId == null ? [assistantId] : [assistantId, excludeId],
       orderBy: 'updated_at DESC',
       limit: limit,
@@ -1051,6 +1106,10 @@ class AppDatabase {
     'files_changed': session.filesChanged,
     'additions': session.additions,
     'deletions': session.deletions,
+    'last_completed_seq': session.lastCompletedSeq,
+    'last_completed_at': session.lastCompletedAtMs,
+    'last_read_seq': session.lastReadSeq,
+    'last_read_at': session.lastReadAtMs,
     'created_at': session.createdAt.millisecondsSinceEpoch,
     'updated_at': session.updatedAt.millisecondsSinceEpoch,
     'snapshot_json': session.snapshotJson,
@@ -1114,6 +1173,10 @@ class AppDatabase {
     filesChanged: asInt(row['files_changed']),
     additions: asInt(row['additions']),
     deletions: asInt(row['deletions']),
+    lastCompletedSeq: asInt(row['last_completed_seq']),
+    lastCompletedAtMs: asInt(row['last_completed_at']),
+    lastReadSeq: asInt(row['last_read_seq']),
+    lastReadAtMs: asInt(row['last_read_at']),
     createdAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['created_at'])),
     updatedAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['updated_at'])),
     snapshotJson: row['snapshot_json'] as String?,

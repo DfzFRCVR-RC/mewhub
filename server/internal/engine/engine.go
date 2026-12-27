@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -98,10 +99,14 @@ type ApprovalNotice struct {
 	TurnID      string
 	RPCID       string
 	Kind        string
+	Method      string
+	Title       string
 	Command     string
 	DiffPreview string
 	RiskLevel   string
 	RiskReasons []string
+	Questions   []map[string]any
+	RawParams   map[string]any
 	ExpiresAt   int64
 }
 
@@ -134,6 +139,39 @@ type CompactableWorker interface {
 // ReviewableWorker is optionally implemented by workers supporting native code review execution.
 type ReviewableWorker interface {
 	StartReview(ctx context.Context, instructions, baseBranch string) (string, error)
+}
+
+// ReviewTargetWorker is optionally implemented by workers supporting commit-targeted native code review.
+type ReviewTargetWorker interface {
+	StartReviewWithTarget(ctx context.Context, instructions, baseBranch, commitSHA string) (string, error)
+}
+
+// RevertibleWorker is optionally implemented by workers supporting native thread revert.
+type RevertibleWorker interface {
+	RevertThread(ctx context.Context, beforeTurnID string) error
+}
+
+// ShellWorker is optionally implemented by workers supporting native thread shell command execution.
+type ShellWorker interface {
+	RunShellCommand(ctx context.Context, command string, timeoutMs int64) error
+}
+
+// MCPInspectableWorker is optionally implemented by workers exposing live MCP server status and reload.
+type MCPInspectableWorker interface {
+	ListMCPStatus(ctx context.Context) ([]map[string]any, error)
+	ReloadMCPServers(ctx context.Context) error
+}
+
+// BackgroundTerminalWorker is optionally implemented by workers supporting background terminal management.
+type BackgroundTerminalWorker interface {
+	ListBackgroundTerminals(ctx context.Context) ([]map[string]any, error)
+	TerminateBackgroundTerminal(ctx context.Context, processID string) error
+	CleanBackgroundTerminals(ctx context.Context) error
+}
+
+// InteractiveApprovalWorker is optionally implemented by workers supporting structured user-input/elicitation answers.
+type InteractiveApprovalWorker interface {
+	ResolveApprovalWithAnswers(ctx context.Context, approvalID, decision, steerText string, answers map[string][]string) error
 }
 
 // AgentEngineAdapter creates workers for a specific agent runtime (Codex App-Server, Codex Exec, Shell, Mock).
@@ -235,7 +273,7 @@ func NormalizeReasoningEffort(effort string) string {
 }
 
 // MapCodexReasoningEffort maps MewHub's unified 6-level effort values (and legacy aliases)
-// to effort values accepted by the Codex CLI (up to "xhigh").
+// to effort values accepted natively by Codex 0.180.0 (up to "ultra").
 func MapCodexReasoningEffort(effort string) string {
 	e := NormalizeReasoningEffort(effort)
 	switch e {
@@ -248,7 +286,7 @@ func MapCodexReasoningEffort(effort string) string {
 	case "high":
 		return "high"
 	case "xhigh", "max", "ultra":
-		return "xhigh"
+		return e
 	default:
 		return e
 	}
@@ -283,6 +321,10 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	approvalMode := NormalizeCodexApprovalPolicy(cfg.ApprovalPolicy)
 	sandboxMode := NormalizeCodexSandboxMode(cfg.ApprovalPolicy, cfg.SandboxMode)
 	effort := MapCodexReasoningEffort(cfg.ReasoningEffort)
+	webSearch := "cached"
+	if fullBypass || cfg.SandboxNetwork {
+		webSearch = "live"
+	}
 
 	var b strings.Builder
 	b.WriteString("# Managed by MewHub Work Daemon — DO NOT store plaintext API keys here.\n")
@@ -290,6 +332,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	b.WriteString("model_provider = \"mewhub_vault\"\n")
 	fmt.Fprintf(&b, "approval_policy = %q\n", approvalMode)
 	fmt.Fprintf(&b, "sandbox_mode = %q\n", sandboxMode)
+	fmt.Fprintf(&b, "web_search = %q\n", webSearch)
 	if effort != "" {
 		fmt.Fprintf(&b, "model_reasoning_effort = %q\n", effort)
 	}
@@ -305,9 +348,9 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 		b.WriteString("multi_agent = true\n")
 	}
 
-	if !fullBypass && !cfg.SandboxNetwork {
+	if !fullBypass {
 		b.WriteString("\n[sandbox_workspace_write]\n")
-		b.WriteString("network_access = false\n")
+		fmt.Fprintf(&b, "network_access = %t\n", cfg.SandboxNetwork)
 	}
 
 	for _, mcp := range cfg.MCPServers {
@@ -327,15 +370,39 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	return configPath, nil
 }
 
+// ResolveCanonicalBinary resolves bin via PATH when it has no path separator,
+// then evaluates symlinks so Codex runs from its real release directory where
+// sibling helpers (codex-code-mode-host, codex-exec-server, ../codex-resources,
+// ../codex-path) live.
+func ResolveCanonicalBinary(bin string) string {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
+		return ""
+	}
+	candidate := bin
+	if !strings.ContainsAny(candidate, `/\`) {
+		if looked, err := exec.LookPath(candidate); err == nil && looked != "" {
+			candidate = looked
+		}
+	}
+	if real, err := filepath.EvalSymlinks(candidate); err == nil && real != "" {
+		return real
+	}
+	return candidate
+}
+
 // BuildSubprocessEnv builds a sanitized environment for Codex subprocesses that enforces
-// NO_PROXY=127.0.0.1,localhost,::1 and injects only CODEX_HOME + MEWHUB_SESSION_TOKEN.
+// NO_PROXY=127.0.0.1,localhost,::1, strips stale CODEX_CLI_PATH overrides, prepends
+// canonical Codex package directories to PATH, and injects CODEX_HOME + MEWHUB_SESSION_TOKEN.
 func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	var env []string
-	// Strip upstream API keys and conflicting proxy overrides from inherited env.
+	// Strip upstream API keys and conflicting proxy/CLI overrides from inherited env.
 	skipPrefixes := []string{
 		"OPENAI_API_KEY=", "ANTHROPIC_API_KEY=", "GEMINI_API_KEY=", "GOOGLE_API_KEY=",
-		"CODEX_HOME=", "MEWHUB_SESSION_TOKEN=", "NO_PROXY=", "no_proxy=",
+		"CODEX_HOME=", "CODEX_CLI_PATH=", "MEWHUB_SESSION_TOKEN=", "NO_PROXY=", "no_proxy=",
 	}
+	var pathKey, pathVal string
+	var sawPath bool
 	for _, kv := range os.Environ() {
 		skip := false
 		for _, p := range skipPrefixes {
@@ -344,10 +411,39 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 				break
 			}
 		}
-		if !skip {
-			env = append(env, kv)
+		if skip {
+			continue
 		}
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
+			if !sawPath {
+				pathKey = kv[:eq]
+				pathVal = kv[eq+1:]
+				sawPath = true
+			}
+			continue
+		}
+		env = append(env, kv)
 	}
+
+	realBin := ResolveCanonicalBinary(cfg.CodexBinary)
+	if filepath.IsAbs(realBin) {
+		binDir := filepath.Dir(realBin)
+		pkgRoot := filepath.Dir(binDir)
+		codexPathDir := filepath.Join(pkgRoot, "codex-path")
+		prepend := []string{binDir}
+		if info, err := os.Stat(codexPathDir); err == nil && info.IsDir() {
+			prepend = append(prepend, codexPathDir)
+		}
+		if !sawPath {
+			pathKey = "PATH"
+		}
+		pathVal = prependPathEntries(pathVal, prepend...)
+		sawPath = true
+	}
+	if sawPath {
+		env = append(env, pathKey+"="+pathVal)
+	}
+
 	env = append(env,
 		"CODEX_HOME="+cfg.CodexHome,
 		"MEWHUB_SESSION_TOKEN="+cfg.SessionToken,
@@ -361,7 +457,33 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	return env
 }
 
-func sanitizeTOMLKey(s string) string {
+func prependPathEntries(existing string, entries ...string) string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		if raw == "" {
+			return
+		}
+		clean := filepath.Clean(raw)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, raw)
+	}
+	for _, e := range entries {
+		add(e)
+	}
+	if existing != "" {
+		for _, e := range filepath.SplitList(existing) {
+			add(e)
+		}
+	}
+	return strings.Join(out, string(os.PathListSeparator))
+}
+
+// SanitizeTOMLKey strips characters unsafe for unquoted TOML table keys.
+func SanitizeTOMLKey(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
@@ -369,4 +491,8 @@ func sanitizeTOMLKey(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func sanitizeTOMLKey(s string) string {
+	return SanitizeTOMLKey(s)
 }

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -20,6 +21,7 @@ class MissionPlanPill extends StatefulWidget {
     required this.steps,
     required this.sessionState,
     this.startedAt,
+    this.agentLabel = '',
     this.onSteer,
     this.onJumpToSeq,
   });
@@ -27,6 +29,7 @@ class MissionPlanPill extends StatefulWidget {
   final List<WorkPlanStep> steps;
   final WorkSessionState sessionState;
   final DateTime? startedAt;
+  final String agentLabel;
   final Future<void> Function(String instruction)? onSteer;
   final ValueChanged<int>? onJumpToSeq;
 
@@ -105,7 +108,10 @@ class _MissionPlanPillState extends State<MissionPlanPill> {
             WorkSessionState.waitingInput => t('等待输入…', 'Waiting for input…'),
             WorkSessionState.draining => t('节点升级排空中…', 'Draining for upgrade…'),
             WorkSessionState.error => t('执行出现异常', 'Execution error'),
-            WorkSessionState.running => t('远端代理正在分析与执行…', 'Agent analyzing & running…'),
+            WorkSessionState.running =>
+              widget.agentLabel.trim().isNotEmpty
+                  ? t('${widget.agentLabel.trim()} 正在分析与执行…', '${widget.agentLabel.trim()} analyzing & running…')
+                  : t('远端代理正在分析与执行…', 'Agent analyzing & running…'),
             _ => t('任务计划已完成', 'Mission plan complete'),
           };
 
@@ -113,128 +119,135 @@ class _MissionPlanPillState extends State<MissionPlanPill> {
         ? statusColor.withValues(alpha: dark ? 0.36 : 0.28)
         : mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92);
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-      child: ClipRRect(
-        borderRadius: _expanded ? MewRadius.rMd : MewRadius.rPill,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-          child: AnimatedContainer(
-            duration: MewMotion.duration(context, MewMotion.fast),
-            curve: MewMotion.decelerate,
-            decoration: BoxDecoration(
-              color: mew.glassSurface.withValues(alpha: dark ? 0.86 : 0.92),
-              borderRadius: _expanded ? MewRadius.rMd : MewRadius.rPill,
-              border: Border.all(color: borderColor, width: 0.9),
-              boxShadow: MewShadows.soft(context),
-            ),
-            child: Material(
-              type: MaterialType.transparency,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  InkWell(
-                    key: const ValueKey('mission-plan-pill'),
-                    borderRadius: _expanded ? MewRadius.rMd : MewRadius.rPill,
-                    onTap: () {
-                      FocusManager.instance.primaryFocus?.unfocus();
-                      unawaited(HapticFeedback.selectionClick());
-                      setState(() => _expanded = !_expanded);
-                    },
-                    child: SizedBox(
-                      height: 38,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Row(
-                          children: [
-                            _LeadingIndicator(
-                              active: _isActive,
-                              waitingApproval: widget.sessionState == WorkSessionState.waitingApproval,
-                              hasError: failed > 0 || widget.sessionState == WorkSessionState.error,
+    final isDesktop =
+        defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux ||
+        defaultTargetPlatform == TargetPlatform.macOS;
+    final skipBlur = isDesktop || MewMotion.reduceMotion(context);
+    final pillRadius = _expanded ? MewRadius.rMd : MewRadius.rPill;
+    final surface = AnimatedContainer(
+      duration: MewMotion.duration(context, MewMotion.fast),
+      curve: MewMotion.decelerate,
+      decoration: BoxDecoration(
+        color: mew.glassSurface.withValues(alpha: skipBlur ? (dark ? 0.94 : 0.96) : (dark ? 0.86 : 0.92)),
+        borderRadius: pillRadius,
+        border: Border.all(color: borderColor, width: 0.9),
+        boxShadow: MewShadows.soft(context),
+      ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            InkWell(
+              key: const ValueKey('mission-plan-pill'),
+              borderRadius: pillRadius,
+              onTap: () {
+                FocusManager.instance.primaryFocus?.unfocus();
+                unawaited(HapticFeedback.selectionClick());
+                setState(() => _expanded = !_expanded);
+              },
+              child: SizedBox(
+                height: 38,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Row(
+                    children: [
+                      _LeadingIndicator(
+                        active: _isActive,
+                        waitingApproval: widget.sessionState == WorkSessionState.waitingApproval,
+                        hasError: failed > 0 || widget.sessionState == WorkSessionState.error,
+                        color: statusColor,
+                      ),
+                      const SizedBox(width: 8),
+                      if (total > 0) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: statusColor.withValues(alpha: dark ? 0.20 : 0.12),
+                            borderRadius: MewRadius.rPill,
+                          ),
+                          child: Text(
+                            '$completed/$total',
+                            style: theme.textTheme.labelSmall?.copyWith(
                               color: statusColor,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 10.5,
                             ),
-                            const SizedBox(width: 8),
-                            if (total > 0) ...[
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: statusColor.withValues(alpha: dark ? 0.20 : 0.12),
-                                  borderRadius: MewRadius.rPill,
-                                ),
-                                child: Text(
-                                  '$completed/$total',
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: statusColor,
-                                    fontWeight: FontWeight.w700,
-                                    fontSize: 10.5,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Expanded(
-                              child: Text(
-                                headline,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.labelMedium?.copyWith(
-                                  fontWeight: FontWeight.w600,
-                                  color: scheme.onSurface,
-                                ),
-                              ),
-                            ),
-                            if (widget.startedAt != null) ...[
-                              const SizedBox(width: 8),
-                              _WorkElapsedClock(
-                                start: widget.startedAt!,
-                                running: _isActive,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: scheme.onSurfaceVariant,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                            ],
-                            const SizedBox(width: 4),
-                            AnimatedRotation(
-                              turns: _expanded ? 0.5 : 0,
-                              duration: MewMotion.duration(context, MewMotion.fast),
-                              curve: MewMotion.decelerate,
-                              child: Icon(Icons.expand_more_rounded, size: 18, color: scheme.onSurfaceVariant),
-                            ),
-                          ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Expanded(
+                        child: Text(
+                          headline,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
                         ),
                       ),
-                    ),
+                      if (widget.startedAt != null) ...[
+                        const SizedBox(width: 8),
+                        _WorkElapsedClock(
+                          start: widget.startedAt!,
+                          running: _isActive,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 4),
+                      AnimatedRotation(
+                        turns: _expanded ? 0.5 : 0,
+                        duration: MewMotion.duration(context, MewMotion.fast),
+                        curve: MewMotion.decelerate,
+                        child: Icon(Icons.expand_more_rounded, size: 18, color: scheme.onSurfaceVariant),
+                      ),
+                    ],
                   ),
-                  () {
-                    final body = _expanded
-                        ? _ExpandedPlanBody(
-                            steps: widget.steps,
-                            progress: progress,
-                            isActive: _isActive,
-                            statusColor: statusColor,
-                            steerController: _steerController,
-                            steerFocus: _steerFocus,
-                            sendingSteer: _sendingSteer,
-                            onSteerSubmit: widget.onSteer == null ? null : _submitSteer,
-                            onJumpToSeq: widget.onJumpToSeq,
-                          )
-                        : const SizedBox(width: double.infinity);
-                    if (MewMotion.reduceMotion(context)) return body;
-                    return AnimatedSize(
-                      duration: MewMotion.standard,
-                      curve: MewMotion.decelerate,
-                      alignment: Alignment.topCenter,
-                      child: body,
-                    );
-                  }(),
-                ],
+                ),
               ),
             ),
-          ),
+            () {
+              final body = _expanded
+                  ? _ExpandedPlanBody(
+                      steps: widget.steps,
+                      progress: progress,
+                      isActive: _isActive,
+                      statusColor: statusColor,
+                      steerController: _steerController,
+                      steerFocus: _steerFocus,
+                      sendingSteer: _sendingSteer,
+                      onSteerSubmit: widget.onSteer == null ? null : _submitSteer,
+                      onJumpToSeq: widget.onJumpToSeq,
+                    )
+                  : const SizedBox(width: double.infinity);
+              if (MewMotion.reduceMotion(context)) return body;
+              return AnimatedSize(
+                duration: MewMotion.standard,
+                curve: MewMotion.decelerate,
+                alignment: Alignment.topCenter,
+                child: body,
+              );
+            }(),
+          ],
         ),
       ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: skipBlur
+          ? surface
+          : ClipRRect(
+              borderRadius: pillRadius,
+              child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: surface),
+            ),
     );
   }
 }

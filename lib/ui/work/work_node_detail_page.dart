@@ -14,6 +14,7 @@ import '../../core/util.dart';
 import '../../data/settings.dart';
 import '../../state/settings_store.dart';
 import '../../work/work.dart';
+import '../pages/data_management_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
@@ -723,64 +724,6 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     }
   }
 
-  Future<void> _pickDefaultModel(WorkAppState work, WorkNode node, AppSettings settings) async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    final models = settings.allModels(type: ModelType.chat, enabledOnly: false).toList();
-    final picked = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) => SafeArea(
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.72),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(20, 8, 12, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        t('选择节点默认模型', 'Select node default model'),
-                        style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    TextButton(onPressed: () => Navigator.pop(ctx, ''), child: Text(t('清除', 'Clear'))),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              Flexible(
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final item in models)
-                      ListTile(
-                        leading: ProviderLogo(provider: item.provider, size: 30),
-                        title: Text(item.model.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(
-                          '${item.provider.name} · ${item.model.modelId}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: node.defaultModelRef == '${item.provider.id}/${item.model.modelId}'
-                            ? const Icon(Icons.check_rounded)
-                            : null,
-                        onTap: () => Navigator.pop(ctx, '${item.provider.id}/${item.model.modelId}'),
-                      ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (picked == null || !mounted) return;
-    await _saveNode(work, node.copyWith(defaultModelRef: picked));
-  }
-
   Future<void> _saveDefaults(WorkAppState work, WorkNode node) async {
     await _saveNode(work, node.copyWith(defaultWorkspace: _workspaceCtrl.text.trim()));
   }
@@ -1174,7 +1117,10 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 title: Text(t('存储与缓存管理（工作区 / 无项目缓存 / 会话）', 'Storage & cache manager')),
                 subtitle: Text(t('查看项目占用、清理 scratch 缓存与批量管理会话', 'Inspect workspaces, scratch files & sessions')),
                 trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => Navigator.of(context).pushNamed('/settings/storage'),
+                onTap: () => Navigator.of(context).pushNamed(
+                  '/settings/storage',
+                  arguments: DataManagementRouteArgs(scope: StorageScope.remote, nodeId: node.id),
+                ),
               ),
             ],
           ),
@@ -1777,20 +1723,6 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                         onSubmitted: (_) => unawaited(_saveDefaults(work, node)),
                       ),
                     ),
-                  ),
-                  ListTile(
-                    key: const ValueKey('node-detail-model-tile'),
-                    leading: const IconBadge(Icons.auto_awesome_outlined),
-                    title: Text(t('节点默认模型', 'Default model')),
-                    subtitle: Text(
-                      node.defaultModelRef.isEmpty
-                          ? t('跟随全局默认或任务指定', 'Inherit global / per-session')
-                          : node.defaultModelRef,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: const Icon(Icons.chevron_right_rounded),
-                    onTap: () => _pickDefaultModel(work, node, settings),
                   ),
                   ListTile(
                     leading: IconBadge(

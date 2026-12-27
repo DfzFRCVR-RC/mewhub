@@ -14,6 +14,7 @@ typedef WorkApprovalResponder = Future<void> Function(
   WorkApprovalDecision decision, {
   String? rulePattern,
   String? feedback,
+  Map<String, List<String>>? answers,
 });
 
 /// Zero-token static Blast-Radius impact capsules attached to approvals and diffs.
@@ -106,21 +107,74 @@ class _ApprovalDockState extends State<ApprovalDock> {
   bool _submitting = false;
   bool _showSteerInput = false;
   final _steerCtrl = TextEditingController();
+  String? _activeQuestionApprovalId;
+  final Map<String, String> _selectedOptions = <String, String>{};
+  final Map<String, TextEditingController> _customAnswerCtrls = <String, TextEditingController>{};
 
   @override
   void dispose() {
     _steerCtrl.dispose();
+    _disposeQuestionControllers();
     super.dispose();
   }
 
-  Future<void> _respond(WorkApprovalRequest req, WorkApprovalDecision decision, {String? feedback}) async {
+  void _disposeQuestionControllers() {
+    for (final ctrl in _customAnswerCtrls.values) {
+      ctrl.dispose();
+    }
+    _customAnswerCtrls.clear();
+  }
+
+  void _syncQuestionState(WorkApprovalRequest req) {
+    if (_activeQuestionApprovalId == req.approvalId) return;
+    _activeQuestionApprovalId = req.approvalId;
+    _selectedOptions.clear();
+    _disposeQuestionControllers();
+    if (req.isUserInput) {
+      for (final q in req.questions) {
+        if (q.isOther || q.options.isEmpty) {
+          _customAnswerCtrls[q.id] = TextEditingController();
+        }
+      }
+    }
+  }
+
+  Map<String, List<String>> _collectAnswers(WorkApprovalRequest req) {
+    final answers = <String, List<String>>{};
+    for (final q in req.questions) {
+      final custom = _customAnswerCtrls[q.id]?.text.trim() ?? '';
+      if (custom.isNotEmpty) {
+        answers[q.id] = [custom];
+      } else {
+        final chosen = _selectedOptions[q.id]?.trim() ?? '';
+        if (chosen.isNotEmpty) {
+          answers[q.id] = [chosen];
+        }
+      }
+    }
+    return answers;
+  }
+
+  Future<void> _respond(
+    WorkApprovalRequest req,
+    WorkApprovalDecision decision, {
+    String? feedback,
+    Map<String, List<String>>? answers,
+  }) async {
     if (_submitting) return;
     setState(() => _submitting = true);
     try {
-      await widget.onRespond(req.approvalId, decision, feedback: feedback);
+      await widget.onRespond(req.approvalId, decision, feedback: feedback, answers: answers);
       if (mounted) {
         _steerCtrl.clear();
-        setState(() => _showSteerInput = false);
+        setState(() {
+          _showSteerInput = false;
+          if (req.isUserInput) {
+            _activeQuestionApprovalId = null;
+            _selectedOptions.clear();
+            _disposeQuestionControllers();
+          }
+        });
       }
     } finally {
       if (mounted) setState(() => _submitting = false);
@@ -132,10 +186,178 @@ class _ApprovalDockState extends State<ApprovalDock> {
     await showL3ApprovalSheet(context, request: req, onRespond: widget.onRespond);
   }
 
+  Widget _buildUserInputCard(BuildContext context, WorkApprovalRequest req) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final accent = scheme.primary;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: Container(
+        key: const ValueKey('approval-user-input-card'),
+        decoration: BoxDecoration(
+          color: Color.alphaBlend(accent.withValues(alpha: dark ? 0.14 : 0.06), mew.elevatedSurface),
+          borderRadius: MewRadius.rMd,
+          border: Border.all(color: accent.withValues(alpha: dark ? 0.55 : 0.42), width: 1.0),
+          boxShadow: MewShadows.floating(context),
+        ),
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                MewPillBadge(label: t('等待回答', 'Input needed'), icon: Icons.quiz_outlined, color: accent, compact: true),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    req.title.isNotEmpty ? req.title : t('Codex 请求你的输入', 'Codex requested input'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
+                  ),
+                ),
+                if (widget.approvals.length > 1)
+                  MewPillBadge(label: '1/${widget.approvals.length}', color: accent, compact: true),
+              ],
+            ),
+            const SizedBox(height: 10),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 280),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (var i = 0; i < req.questions.length; i++) ...[
+                      if (i > 0) const SizedBox(height: 12),
+                      _buildQuestionBlock(context, req.questions[i]),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                OutlinedButton(
+                  key: const ValueKey('approval-user-input-skip'),
+                  style: OutlinedButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
+                  onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
+                  child: Text(t('跳过', 'Skip')),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.icon(
+                  key: const ValueKey('approval-user-input-submit'),
+                  style: FilledButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
+                  onPressed: _submitting
+                      ? null
+                      : () => _respond(req, WorkApprovalDecision.allowOnce, answers: _collectAnswers(req)),
+                  icon: const Icon(Icons.send_rounded, size: 15),
+                  label: Text(t('提交回答', 'Submit')),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQuestionBlock(BuildContext context, WorkUserInputQuestion q) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final selected = _selectedOptions[q.id];
+    final customCtrl = _customAnswerCtrls[q.id];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (q.header.trim().isNotEmpty) ...[
+          MewPillBadge(label: q.header.trim(), color: scheme.primary, compact: true),
+          const SizedBox(height: 5),
+        ],
+        Text(
+          q.question,
+          style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600, color: scheme.onSurface),
+        ),
+        if (q.options.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final opt in q.options)
+                ChoiceChip(
+                  selected: selected == opt.label,
+                  label: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(opt.label, style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700)),
+                      if (opt.description.trim().isNotEmpty)
+                        Text(
+                          opt.description.trim(),
+                          style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, fontSize: 10.5),
+                        ),
+                    ],
+                  ),
+                  onSelected: _submitting
+                      ? null
+                      : (val) => setState(() {
+                          if (val) {
+                            _selectedOptions[q.id] = opt.label;
+                            customCtrl?.clear();
+                          } else if (_selectedOptions[q.id] == opt.label) {
+                            _selectedOptions.remove(q.id);
+                          }
+                        }),
+                ),
+            ],
+          ),
+        ],
+        if (customCtrl != null) ...[
+          const SizedBox(height: 8),
+          TextField(
+            key: ValueKey('approval-user-input-field-${q.id}'),
+            controller: customCtrl,
+            autofocus: false,
+            obscureText: q.isSecret,
+            autocorrect: !q.isSecret,
+            enableSuggestions: !q.isSecret,
+            onChanged: (val) {
+              if (val.trim().isNotEmpty && _selectedOptions.containsKey(q.id)) {
+                setState(() => _selectedOptions.remove(q.id));
+              }
+            },
+            style: theme.textTheme.bodySmall,
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: q.options.isEmpty
+                  ? (q.isSecret ? t('输入敏感内容…', 'Enter secret value…') : t('输入你的回答…', 'Enter your answer…'))
+                  : t('或输入其他自定义回答…', 'Or type a custom answer…'),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.approvals.isEmpty) return const SizedBox.shrink();
     final req = widget.approvals.first;
+    _syncQuestionState(req);
+    if (req.isUserInput) {
+      return _buildUserInputCard(context, req);
+    }
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
@@ -360,8 +582,8 @@ Future<void> showL3ApprovalSheet(
   showDragHandle: true,
   builder: (sheetCtx) => L3ApprovalModalSheet(
     request: request,
-    onRespond: (id, decision, {rulePattern, feedback}) async {
-      await onRespond(id, decision, rulePattern: rulePattern, feedback: feedback);
+    onRespond: (id, decision, {rulePattern, feedback, answers}) async {
+      await onRespond(id, decision, rulePattern: rulePattern, feedback: feedback, answers: answers);
       if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
     },
   ),
@@ -389,11 +611,11 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
     super.dispose();
   }
 
-  Future<void> _submit(WorkApprovalDecision decision, {String? feedback}) async {
+  Future<void> _submit(WorkApprovalDecision decision, {String? feedback, Map<String, List<String>>? answers}) async {
     if (_submitting) return;
     setState(() => _submitting = true);
     try {
-      await widget.onRespond(widget.request.approvalId, decision, feedback: feedback);
+      await widget.onRespond(widget.request.approvalId, decision, feedback: feedback, answers: answers);
     } finally {
       if (mounted) setState(() => _submitting = false);
     }

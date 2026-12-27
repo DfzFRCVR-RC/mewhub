@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../ai/provider_config.dart';
 import '../core/util.dart';
 import '../data/database.dart';
+import '../data/settings.dart';
 import '../state/background_generation.dart';
 import 'work_crypto.dart';
 import 'work_event_reducer.dart';
@@ -23,12 +25,14 @@ class WorkSessionController extends ChangeNotifier {
     required this._transportProvider,
     this._onSessionChanged,
     this._modelRefNormalizer,
+    this._onModelUsed,
   });
 
   final AppDatabase _db;
   final WorkTransportClient? Function() _transportProvider;
   final void Function(WorkSession updated)? _onSessionChanged;
   final String Function(String ref)? _modelRefNormalizer;
+  final void Function(String modelRef)? _onModelUsed;
 
   WorkSession _session;
   final List<WorkEvent> _events = [];
@@ -64,6 +68,8 @@ class WorkSessionController extends ChangeNotifier {
   List<WorkPreviewPort> get previewPorts => _state.previewPorts;
   List<WorkArtifact> get artifacts => _state.artifacts;
   List<WorkCheckpoint> get checkpoints => _state.checkpoints;
+  Map<String, List<WorkAgentLogStep>> get agentLogsById => _state.agentLogsById;
+  List<WorkAgentLogStep> agentLogsFor(String agentId) => _state.agentLogsById[agentId] ?? const [];
 
   List<WorkAgentInfo> get agents {
     if (_remoteAgents.isEmpty) return _state.agents;
@@ -140,6 +146,19 @@ class WorkSessionController extends ChangeNotifier {
     if (_disposed || remote.id != _session.id) return;
     final effortOrTierChanged =
         _session.reasoningEffort != remote.reasoningEffort || _session.executionTier != remote.executionTier;
+    final nextLastCompletedSeq = remote.lastCompletedSeq > _session.lastCompletedSeq
+        ? remote.lastCompletedSeq
+        : _session.lastCompletedSeq;
+    final nextLastCompletedAtMs = remote.lastCompletedSeq > _session.lastCompletedSeq
+        ? remote.lastCompletedAtMs
+        : (remote.lastCompletedAtMs > _session.lastCompletedAtMs
+              ? remote.lastCompletedAtMs
+              : _session.lastCompletedAtMs);
+    final nextLastReadSeq = remote.lastReadSeq > _session.lastReadSeq ? remote.lastReadSeq : _session.lastReadSeq;
+    final nextLastReadAtMs = remote.lastReadSeq > _session.lastReadSeq
+        ? remote.lastReadAtMs
+        : (remote.lastReadAtMs > _session.lastReadAtMs ? remote.lastReadAtMs : _session.lastReadAtMs);
+    final nextArchived = remote.archived;
     final changed =
         _session.title != remote.title ||
         _session.workspacePath != remote.workspacePath ||
@@ -155,6 +174,11 @@ class WorkSessionController extends ChangeNotifier {
         _session.filesChanged != remote.filesChanged ||
         _session.additions != remote.additions ||
         _session.deletions != remote.deletions ||
+        _session.lastCompletedSeq != nextLastCompletedSeq ||
+        _session.lastCompletedAtMs != nextLastCompletedAtMs ||
+        _session.lastReadSeq != nextLastReadSeq ||
+        _session.lastReadAtMs != nextLastReadAtMs ||
+        _session.archived != nextArchived ||
         (_events.isEmpty && _session.state != remote.state);
     if (effortOrTierChanged) {
       _reasoningEffortOverride = null;
@@ -175,6 +199,11 @@ class WorkSessionController extends ChangeNotifier {
       filesChanged: _events.isEmpty ? remote.filesChanged : _session.filesChanged,
       additions: _events.isEmpty ? remote.additions : _session.additions,
       deletions: _events.isEmpty ? remote.deletions : _session.deletions,
+      lastCompletedSeq: nextLastCompletedSeq,
+      lastCompletedAtMs: nextLastCompletedAtMs,
+      lastReadSeq: nextLastReadSeq,
+      lastReadAtMs: nextLastReadAtMs,
+      archived: nextArchived,
       state: _events.isEmpty ? remote.state : _session.state,
       updatedAt: remote.updatedAt.isAfter(_session.updatedAt) ? remote.updatedAt : _session.updatedAt,
     );
@@ -322,9 +351,15 @@ class WorkSessionController extends ChangeNotifier {
 
     var maxSeq = _session.lastAckedSeq;
     var maxTsMs = _session.updatedAt.millisecondsSinceEpoch;
+    var nextCompletedSeq = _session.lastCompletedSeq;
+    var nextCompletedAtMs = _session.lastCompletedAtMs;
     for (final ev in newEvents) {
       if (ev.seq > maxSeq) maxSeq = ev.seq;
       if (ev.tsMs > maxTsMs) maxTsMs = ev.tsMs;
+      if ((ev.type == 'turn.completed' || ev.type == 'turn.failed') && ev.seq > nextCompletedSeq) {
+        nextCompletedSeq = ev.seq;
+        nextCompletedAtMs = ev.tsMs;
+      }
     }
     if (_state.lastSeq > maxSeq) maxSeq = _state.lastSeq;
 
@@ -353,6 +388,8 @@ class WorkSessionController extends ChangeNotifier {
       filesChanged: totalFilesChanged,
       additions: totalAdditions,
       deletions: totalDeletions,
+      lastCompletedSeq: nextCompletedSeq,
+      lastCompletedAtMs: nextCompletedAtMs,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(maxTsMs),
     );
     await _db.saveWorkSession(_session);
@@ -415,7 +452,8 @@ class WorkSessionController extends ChangeNotifier {
     WorkApprovalPolicy? approvalPolicy,
   }) async {
     final trimmed = prompt.trim();
-    if (trimmed.isEmpty) return;
+    if (trimmed.isEmpty && attachments.isEmpty) return;
+    final effectivePrompt = trimmed.isNotEmpty ? trimmed : 'Inspect the attached image(s).';
     _lastError = null;
 
     final clientMsgId = newUuidV7();
@@ -429,18 +467,28 @@ class WorkSessionController extends ChangeNotifier {
     final params = <String, dynamic>{
       'session_id': _session.id,
       'client_msg_id': clientMsgId,
-      'prompt': trimmed,
+      'prompt': effectivePrompt,
       if (attachments.isNotEmpty) 'attachments': attachments,
+      if (attachments.isNotEmpty) 'images': attachments,
       if (effectiveModel.isNotEmpty) 'model_ref': effectiveModel,
       'reasoning_effort': effectiveEffort,
       'execution_tier': effectiveTier.wire,
       'approval_policy': effectivePolicy.wire,
     };
 
-    if (_session.title.trim().isEmpty) {
-      final derived = trimmed.replaceAll(RegExp(r'\s+'), ' ');
+    if (effectiveModel.isNotEmpty) {
+      _onModelUsed?.call(effectiveModel);
+    }
+
+    final shouldDeriveTitle = _session.title.trim().isEmpty;
+    final shouldBindModel = _session.modelRef.trim().isEmpty && effectiveModel.isNotEmpty;
+    if (shouldDeriveTitle || shouldBindModel) {
+      final derived = effectivePrompt.replaceAll(RegExp(r'\s+'), ' ');
       _session = _session.copyWith(
-        title: derived.length > 48 ? '${derived.substring(0, 48).trimRight()}…' : derived,
+        title: shouldDeriveTitle
+            ? (derived.length > 48 ? '${derived.substring(0, 48).trimRight()}…' : derived)
+            : _session.title,
+        modelRef: shouldBindModel ? effectiveModel : _session.modelRef,
         updatedAt: DateTime.now(),
       );
       await _db.saveWorkSession(_session);
@@ -482,6 +530,7 @@ class WorkSessionController extends ChangeNotifier {
     WorkApprovalDecision decision, {
     String? rulePattern,
     String? feedback,
+    Map<String, List<String>>? answers,
   }) async {
     final target = pendingApprovals.where((a) => a.approvalId == approvalId).firstOrNull;
     if (target != null && target.riskLevel == WorkRiskLevel.l3 && decision == WorkApprovalDecision.allowRule) {
@@ -498,6 +547,7 @@ class WorkSessionController extends ChangeNotifier {
       if (rulePattern != null && rulePattern.trim().isNotEmpty) 'rule_pattern': rulePattern.trim(),
       if (cleanFeedback.isNotEmpty) 'steer_text': cleanFeedback,
       if (cleanFeedback.isNotEmpty) 'feedback': cleanFeedback,
+      if (answers != null && answers.isNotEmpty) 'answers': answers,
     };
     await _sendOrEnqueue(kind: 'approval.respond', clientMsgId: clientMsgId, params: params);
   }
@@ -585,6 +635,9 @@ class WorkSessionController extends ChangeNotifier {
   /// Updates the session's model reference and persists it.
   Future<void> updateModelRef(String modelRef) async {
     final canonical = _normalizeModelRef(modelRef);
+    if (canonical.isNotEmpty) {
+      _onModelUsed?.call(canonical);
+    }
     _session = _session.copyWith(modelRef: canonical, updatedAt: DateTime.now());
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
@@ -716,14 +769,156 @@ class WorkSessionController extends ChangeNotifier {
   }
 
   /// Launches a structured code review on the active remote session.
-  Future<Map<String, dynamic>> startCodeReview({String instructions = '', String baseBranch = ''}) async {
+  Future<Map<String, dynamic>> startCodeReview({
+    String instructions = '',
+    String baseBranch = '',
+    String commitSha = '',
+  }) async {
     final transport = _transportProvider();
     if (transport == null || !transport.isConnected) {
       throw StateError('Not connected to remote Work node');
     }
     _lastError = null;
     try {
-      return await transport.reviewSession(_session.id, instructions: instructions, baseBranch: baseBranch);
+      return await transport.reviewSession(
+        _session.id,
+        instructions: instructions,
+        baseBranch: baseBranch,
+        commitSha: commitSha,
+      );
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Uploads an attachment (e.g. image) to the active remote session and returns its server path.
+  Future<WorkUploadedAttachment> uploadAttachment({
+    required String filename,
+    required Uint8List bytes,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.uploadSessionAttachment(_session.id, filename: filename, bytes: bytes, mimeType: mimeType);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Reverts the last turn (or before [beforeTurnId]), optionally restoring workspace files from shadow git.
+  Future<Map<String, dynamic>> undoLastTurn({String beforeTurnId = '', bool revertFiles = false}) async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.revertSession(_session.id, beforeTurnId: beforeTurnId, revertFiles: revertFiles);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Runs a shell command directly in the session's workspace.
+  Future<Map<String, dynamic>> runShellCommand(String command, {int timeoutMs = 60000}) async {
+    if (command.trim().isEmpty) return const <String, dynamic>{};
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.runSessionShell(_session.id, command, timeoutMs: timeoutMs);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Fetches live and configured MCP server statuses for this session.
+  Future<List<WorkMcpServerStatus>> fetchMcpStatus() async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.fetchSessionMcpStatus(_session.id);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Reloads MCP server configuration on the active session and returns updated statuses.
+  Future<List<WorkMcpServerStatus>> reloadMcpServers() async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.reloadSessionMcp(_session.id);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Lists Codex background terminals running for this session.
+  Future<List<WorkBackgroundTerminal>> listBackgroundTerminals() async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.listBackgroundTerminals(_session.id);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Terminates a specific Codex background terminal by [processId].
+  Future<void> terminateBackgroundTerminal(String processId) async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      await transport.terminateBackgroundTerminal(_session.id, processId);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Cleans exited Codex background terminal records for this session.
+  Future<void> cleanBackgroundTerminals() async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      await transport.cleanBackgroundTerminals(_session.id);
     } catch (e) {
       _lastError = e.toString();
       if (!_disposed) notifyListeners();
@@ -833,4 +1028,71 @@ class WorkSessionController extends ChangeNotifier {
     }
     super.dispose();
   }
+}
+
+/// Resolves the effective canonical `providerId/modelId` ref for a Work session.
+///
+/// Priority:
+/// 1. Current session model (`controller?.session.modelRef` or `session?.modelRef`),
+///    or latest `AssistantMessageEntry` in `controller?.entries` with non-empty `modelId`.
+/// 2. Node's remembered `defaultModelRef` (if resolvable in [settings] or when no
+///    local chat models exist), else the most recently updated session in
+///    [nodeSessions] with a non-empty `modelRef`.
+/// 3. Concrete fallback from [settings]: `lastChatModelId`, `chatModelId`, first
+///    enabled chat model, then first chat model overall.
+/// 4. Empty string only when zero models exist in [settings].
+String resolveEffectiveWorkModelRef(
+  AppSettings settings, {
+  WorkSessionController? controller,
+  WorkSession? session,
+  WorkNode? node,
+  List<WorkSession> nodeSessions = const [],
+}) {
+  final currentRef = (controller?.session.modelRef ?? '').trim().isNotEmpty
+      ? controller!.session.modelRef.trim()
+      : (session?.modelRef ?? '').trim();
+  if (currentRef.isNotEmpty) {
+    return canonicalWorkModelRef(settings, currentRef);
+  }
+
+  if (controller != null) {
+    final entries = controller.entries;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      final entry = entries[i];
+      if (entry is AssistantMessageEntry) {
+        final modelId = entry.modelId?.trim() ?? '';
+        if (modelId.isNotEmpty) {
+          return canonicalWorkModelRef(settings, modelId);
+        }
+      }
+    }
+  }
+
+  final hasLocalChatModels = settings.allModels(type: ModelType.chat, enabledOnly: false).isNotEmpty;
+  final nodeRef = node?.defaultModelRef.trim() ?? '';
+  if (nodeRef.isNotEmpty && (resolveLocalModelId(settings, nodeRef) != null || !hasLocalChatModels)) {
+    return canonicalWorkModelRef(settings, nodeRef);
+  }
+
+  if (nodeSessions.isNotEmpty) {
+    final sorted = [...nodeSessions]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    for (final s in sorted) {
+      final ref = s.modelRef.trim();
+      if (ref.isEmpty) continue;
+      final canonical = canonicalWorkModelRef(settings, ref);
+      if (canonical.isNotEmpty && (!isUuidLike(canonical) || !hasLocalChatModels)) {
+        return canonical;
+      }
+    }
+  }
+
+  final fallbackModel =
+      settings.findModel(settings.lastChatModelId) ??
+      settings.findModel(settings.chatModelId) ??
+      settings.allModels(type: ModelType.chat).firstOrNull ??
+      settings.allModels(type: ModelType.chat, enabledOnly: false).firstOrNull;
+  if (fallbackModel != null) {
+    return canonicalWorkModelRef(settings, fallbackModel.model.id);
+  }
+  return '';
 }

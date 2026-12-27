@@ -655,6 +655,7 @@ class WorkTransportClient {
     String? branch,
     bool gitInit = false,
     String? githubToken,
+    String? adoptKey,
   }) async {
     final data = await _requestJson(
       'POST',
@@ -667,6 +668,7 @@ class WorkTransportClient {
         if (branch != null && branch.trim().isNotEmpty) 'branch': branch.trim(),
         if (gitInit) 'git_init': true,
         if (githubToken != null && githubToken.trim().isNotEmpty) 'github_token': githubToken.trim(),
+        if (adoptKey != null && adoptKey.trim().isNotEmpty) 'adopt_key': adoptKey.trim(),
       },
     );
     final map = asMap(data);
@@ -679,9 +681,11 @@ class WorkTransportClient {
     String? name,
     String? path,
     bool createIfMissing = false,
+    bool moveFiles = false,
     String? defaultEngine,
     String? defaultModel,
     String? approvalPolicy,
+    bool? sandboxNetwork,
   }) async {
     final wid = Uri.encodeComponent(workspaceId);
     final data = await _requestJson(
@@ -691,9 +695,11 @@ class WorkTransportClient {
         if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
         if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
         if (createIfMissing) 'create_if_missing': true,
+        if (moveFiles) 'move_files': true,
         if (defaultEngine != null && defaultEngine.trim().isNotEmpty) 'default_engine': defaultEngine.trim(),
         if (defaultModel != null && defaultModel.trim().isNotEmpty) 'default_model': defaultModel.trim(),
         if (approvalPolicy != null && approvalPolicy.trim().isNotEmpty) 'approval_policy': approvalPolicy.trim(),
+        'sandbox_network': ?sandboxNetwork,
       },
     );
     final map = asMap(data);
@@ -701,9 +707,53 @@ class WorkTransportClient {
     return WorkWorkspaceInfo.fromJson(wsMap);
   }
 
-  Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false}) async {
+  Future<WorkWorkspaceInfo> adoptWorkspace({
+    required String workspaceKey,
+    String? name,
+    String? path,
+    bool createIfMissing = false,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/adopt',
+      body: {
+        'workspace_key': workspaceKey.trim(),
+        if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+        if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+        if (createIfMissing) 'create_if_missing': true,
+      },
+    );
+    final map = asMap(data);
+    final wsMap = map['workspace'] is Map ? asMap(map['workspace']) : map;
+    return WorkWorkspaceInfo.fromJson(wsMap);
+  }
+
+  Future<WorkRemoteDirListing> listRemoteDirs({String? path, bool includeHidden = false}) async {
+    final query = <String, String>{
+      if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+      if (includeHidden) 'include_hidden': '1',
+    };
+    final data = await _requestJson('GET', '/api/v1/fs/dirs', query: query.isEmpty ? null : query);
+    return WorkRemoteDirListing.fromJson(asMap(data));
+  }
+
+  Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false, bool deleteSessions = false}) async {
     final wid = Uri.encodeComponent(workspaceId);
-    await _requestJson('DELETE', '/api/v1/workspaces/$wid', query: deleteFiles ? const {'delete_files': '1'} : null);
+    final query = <String, String>{if (deleteFiles) 'delete_files': '1', if (deleteSessions) 'delete_sessions': '1'};
+    await _requestJson('DELETE', '/api/v1/workspaces/$wid', query: query.isEmpty ? null : query);
+  }
+
+  Future<Map<String, dynamic>> purgeOrphanWorkspace(
+    String workspaceKey, {
+    bool deleteFiles = true,
+    bool deleteSessions = true,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/purge-orphan',
+      body: {'workspace_key': workspaceKey, 'delete_files': deleteFiles, 'delete_sessions': deleteSessions},
+    );
+    return asMap(data);
   }
 
   Future<List<WorkFileEntry>> listFiles(String workspaceId, {String path = '', int depth = 2}) async {
@@ -750,6 +800,43 @@ class WorkTransportClient {
     );
   }
 
+  Future<DownloadedWorkFile> downloadWorkspaceFile(
+    String workspaceId,
+    String path, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    try {
+      return await _downloadFileRaw(
+        '/api/v1/workspaces/$wid/download',
+        query: {'path': path},
+        fallbackPath: path,
+        onProgress: onProgress,
+      );
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      final file = await readFile(workspaceId, path);
+      if (file.isBinary) {
+        throw ApiException('Binary file download is not supported by this server version', status: 404);
+      }
+      final bytes = Uint8List.fromList(utf8.encode(file.content));
+      onProgress?.call(bytes.length, bytes.length);
+      final resolvedPath = file.path.isNotEmpty ? file.path : path;
+      return DownloadedWorkFile(
+        filename: _basenameOf(resolvedPath),
+        bytes: bytes,
+        mimeType: file.mimeType.isNotEmpty ? file.mimeType : 'text/plain',
+        path: resolvedPath,
+      );
+    }
+  }
+
+  Future<Map<String, dynamic>> gitInit(String workspaceId) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson('POST', '/api/v1/workspaces/$wid/git/init', body: const <String, dynamic>{});
+    return asMap(data);
+  }
+
   Future<WorkGitStatus> gitStatus(String workspaceId) async {
     final wid = Uri.encodeComponent(workspaceId);
     final data = await _requestJson('GET', '/api/v1/workspaces/$wid/git/status');
@@ -766,11 +853,19 @@ class WorkTransportClient {
     String? path,
   }) async {
     final wid = Uri.encodeComponent(workspaceId);
-    final data = await _requestJson(
-      'GET',
-      '/api/v1/workspaces/$wid/git/diff',
-      query: {if (path != null && path.isNotEmpty) 'path': path},
-    );
+    final dynamic data;
+    try {
+      data = await _requestJson(
+        'GET',
+        '/api/v1/workspaces/$wid/git/diff',
+        query: {if (path != null && path.isNotEmpty) 'path': path},
+      );
+    } on ApiException catch (e) {
+      if (_isNotGitRepoError(e)) {
+        return (files: const <WorkDiffFile>[], summary: const WorkDiffSummary());
+      }
+      rethrow;
+    }
     if (data is List) {
       final files = mapList(data, WorkDiffFile.fromJson);
       final additions = files.fold<int>(0, (sum, f) => sum + f.additions);
@@ -781,6 +876,9 @@ class WorkTransportClient {
       );
     }
     final map = asMap(data);
+    if (map['is_git_repo'] == false) {
+      return (files: const <WorkDiffFile>[], summary: const WorkDiffSummary());
+    }
     final files = mapList(map['files'], WorkDiffFile.fromJson);
     final additions = asInt(
       map['total_additions'] ?? map['additions'],
@@ -826,9 +924,17 @@ class WorkTransportClient {
 
   Future<List<WorkGitBranch>> gitBranches(String wid) async {
     final encoded = Uri.encodeComponent(wid);
-    final data = await _requestJson('GET', '/api/v1/workspaces/$encoded/git/branches');
+    final dynamic data;
+    try {
+      data = await _requestJson('GET', '/api/v1/workspaces/$encoded/git/branches');
+    } on ApiException catch (e) {
+      if (_isNotGitRepoError(e)) return const [];
+      rethrow;
+    }
     if (data is List) return mapList(data, WorkGitBranch.fromJson);
-    return mapList(asMap(data)['branches'], WorkGitBranch.fromJson);
+    final map = asMap(data);
+    if (map['is_git_repo'] == false) return const [];
+    return mapList(map['branches'], WorkGitBranch.fromJson);
   }
 
   Future<Map<String, dynamic>> gitCheckout(String wid, {required String branch, bool create = false}) async {
@@ -918,6 +1024,44 @@ class WorkTransportClient {
     final sid = Uri.encodeComponent(sessionId);
     final aid = Uri.encodeComponent(agentId);
     await _requestJson('POST', '/api/v1/sessions/$sid/agents/$aid/cancel', body: const <String, dynamic>{});
+  }
+
+  Future<({WorkAgentInfo? agent, List<WorkEvent> events})> fetchAgentEvents(String sessionId, String agentId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final aid = Uri.encodeComponent(agentId);
+    final dynamic data;
+    try {
+      data = await _requestJson('GET', '/api/v1/sessions/$sid/agents/$aid/events');
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) {
+        return (agent: null, events: const <WorkEvent>[]);
+      }
+      rethrow;
+    }
+    if (data is List) {
+      final events = data.whereType<Map<dynamic, dynamic>>().map((raw) {
+        final evMap = asMap(raw);
+        return WorkEvent.fromJson({
+          ...evMap,
+          if (asStr(evMap['session_id'] ?? evMap['sessionId']).isEmpty) 'session_id': sessionId,
+          if (asStr(evMap['node_id'] ?? evMap['nodeId']).isEmpty) 'node_id': _node.id,
+        });
+      }).toList();
+      return (agent: null, events: events);
+    }
+    final map = asMap(data);
+    final agentMap = asMapOrNull(map['agent']);
+    final agent = agentMap == null ? null : WorkAgentInfo.fromJson(agentMap, sessionId: sessionId);
+    final rawEvents = asList(map['events']);
+    final events = rawEvents.whereType<Map<dynamic, dynamic>>().map((raw) {
+      final evMap = asMap(raw);
+      return WorkEvent.fromJson({
+        ...evMap,
+        if (asStr(evMap['session_id'] ?? evMap['sessionId']).isEmpty) 'session_id': sessionId,
+        if (asStr(evMap['node_id'] ?? evMap['nodeId']).isEmpty) 'node_id': _node.id,
+      });
+    }).toList();
+    return (agent: agent, events: events);
   }
 
   Future<List<WorkSkillInfo>> listSkills({String? workspaceId}) async {
@@ -1036,6 +1180,35 @@ class WorkTransportClient {
     );
   }
 
+  Future<DownloadedWorkFile> downloadScratchFile(
+    String relPath, {
+    void Function(int received, int? total)? onProgress,
+  }) async {
+    try {
+      return await _downloadFileRaw(
+        '/api/v1/storage/scratch/download',
+        query: {'path': relPath},
+        fallbackPath: relPath,
+        onProgress: onProgress,
+      );
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      final file = await readScratchFile(relPath);
+      if (file.isBinary) {
+        throw ApiException('Binary scratch file download is not supported by this server version', status: 404);
+      }
+      final bytes = Uint8List.fromList(utf8.encode(file.content));
+      onProgress?.call(bytes.length, bytes.length);
+      final resolvedPath = file.path.isNotEmpty ? file.path : relPath;
+      return DownloadedWorkFile(
+        filename: _basenameOf(resolvedPath),
+        bytes: bytes,
+        mimeType: file.mimeType.isNotEmpty ? file.mimeType : 'text/plain',
+        path: resolvedPath,
+      );
+    }
+  }
+
   Future<Map<String, dynamic>> deleteScratchFile(String relPath) async {
     final data = await _requestJson('DELETE', '/api/v1/storage/scratch', query: {'path': relPath});
     return asMap(data);
@@ -1103,6 +1276,7 @@ class WorkTransportClient {
     String sessionId, {
     String instructions = '',
     String baseBranch = '',
+    String commitSha = '',
   }) async {
     final sid = Uri.encodeComponent(sessionId);
     final data = await _requestJson(
@@ -1111,9 +1285,84 @@ class WorkTransportClient {
       body: {
         if (instructions.trim().isNotEmpty) 'instructions': instructions.trim(),
         if (baseBranch.trim().isNotEmpty) 'base_branch': baseBranch.trim(),
+        if (commitSha.trim().isNotEmpty) 'commit_sha': commitSha.trim(),
       },
     );
     return asMap(data);
+  }
+
+  Future<WorkUploadedAttachment> uploadSessionAttachment(
+    String sessionId, {
+    required String filename,
+    required Uint8List bytes,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/attachments',
+      body: {'filename': filename, 'mime_type': mimeType, 'data_base64': base64Encode(bytes)},
+    );
+    return WorkUploadedAttachment.fromJson(asMap(data));
+  }
+
+  Future<Map<String, dynamic>> revertSession(
+    String sessionId, {
+    String beforeTurnId = '',
+    bool revertFiles = false,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/revert',
+      body: {if (beforeTurnId.trim().isNotEmpty) 'before_turn_id': beforeTurnId.trim(), 'revert_files': revertFiles},
+    );
+    return asMap(data);
+  }
+
+  Future<Map<String, dynamic>> runSessionShell(String sessionId, String command, {int timeoutMs = 60000}) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/shell',
+      body: {'command': command, if (timeoutMs > 0) 'timeout_ms': timeoutMs},
+    );
+    return asMap(data);
+  }
+
+  Future<List<WorkMcpServerStatus>> fetchSessionMcpStatus(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('GET', '/api/v1/sessions/$sid/mcp');
+    if (data is List) return mapList(data, WorkMcpServerStatus.fromJson);
+    final map = asMap(data);
+    return mapList(map['servers'] ?? map['data'] ?? map['mcp_servers'], WorkMcpServerStatus.fromJson);
+  }
+
+  Future<List<WorkMcpServerStatus>> reloadSessionMcp(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('POST', '/api/v1/sessions/$sid/mcp/reload', body: const <String, dynamic>{});
+    if (data is List) return mapList(data, WorkMcpServerStatus.fromJson);
+    final map = asMap(data);
+    return mapList(map['servers'] ?? map['data'] ?? map['mcp_servers'], WorkMcpServerStatus.fromJson);
+  }
+
+  Future<List<WorkBackgroundTerminal>> listBackgroundTerminals(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('GET', '/api/v1/sessions/$sid/terminals');
+    if (data is List) return mapList(data, WorkBackgroundTerminal.fromJson);
+    final map = asMap(data);
+    return mapList(map['terminals'] ?? map['data'], WorkBackgroundTerminal.fromJson);
+  }
+
+  Future<void> terminateBackgroundTerminal(String sessionId, String processId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final pid = Uri.encodeComponent(processId);
+    await _requestJson('DELETE', '/api/v1/sessions/$sid/terminals/$pid');
+  }
+
+  Future<void> cleanBackgroundTerminals(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    await _requestJson('POST', '/api/v1/sessions/$sid/terminals/clean', body: const <String, dynamic>{});
   }
 
   Future<({WorkUpdatePolicy policy, WorkPackStatus status})> fetchUpdatePolicy() async {
@@ -1266,8 +1515,12 @@ class WorkTransportClient {
     return asMap(data);
   }
 
-  Future<List<WorkSession>> listRemoteSessions() async {
-    final data = await _requestJson('GET', '/api/v1/sessions');
+  Future<List<WorkSession>> listRemoteSessions({bool includeArchived = false}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/sessions',
+      query: includeArchived ? const {'include_archived': '1'} : null,
+    );
     final rawList = data is List ? data : asList(asMap(data)['sessions']);
     return rawList.whereType<Map<dynamic, dynamic>>().map((raw) {
       final map = asMap(raw);
@@ -1399,12 +1652,104 @@ class WorkTransportClient {
     }
   }
 
+  Future<void> markSessionRead(String sessionId, {int? lastReadSeq}) async {
+    final sid = Uri.encodeComponent(sessionId);
+    try {
+      await _requestJson(
+        'POST',
+        '/api/v1/sessions/$sid/read',
+        body: {if (lastReadSeq != null && lastReadSeq > 0) 'last_read_seq': lastReadSeq},
+      );
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) return;
+      rethrow;
+    }
+  }
+
   Future<void> archiveRemoteSession(String sessionId) async {
     final sid = Uri.encodeComponent(sessionId);
     await _requestJson('DELETE', '/api/v1/sessions/$sid');
   }
 
+  Future<WorkSession?> unarchiveRemoteSession(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    dynamic data;
+    try {
+      data = await _requestJson('POST', '/api/v1/sessions/$sid/unarchive', body: const <String, dynamic>{});
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      data = await _requestJson('PATCH', '/api/v1/sessions/$sid', body: const {'archived': false});
+    }
+    if (data == null) return null;
+    final map = asMap(data);
+    final sessMap = map['session'] is Map ? asMap(map['session']) : map;
+    if (sessMap.isEmpty || (sessMap['session_id'] == null && sessMap['id'] == null)) return null;
+    return WorkSession.fromJson({
+      ...sessMap,
+      if (asStr(sessMap['session_id'] ?? sessMap['id']).isEmpty) 'session_id': sessionId,
+      if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': _node.id,
+    });
+  }
+
   // ------------------------------------------------------------- internals
+
+  Future<DownloadedWorkFile> _downloadFileRaw(
+    String path, {
+    Map<String, String>? query,
+    required String fallbackPath,
+    void Function(int received, int? total)? onProgress,
+    bool allowRefreshRetry = true,
+  }) async {
+    final uri = _joinPath(_node.baseUri, path).replace(queryParameters: query == null || query.isEmpty ? null : query);
+    final headers = await _authHeaders('GET', uri.path);
+    final req = http.Request('GET', uri)..headers.addAll(headers);
+    final streamed = await _http.send(req).timeout(_requestTimeout);
+
+    if (streamed.statusCode == 401 && allowRefreshRetry && await _tryRefreshToken()) {
+      await streamed.stream.drain<void>();
+      return _downloadFileRaw(
+        path,
+        query: query,
+        fallbackPath: fallbackPath,
+        onProgress: onProgress,
+        allowRefreshRetry: false,
+      );
+    }
+
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      final errBytes = await streamed.stream.toBytes();
+      final errBody = utf8.decode(errBytes, allowMalformed: true);
+      throw ApiException(
+        extractErrorMessage(errBody, streamed.reasonPhrase),
+        status: streamed.statusCode,
+        body: errBody,
+        retryAfter: parseRetryAfter(streamed.headers['retry-after']),
+      );
+    }
+
+    final total = streamed.contentLength != null && streamed.contentLength! > 0 ? streamed.contentLength : null;
+    final builder = BytesBuilder(copy: false);
+    var received = 0;
+    await for (final chunk in streamed.stream.timeout(const Duration(minutes: 5))) {
+      builder.add(chunk);
+      received += chunk.length;
+      onProgress?.call(received, total);
+    }
+    if (received == 0) {
+      onProgress?.call(0, total ?? 0);
+    }
+
+    final rawContentType = streamed.headers['content-type'] ?? 'application/octet-stream';
+    final mimeType = rawContentType.split(';').first.trim();
+    final filename =
+        _parseContentDispositionFilename(streamed.headers['content-disposition']) ?? _basenameOf(fallbackPath);
+    return DownloadedWorkFile(
+      filename: filename,
+      bytes: builder.takeBytes(),
+      mimeType: mimeType.isEmpty ? 'application/octet-stream' : mimeType,
+      path: fallbackPath,
+    );
+  }
 
   Future<dynamic> _requestJson(String method, String path, {Map<String, String>? query, Object? body}) async {
     final resp = await _requestRaw(
@@ -1498,6 +1843,46 @@ class WorkTransportClient {
     _http.close();
     await _eventsController.close();
   }
+}
+
+bool _isNotGitRepoError(ApiException e) {
+  if (e.status != 400) return false;
+  return e.message.toLowerCase().contains('not a git repository') ||
+      (e.body ?? '').toLowerCase().contains('not a git repository');
+}
+
+String _basenameOf(String rawPath) {
+  final normalized = rawPath.trim().replaceAll('\\', '/');
+  final parts = normalized.split('/').where((s) => s.isNotEmpty).toList();
+  return parts.isEmpty ? 'download.bin' : parts.last;
+}
+
+String? _parseContentDispositionFilename(String? header) {
+  if (header == null || header.trim().isEmpty) return null;
+  final starMatch = RegExp(
+    r'''filename\*\s*=\s*(?:[A-Za-z0-9_-]+'[^']*'|UTF-8'')?([^;\r\n]+)''',
+    caseSensitive: false,
+  ).firstMatch(header);
+  if (starMatch != null) {
+    var value = (starMatch.group(1) ?? '').trim();
+    if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
+      value = value.substring(1, value.length - 1);
+    }
+    if (value.isNotEmpty) {
+      try {
+        final decoded = Uri.decodeComponent(value).trim();
+        if (decoded.isNotEmpty) return _basenameOf(decoded);
+      } catch (_) {
+        return _basenameOf(value);
+      }
+    }
+  }
+  final plainMatch = RegExp(r'''filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))''', caseSensitive: false).firstMatch(header);
+  if (plainMatch != null) {
+    final value = (plainMatch.group(1) ?? plainMatch.group(2) ?? '').trim();
+    if (value.isNotEmpty) return _basenameOf(value);
+  }
+  return null;
 }
 
 Uri _resolveBaseUri(String rawAddress, int port, {required bool useTls}) {

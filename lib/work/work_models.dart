@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import '../core/net.dart';
 import '../core/util.dart';
 import '../data/settings.dart';
@@ -727,6 +729,11 @@ class WorkSession {
     this.filesChanged = 0,
     this.additions = 0,
     this.deletions = 0,
+    this.lastCompletedSeq = 0,
+    this.lastCompletedAtMs = 0,
+    this.lastReadSeq = 0,
+    this.lastReadAtMs = 0,
+    this.archived = false,
     DateTime? createdAt,
     DateTime? updatedAt,
     this.snapshotJson,
@@ -757,11 +764,22 @@ class WorkSession {
   final int filesChanged;
   final int additions;
   final int deletions;
+  final int lastCompletedSeq;
+  final int lastCompletedAtMs;
+  final int lastReadSeq;
+  final int lastReadAtMs;
+  final bool archived;
   final DateTime createdAt;
   final DateTime updatedAt;
   final String? snapshotJson;
 
-  bool get isNoProject => workspacePath.isEmpty || workspacePath == '_none';
+  bool get isNoProject {
+    final w = workspacePath.trim();
+    if (w.isEmpty || w == '_none' || w == '.') return true;
+    return _isScratchWorkspace('', w, workspaceName);
+  }
+
+  bool get hasUnreadCompletion => lastCompletedSeq > 0 && lastCompletedSeq > lastReadSeq && !state.isActive;
 
   WorkSession copyWith({
     String? nodeId,
@@ -786,6 +804,11 @@ class WorkSession {
     int? filesChanged,
     int? additions,
     int? deletions,
+    int? lastCompletedSeq,
+    int? lastCompletedAtMs,
+    int? lastReadSeq,
+    int? lastReadAtMs,
+    bool? archived,
     DateTime? createdAt,
     DateTime? updatedAt,
     Object? snapshotJson = _keep,
@@ -813,39 +836,58 @@ class WorkSession {
     filesChanged: filesChanged ?? this.filesChanged,
     additions: additions ?? this.additions,
     deletions: deletions ?? this.deletions,
+    lastCompletedSeq: lastCompletedSeq ?? this.lastCompletedSeq,
+    lastCompletedAtMs: lastCompletedAtMs ?? this.lastCompletedAtMs,
+    lastReadSeq: lastReadSeq ?? this.lastReadSeq,
+    lastReadAtMs: lastReadAtMs ?? this.lastReadAtMs,
+    archived: archived ?? this.archived,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     snapshotJson: identical(snapshotJson, _keep) ? this.snapshotJson : snapshotJson as String?,
   );
 
-  factory WorkSession.fromJson(Map<String, dynamic> j) => WorkSession(
-    id: asStrOrNull(j['id'] ?? j['session_id']),
-    nodeId: asStr(j['nodeId'] ?? j['node_id']),
-    workspacePath: asStr(j['workspacePath'] ?? j['workspace_path'] ?? j['workspace_id']),
-    workspaceName: asStr(j['workspaceName'] ?? j['workspace_name']),
-    gitBranch: asStr(j['gitBranch'] ?? j['git_branch']),
-    title: asStr(j['title']),
-    state: WorkSessionState.fromWire(j['state'] ?? j['status']),
-    approvalPolicy: WorkApprovalPolicy.fromWire(j['approvalPolicy'] ?? j['approval_policy']),
-    reasoningEffort: WorkReasoningEffort.fromWire(j['reasoningEffort'] ?? j['reasoning_effort']),
-    executionTier: WorkExecutionTier.fromWire(j['executionTier'] ?? j['execution_tier']),
-    modelRef: asStr(j['modelRef'] ?? j['model_ref'] ?? j['model_id']),
-    engineId: asStr(j['engineId'] ?? j['engine_id'], 'codex-appserver'),
-    lastAckedSeq: asInt(j['lastAckedSeq'] ?? j['last_acked_seq'] ?? j['last_seq']),
-    unreadApprovals: asInt(j['unreadApprovals'] ?? j['unread_approvals']),
-    pinned: asBool(j['pinned']),
-    totalInputTokens: asInt(j['totalInputTokens'] ?? j['total_input_tokens']),
-    totalOutputTokens: asInt(j['totalOutputTokens'] ?? j['total_output_tokens']),
-    estimatedUsd: asDouble(j['estimatedUsd'] ?? j['estimated_usd']),
-    lastPreview: asStr(j['lastPreview'] ?? j['last_preview']),
-    activeAgentCount: asInt(j['activeAgentCount'] ?? j['active_agent_count']),
-    filesChanged: asInt(j['filesChanged'] ?? j['files_changed']),
-    additions: asInt(j['additions']),
-    deletions: asInt(j['deletions']),
-    createdAt: dateFromMs(j['createdAt'] ?? j['created_at']),
-    updatedAt: dateFromMs(j['updatedAt'] ?? j['updated_at']),
-    snapshotJson: asStrOrNull(j['snapshotJson'] ?? j['snapshot_json']),
-  );
+  factory WorkSession.fromJson(Map<String, dynamic> j) {
+    final state = WorkSessionState.fromWire(j['state'] ?? j['status']);
+    final rawId = asStr(j['workspace_id'] ?? j['workspaceId']).trim();
+    final rawPath = asStr(j['workspacePath'] ?? j['workspace_path']).trim();
+    final rawName = asStr(j['workspaceName'] ?? j['workspace_name']).trim();
+    final isScratch = _isScratchWorkspace(rawId, rawPath, rawName);
+    final resolvedWorkspacePath = isScratch ? '_none' : (rawId.isNotEmpty ? rawId : _normalizeWorkspacePath(rawPath));
+    final resolvedWorkspaceName = isScratch ? '' : rawName;
+    return WorkSession(
+      id: asStrOrNull(j['id'] ?? j['session_id']),
+      nodeId: asStr(j['nodeId'] ?? j['node_id']),
+      workspacePath: resolvedWorkspacePath,
+      workspaceName: resolvedWorkspaceName,
+      gitBranch: asStr(j['gitBranch'] ?? j['git_branch']),
+      title: asStr(j['title']),
+      state: state,
+      approvalPolicy: WorkApprovalPolicy.fromWire(j['approvalPolicy'] ?? j['approval_policy']),
+      reasoningEffort: WorkReasoningEffort.fromWire(j['reasoningEffort'] ?? j['reasoning_effort']),
+      executionTier: WorkExecutionTier.fromWire(j['executionTier'] ?? j['execution_tier']),
+      modelRef: asStr(j['modelRef'] ?? j['model_ref'] ?? j['model_id']),
+      engineId: asStr(j['engineId'] ?? j['engine_id'], 'codex-appserver'),
+      lastAckedSeq: asInt(j['lastAckedSeq'] ?? j['last_acked_seq'] ?? j['last_seq']),
+      unreadApprovals: asInt(j['unreadApprovals'] ?? j['unread_approvals']),
+      pinned: asBool(j['pinned']),
+      totalInputTokens: asInt(j['totalInputTokens'] ?? j['total_input_tokens']),
+      totalOutputTokens: asInt(j['totalOutputTokens'] ?? j['total_output_tokens']),
+      estimatedUsd: asDouble(j['estimatedUsd'] ?? j['estimated_usd']),
+      lastPreview: asStr(j['lastPreview'] ?? j['last_preview']),
+      activeAgentCount: asInt(j['activeAgentCount'] ?? j['active_agent_count']),
+      filesChanged: asInt(j['filesChanged'] ?? j['files_changed']),
+      additions: asInt(j['additions']),
+      deletions: asInt(j['deletions']),
+      lastCompletedSeq: asInt(j['lastCompletedSeq'] ?? j['last_completed_seq']),
+      lastCompletedAtMs: asInt(j['lastCompletedAtMs'] ?? j['last_completed_at_ms'] ?? j['last_completed_at']),
+      lastReadSeq: asInt(j['lastReadSeq'] ?? j['last_read_seq']),
+      lastReadAtMs: asInt(j['lastReadAtMs'] ?? j['last_read_at_ms'] ?? j['last_read_at']),
+      archived: asBool(j['archived'], state == WorkSessionState.archived),
+      createdAt: dateFromMs(j['createdAt'] ?? j['created_at']),
+      updatedAt: dateFromMs(j['updatedAt'] ?? j['updated_at']),
+      snapshotJson: asStrOrNull(j['snapshotJson'] ?? j['snapshot_json']),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -871,6 +913,11 @@ class WorkSession {
     'filesChanged': filesChanged,
     'additions': additions,
     'deletions': deletions,
+    'lastCompletedSeq': lastCompletedSeq,
+    'lastCompletedAtMs': lastCompletedAtMs,
+    'lastReadSeq': lastReadSeq,
+    'lastReadAtMs': lastReadAtMs,
+    'archived': archived,
     'createdAt': createdAt.millisecondsSinceEpoch,
     'updatedAt': updatedAt.millisecondsSinceEpoch,
     'snapshotJson': snapshotJson,
@@ -1135,6 +1182,55 @@ class WorkBlastRadius {
   };
 }
 
+/// Selectable option presented inside a Codex `requestUserInput` prompt question.
+class WorkUserInputOption {
+  const WorkUserInputOption({required this.label, this.description = ''});
+
+  final String label;
+  final String description;
+
+  factory WorkUserInputOption.fromJson(Map<String, dynamic> j) =>
+      WorkUserInputOption(label: asStr(j['label']), description: asStr(j['description']));
+}
+
+/// Interactive question presented by Codex `item/tool/requestUserInput`.
+class WorkUserInputQuestion {
+  const WorkUserInputQuestion({
+    required this.id,
+    this.header = '',
+    required this.question,
+    this.isOther = false,
+    this.isSecret = false,
+    this.options = const [],
+  });
+
+  final String id;
+  final String header;
+  final String question;
+  final bool isOther;
+  final bool isSecret;
+  final List<WorkUserInputOption> options;
+
+  factory WorkUserInputQuestion.fromJson(Map<String, dynamic> j) {
+    final rawOptions = asList(j['options']);
+    final options = <WorkUserInputOption>[
+      for (final opt in rawOptions)
+        if (opt is Map)
+          WorkUserInputOption.fromJson(asMap(opt))
+        else if (asStr(opt).trim().isNotEmpty)
+          WorkUserInputOption(label: asStr(opt).trim()),
+    ];
+    return WorkUserInputQuestion(
+      id: asStr(j['id']),
+      header: asStr(j['header']),
+      question: asStr(j['question']),
+      isOther: asBool(j['isOther'] ?? j['is_other']),
+      isSecret: asBool(j['isSecret'] ?? j['is_secret']),
+      options: options,
+    );
+  }
+}
+
 /// Interactive human-in-the-loop approval request from the remote agent.
 class WorkApprovalRequest {
   const WorkApprovalRequest({
@@ -1158,6 +1254,7 @@ class WorkApprovalRequest {
       WorkApprovalDecision.deny,
       WorkApprovalDecision.denyAndSteer,
     ],
+    this.questions = const [],
     this.blastRadius,
     this.expiresAtMs,
     this.resolved = false,
@@ -1182,6 +1279,7 @@ class WorkApprovalRequest {
   final List<String> scopeTags;
   final String? suggestedRulePrefix;
   final List<WorkApprovalDecision> allowedDecisions;
+  final List<WorkUserInputQuestion> questions;
   final WorkBlastRadius? blastRadius;
   final int? expiresAtMs;
   final bool resolved;
@@ -1191,6 +1289,7 @@ class WorkApprovalRequest {
   final int seq;
 
   bool get isPending => !resolved;
+  bool get isUserInput => kind == 'user_input' || questions.isNotEmpty;
   bool get requiresSlideToApprove => riskLevel == WorkRiskLevel.l3;
 
   WorkApprovalRequest copyWith({
@@ -1214,6 +1313,7 @@ class WorkApprovalRequest {
     scopeTags: scopeTags,
     suggestedRulePrefix: suggestedRulePrefix,
     allowedDecisions: allowedDecisions,
+    questions: questions,
     blastRadius: blastRadius,
     expiresAtMs: expiresAtMs,
     resolved: resolved ?? this.resolved,
@@ -1257,6 +1357,7 @@ class WorkApprovalRequest {
       scopeTags: asList(j['scope_tags'] ?? j['scopeTags']).map((e) => e.toString()).toList(),
       suggestedRulePrefix: asStrOrNull(j['suggested_rule_prefix'] ?? j['suggestedRulePrefix']),
       allowedDecisions: safeAllowed,
+      questions: mapList(j['questions'], WorkUserInputQuestion.fromJson),
       blastRadius: rawBlast == null ? null : WorkBlastRadius.fromJson(rawBlast),
       expiresAtMs: asIntOrNull(j['expires_at_ms'] ?? j['expires_at'] ?? j['expiresAtMs']),
       resolved: asBool(j['resolved']),
@@ -2445,6 +2546,7 @@ class WorkWorkspaceInfo {
     this.defaultEngine = '',
     this.defaultModel = '',
     this.approvalPolicy = '',
+    this.sandboxNetwork = false,
   });
 
   final String id;
@@ -2456,6 +2558,7 @@ class WorkWorkspaceInfo {
   final String defaultEngine;
   final String defaultModel;
   final String approvalPolicy;
+  final bool sandboxNetwork;
 
   factory WorkWorkspaceInfo.fromJson(Map<String, dynamic> j) => WorkWorkspaceInfo(
     id: asStr(j['id'], asStr(j['path'])),
@@ -2467,6 +2570,119 @@ class WorkWorkspaceInfo {
     defaultEngine: asStr(j['default_engine'] ?? j['defaultEngine']),
     defaultModel: asStr(j['default_model'] ?? j['defaultModel']),
     approvalPolicy: asStr(j['approval_policy'] ?? j['approvalPolicy']),
+    sandboxNetwork: asBool(j['sandbox_network'] ?? j['sandboxNetwork']),
+  );
+}
+
+/// Metadata returned after uploading an attachment to a remote work session.
+class WorkUploadedAttachment {
+  const WorkUploadedAttachment({
+    required this.path,
+    this.filename = '',
+    this.mimeType = 'application/octet-stream',
+    this.size = 0,
+  });
+
+  final String path;
+  final String filename;
+  final String mimeType;
+  final int size;
+
+  factory WorkUploadedAttachment.fromJson(Map<String, dynamic> j) => WorkUploadedAttachment(
+    path: asStr(j['path']),
+    filename: asStr(j['filename']),
+    mimeType: asStr(j['mime_type'] ?? j['mimeType'], 'application/octet-stream'),
+    size: asInt(j['size']),
+  );
+}
+
+/// Live or configured MCP server status for a remote work session.
+class WorkMcpServerStatus {
+  const WorkMcpServerStatus({
+    this.id = '',
+    required this.name,
+    this.url = '',
+    this.enabled = true,
+    this.status = '',
+    this.authStatus = '',
+    this.tools = const [],
+    this.toolsError = '',
+  });
+
+  final String id;
+  final String name;
+  final String url;
+  final bool enabled;
+  final String status;
+  final String authStatus;
+  final List<String> tools;
+  final String toolsError;
+
+  factory WorkMcpServerStatus.fromJson(Map<String, dynamic> j) {
+    final rawTools = j['tools'];
+    final tools = <String>[];
+    if (rawTools is List) {
+      for (final entry in rawTools) {
+        if (entry is Map) {
+          final toolName = asStr(entry['name'] ?? entry['id']).trim();
+          if (toolName.isNotEmpty) tools.add(toolName);
+        } else {
+          final toolName = asStr(entry).trim();
+          if (toolName.isNotEmpty) tools.add(toolName);
+        }
+      }
+    } else if (rawTools is Map) {
+      for (final entry in rawTools.entries) {
+        final key = asStr(entry.key).trim();
+        if (key.isNotEmpty) {
+          tools.add(key);
+        } else if (entry.value is Map) {
+          final toolName = asStr(asMap(entry.value)['name']).trim();
+          if (toolName.isNotEmpty) tools.add(toolName);
+        }
+      }
+    }
+    return WorkMcpServerStatus(
+      id: asStr(j['id'] ?? j['name']),
+      name: asStr(j['name'] ?? j['id']),
+      url: asStr(j['url'] ?? j['endpoint']),
+      enabled: asBool(j['enabled'], true),
+      status: asStr(j['status']),
+      authStatus: asStr(j['auth_status'] ?? j['authStatus']),
+      tools: tools,
+      toolsError: asStr(j['tools_error'] ?? j['toolsError'] ?? j['error']),
+    );
+  }
+}
+
+/// Active background terminal process reported by Codex `thread/backgroundTerminals/list`.
+class WorkBackgroundTerminal {
+  const WorkBackgroundTerminal({
+    this.itemId = '',
+    required this.processId,
+    this.command = '',
+    this.cwd = '',
+    this.osPid = 0,
+    this.cpuPercent = 0,
+    this.rssKb = 0,
+  });
+
+  final String itemId;
+  final String processId;
+  final String command;
+  final String cwd;
+  final int osPid;
+  final double cpuPercent;
+  final int rssKb;
+
+  factory WorkBackgroundTerminal.fromJson(Map<String, dynamic> j) => WorkBackgroundTerminal(
+    itemId: asStr(j['item_id'] ?? j['itemId']),
+    processId: asStr(j['process_id'] ?? j['processId'] ?? j['id']),
+    command: asStr(j['command']),
+    cwd: asStr(j['cwd']),
+    osPid: asInt(j['os_pid'] ?? j['osPid'] ?? j['pid']),
+    cpuPercent: asDouble(j['cpu_percent'] ?? j['cpuPercent']),
+    rssKb: asInt(j['rss_kb'] ?? j['rssKb']),
   );
 }
 
@@ -2939,7 +3155,7 @@ class WorkNodeMetrics {
   };
 }
 
-/// Disk usage and cache directory summary for one registered remote workspace.
+/// Disk usage and cache directory summary for one registered or discovered remote workspace.
 class WorkWorkspaceStorageInfo {
   const WorkWorkspaceStorageInfo({
     required this.id,
@@ -2953,6 +3169,8 @@ class WorkWorkspaceStorageInfo {
     this.isGitRepo = false,
     this.sessionCount = 0,
     this.lastModifiedMs = 0,
+    this.registered = true,
+    this.source = 'registered',
   });
 
   final String id;
@@ -2966,6 +3184,8 @@ class WorkWorkspaceStorageInfo {
   final bool isGitRepo;
   final int sessionCount;
   final int lastModifiedMs;
+  final bool registered;
+  final String source;
 
   WorkWorkspaceStorageInfo copyWith({
     String? name,
@@ -2978,6 +3198,8 @@ class WorkWorkspaceStorageInfo {
     bool? isGitRepo,
     int? sessionCount,
     int? lastModifiedMs,
+    bool? registered,
+    String? source,
   }) => WorkWorkspaceStorageInfo(
     id: id,
     name: name ?? this.name,
@@ -2990,21 +3212,28 @@ class WorkWorkspaceStorageInfo {
     isGitRepo: isGitRepo ?? this.isGitRepo,
     sessionCount: sessionCount ?? this.sessionCount,
     lastModifiedMs: lastModifiedMs ?? this.lastModifiedMs,
+    registered: registered ?? this.registered,
+    source: source ?? this.source,
   );
 
-  factory WorkWorkspaceStorageInfo.fromJson(Map<String, dynamic> j) => WorkWorkspaceStorageInfo(
-    id: asStr(j['id']),
-    name: asStr(j['name']),
-    path: asStr(j['path']),
-    exists: asBool(j['exists']),
-    sizeBytes: asInt(j['size_bytes'] ?? j['sizeBytes']),
-    fileCount: asInt(j['file_count'] ?? j['fileCount']),
-    cacheBytes: asInt(j['cache_bytes'] ?? j['cacheBytes']),
-    cacheDirs: asList(j['cache_dirs'] ?? j['cacheDirs']).map((e) => e.toString()).toList(),
-    isGitRepo: asBool(j['is_git_repo'] ?? j['isGitRepo']),
-    sessionCount: asInt(j['session_count'] ?? j['sessionCount']),
-    lastModifiedMs: asInt(j['last_modified_ms'] ?? j['lastModifiedMs']),
-  );
+  factory WorkWorkspaceStorageInfo.fromJson(Map<String, dynamic> j) {
+    final rawSource = asStr(j['source'], 'registered').trim();
+    return WorkWorkspaceStorageInfo(
+      id: asStr(j['id']),
+      name: asStr(j['name']),
+      path: asStr(j['path']),
+      exists: asBool(j['exists']),
+      sizeBytes: asInt(j['size_bytes'] ?? j['sizeBytes']),
+      fileCount: asInt(j['file_count'] ?? j['fileCount']),
+      cacheBytes: asInt(j['cache_bytes'] ?? j['cacheBytes']),
+      cacheDirs: asList(j['cache_dirs'] ?? j['cacheDirs']).map((e) => e.toString()).toList(),
+      isGitRepo: asBool(j['is_git_repo'] ?? j['isGitRepo']),
+      sessionCount: asInt(j['session_count'] ?? j['sessionCount']),
+      lastModifiedMs: asInt(j['last_modified_ms'] ?? j['lastModifiedMs']),
+      registered: asBool(j['registered'], true),
+      source: rawSource.isEmpty ? 'registered' : rawSource,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -3018,6 +3247,58 @@ class WorkWorkspaceStorageInfo {
     'is_git_repo': isGitRepo,
     'session_count': sessionCount,
     'last_modified_ms': lastModifiedMs,
+    'registered': registered,
+    'source': source,
+  };
+}
+
+/// Single subdirectory entry returned by `GET /api/v1/fs/dirs`.
+class WorkRemoteDirEntry {
+  const WorkRemoteDirEntry({required this.name, required this.path, this.isGitRepo = false});
+
+  final String name;
+  final String path;
+  final bool isGitRepo;
+
+  factory WorkRemoteDirEntry.fromJson(Map<String, dynamic> j) => WorkRemoteDirEntry(
+    name: asStr(j['name']),
+    path: asStr(j['path']),
+    isGitRepo: asBool(j['is_git_repo'] ?? j['isGitRepo']),
+  );
+
+  Map<String, dynamic> toJson() => {'name': name, 'path': path, 'is_git_repo': isGitRepo};
+}
+
+/// Directory listing response returned by `GET /api/v1/fs/dirs`.
+class WorkRemoteDirListing {
+  const WorkRemoteDirListing({
+    this.currentPath = '',
+    this.parentPath = '',
+    this.homeDir = '',
+    this.workspacesDir = '',
+    this.entries = const [],
+  });
+
+  final String currentPath;
+  final String parentPath;
+  final String homeDir;
+  final String workspacesDir;
+  final List<WorkRemoteDirEntry> entries;
+
+  factory WorkRemoteDirListing.fromJson(Map<String, dynamic> j) => WorkRemoteDirListing(
+    currentPath: asStr(j['current_path'] ?? j['currentPath']),
+    parentPath: asStr(j['parent_path'] ?? j['parentPath']),
+    homeDir: asStr(j['home_dir'] ?? j['homeDir']),
+    workspacesDir: asStr(j['workspaces_dir'] ?? j['workspacesDir']),
+    entries: mapList(j['entries'], WorkRemoteDirEntry.fromJson),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'current_path': currentPath,
+    'parent_path': parentPath,
+    'home_dir': homeDir,
+    'workspaces_dir': workspacesDir,
+    'entries': entries.map((e) => e.toJson()).toList(),
   };
 }
 
@@ -3297,6 +3578,7 @@ class WorkAgentInfo {
     this.status = 'idle',
     this.modelRef = '',
     this.reasoningEffort = '',
+    this.prompt = '',
     this.taskSummary = '',
     this.currentAction = '',
     this.outputPreview = '',
@@ -3315,6 +3597,7 @@ class WorkAgentInfo {
   final String status;
   final String modelRef;
   final String reasoningEffort;
+  final String prompt;
   final String taskSummary;
   final String currentAction;
   final String outputPreview;
@@ -3337,6 +3620,7 @@ class WorkAgentInfo {
     String? status,
     String? modelRef,
     String? reasoningEffort,
+    String? prompt,
     String? taskSummary,
     String? currentAction,
     String? outputPreview,
@@ -3354,6 +3638,7 @@ class WorkAgentInfo {
     status: status ?? this.status,
     modelRef: modelRef ?? this.modelRef,
     reasoningEffort: reasoningEffort ?? this.reasoningEffort,
+    prompt: prompt ?? this.prompt,
     taskSummary: taskSummary ?? this.taskSummary,
     currentAction: currentAction ?? this.currentAction,
     outputPreview: outputPreview ?? this.outputPreview,
@@ -3363,24 +3648,29 @@ class WorkAgentInfo {
     completedAtMs: identical(completedAtMs, _keep) ? this.completedAtMs : completedAtMs as int?,
   );
 
-  factory WorkAgentInfo.fromJson(Map<String, dynamic> j, {String sessionId = ''}) => WorkAgentInfo(
-    agentId: asStr(j['agent_id'] ?? j['agentId'] ?? j['id']),
-    sessionId: asStr(j['session_id'] ?? j['sessionId'], sessionId),
-    turnId: asStr(j['turn_id'] ?? j['turnId']),
-    parentAgentId: asStr(j['parent_agent_id'] ?? j['parentAgentId']),
-    name: asStr(j['name'], asStr(j['role'], 'Agent')),
-    role: asStr(j['role'], 'coder'),
-    status: asStr(j['status'], 'running'),
-    modelRef: asStr(j['model_ref'] ?? j['modelRef']),
-    reasoningEffort: asStr(j['reasoning_effort'] ?? j['reasoningEffort']),
-    taskSummary: asStr(j['task_summary'] ?? j['taskSummary']),
-    currentAction: asStr(j['current_action'] ?? j['currentAction']),
-    outputPreview: asStr(j['output_preview'] ?? j['outputPreview']),
-    tokensUsed: asInt(j['tokens_used'] ?? j['tokensUsed']),
-    startedAtMs: asInt(j['started_at_ms'] ?? j['startedAtMs'] ?? j['started_at']),
-    updatedAtMs: asInt(j['updated_at_ms'] ?? j['updatedAtMs'] ?? j['updated_at']),
-    completedAtMs: asIntOrNull(j['completed_at_ms'] ?? j['completedAtMs'] ?? j['completed_at']),
-  );
+  factory WorkAgentInfo.fromJson(Map<String, dynamic> j, {String sessionId = ''}) {
+    final taskSummary = asStr(j['task_summary'] ?? j['taskSummary']);
+    final rawPrompt = asStr(j['prompt'] ?? j['task_prompt'] ?? j['taskPrompt']);
+    return WorkAgentInfo(
+      agentId: asStr(j['agent_id'] ?? j['agentId'] ?? j['id']),
+      sessionId: asStr(j['session_id'] ?? j['sessionId'], sessionId),
+      turnId: asStr(j['turn_id'] ?? j['turnId']),
+      parentAgentId: asStr(j['parent_agent_id'] ?? j['parentAgentId']),
+      name: asStr(j['name'], asStr(j['role'], 'Agent')),
+      role: asStr(j['role'], 'coder'),
+      status: asStr(j['status'], 'running'),
+      modelRef: asStr(j['model_ref'] ?? j['modelRef']),
+      reasoningEffort: asStr(j['reasoning_effort'] ?? j['reasoningEffort']),
+      prompt: rawPrompt.isNotEmpty ? rawPrompt : taskSummary,
+      taskSummary: taskSummary,
+      currentAction: asStr(j['current_action'] ?? j['currentAction']),
+      outputPreview: asStr(j['output_preview'] ?? j['outputPreview']),
+      tokensUsed: asInt(j['tokens_used'] ?? j['tokensUsed']),
+      startedAtMs: asInt(j['started_at_ms'] ?? j['startedAtMs'] ?? j['started_at']),
+      updatedAtMs: asInt(j['updated_at_ms'] ?? j['updatedAtMs'] ?? j['updated_at']),
+      completedAtMs: asIntOrNull(j['completed_at_ms'] ?? j['completedAtMs'] ?? j['completed_at']),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'agent_id': agentId,
@@ -3392,6 +3682,7 @@ class WorkAgentInfo {
     'status': status,
     if (modelRef.isNotEmpty) 'model_ref': modelRef,
     if (reasoningEffort.isNotEmpty) 'reasoning_effort': reasoningEffort,
+    if (prompt.isNotEmpty) 'prompt': prompt,
     if (taskSummary.isNotEmpty) 'task_summary': taskSummary,
     if (currentAction.isNotEmpty) 'current_action': currentAction,
     if (outputPreview.isNotEmpty) 'output_preview': outputPreview,
@@ -3400,6 +3691,66 @@ class WorkAgentInfo {
     'updated_at': updatedAtMs,
     if (completedAtMs != null) 'completed_at': completedAtMs,
   };
+}
+
+/// Immutable timeline step captured for a sub-agent's execution history.
+class WorkAgentLogStep {
+  const WorkAgentLogStep({
+    required this.eventId,
+    required this.seq,
+    required this.tsMs,
+    required this.eventType,
+    this.status = '',
+    this.action = '',
+    this.message = '',
+    this.output = '',
+  });
+
+  final String eventId;
+  final int seq;
+  final int tsMs;
+  final String eventType;
+  final String status;
+  final String action;
+  final String message;
+  final String output;
+
+  factory WorkAgentLogStep.fromJson(Map<String, dynamic> j) => WorkAgentLogStep(
+    eventId: asStr(j['event_id'] ?? j['eventId']),
+    seq: asInt(j['seq']),
+    tsMs: asInt(j['ts_ms'] ?? j['tsMs']),
+    eventType: asStr(j['event_type'] ?? j['eventType'] ?? j['type']),
+    status: asStr(j['status']),
+    action: asStr(j['action'] ?? j['current_action'] ?? j['currentAction']),
+    message: asStr(j['message']),
+    output: asStr(j['output'] ?? j['delta']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'event_id': eventId,
+    'seq': seq,
+    'ts_ms': tsMs,
+    'event_type': eventType,
+    if (status.isNotEmpty) 'status': status,
+    if (action.isNotEmpty) 'action': action,
+    if (message.isNotEmpty) 'message': message,
+    if (output.isNotEmpty) 'output': output,
+  };
+}
+
+/// Binary or text file downloaded from a remote Work workspace or scratch cache.
+class DownloadedWorkFile {
+  const DownloadedWorkFile({
+    required this.filename,
+    required this.bytes,
+    this.mimeType = 'application/octet-stream',
+    this.path = '',
+  });
+
+  final String filename;
+  final Uint8List bytes;
+  final String mimeType;
+  final String path;
 }
 
 /// Discovered or custom reusable skill exposed by a remote Work node.
@@ -3781,4 +4132,25 @@ String formatWorkModelLabel(AppSettings settings, String ref) {
     }
   }
   return trimmed;
+}
+
+String _normalizeWorkspacePath(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed == '/') return trimmed;
+  final stripped = trimmed.replaceAll(RegExp(r'/+$'), '');
+  return stripped.isEmpty ? '/' : stripped;
+}
+
+bool _isScratchWorkspace(String rawId, String rawPath, String rawName) {
+  final id = rawId.trim();
+  final path = rawPath.trim();
+  final name = rawName.trim();
+  if (id == '_none' || path == '_none') return true;
+  final normalizedPath = _normalizeWorkspacePath(path).toLowerCase();
+  if (normalizedPath.endsWith('/data/scratch') ||
+      normalizedPath.endsWith('/mewhub/scratch') ||
+      normalizedPath.endsWith('/mewhub-scratch')) {
+    return true;
+  }
+  return name.toLowerCase() == 'no project' && normalizedPath.contains('scratch');
 }

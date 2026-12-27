@@ -15,6 +15,7 @@ import (
 
 	"github.com/mizaawa/mewhub/server/internal/auth"
 	"github.com/mizaawa/mewhub/server/internal/config"
+	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/vault"
 	"github.com/mizaawa/mewhub/server/internal/workspace"
 )
@@ -78,6 +79,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 		return
 	}
 	deleteFiles := r.URL.Query().Get("delete_files") == "1"
+	deleteSessions := r.URL.Query().Get("delete_sessions") == "1"
 
 	s.cfgMu.Lock()
 	idx := -1
@@ -105,10 +107,44 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 	}
 	s.cfgMu.Unlock()
 
+	deletedSessions := 0
+	var freedEvents int64
+	if deleteSessions && s.store != nil {
+		sids, err := s.store.ListSessionIDsByWorkspace(wid, targetPath)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list workspace sessions: %v", err))
+			return
+		}
+		if len(sids) > 0 {
+			for _, sid := range sids {
+				s.stopSessionWorkerQuiet(sid)
+			}
+			deleted, freed, delErr := s.store.HardDeleteSessions(sids)
+			if delErr != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to delete workspace sessions: %v", delErr))
+				return
+			}
+			deletedSessions = deleted
+			freedEvents = freed
+			for _, sid := range sids {
+				if s.hub != nil {
+					_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
+						"session_id":   sid,
+						"hard_deleted": true,
+					})
+				}
+			}
+		}
+	}
+
 	filesDeleted := false
 	if deleteFiles {
-		if fi, err := os.Lstat(targetPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
-			if rmErr := os.RemoveAll(targetPath); rmErr != nil {
+		lstatPath := strings.TrimRight(targetPath, `/\`)
+		if lstatPath == "" {
+			lstatPath = targetPath
+		}
+		if fi, err := os.Lstat(lstatPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+			if rmErr := os.RemoveAll(lstatPath); rmErr != nil {
 				writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to delete workspace directory: %v", rmErr))
 				return
 			}
@@ -116,10 +152,32 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 		}
 	}
 
+	if (filesDeleted || deletedSessions > 0) && s.metrics != nil {
+		s.metrics.InvalidateDirSizeCache()
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"deleted":       true,
-		"workspace_id":  wid,
-		"files_deleted": filesDeleted,
+		"deleted":          true,
+		"workspace_id":     wid,
+		"files_deleted":    filesDeleted,
+		"deleted_sessions": deletedSessions,
+		"freed_events":     freedEvents,
+	})
+}
+
+func (s *Server) handleWorkspaceGitInit(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	if err := workspace.GitInit(r.Context(), ws.Path); err != nil {
+		writeError(w, http.StatusBadRequest, s.scrubErrorText(err.Error(), ""))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"workspace": enrichWorkspace(r.Context(), ws),
 	})
 }
 
@@ -214,12 +272,37 @@ func (s *Server) handleWorkspaceGitBranches(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	branches, err := workspace.GitBranches(r.Context(), ws.Path)
+	st, err := workspace.GitStatus(r.Context(), ws.Path)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, s.scrubErrorText(err.Error(), ""))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"branches": branches})
+	if !st.IsGitRepo {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"is_git_repo": false,
+			"branches":    []workspace.GitBranchInfo{},
+		})
+		return
+	}
+	branches, err := workspace.GitBranches(r.Context(), ws.Path)
+	if err != nil {
+		if st.HeadSHA == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"is_git_repo": true,
+				"branches":    []workspace.GitBranchInfo{},
+			})
+			return
+		}
+		writeError(w, http.StatusBadRequest, s.scrubErrorText(err.Error(), ""))
+		return
+	}
+	if branches == nil {
+		branches = []workspace.GitBranchInfo{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"is_git_repo": true,
+		"branches":    branches,
+	})
 }
 
 func (s *Server) handleWorkspaceGitCheckout(w http.ResponseWriter, r *http.Request, _ *auth.Device) {

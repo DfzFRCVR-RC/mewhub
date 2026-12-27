@@ -39,6 +39,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     this.isRunning = false,
     this.executionTier = WorkExecutionTier.standard,
     this.activeAgentCount = 0,
+    this.sidebarBadgeCount = 0,
     this.onExport,
     this.onFork,
   });
@@ -66,6 +67,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   final bool isRunning;
   final WorkExecutionTier executionTier;
   final int activeAgentCount;
+  final int sidebarBadgeCount;
   final VoidCallback? onExport;
   final VoidCallback? onFork;
 
@@ -141,11 +143,31 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                       key: const ValueKey('work-header-drawer'),
                       tooltip: t('工作区侧栏', 'Workspace sidebar'),
                       onTap: () => _unfocusAnd(onDrawer),
-                      child: Icon(
-                        Icons.menu_open_rounded,
-                        key: const ValueKey('work-drawer'),
-                        size: 20,
-                        color: colors.onSurface,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(
+                            Icons.menu_open_rounded,
+                            key: const ValueKey('work-drawer'),
+                            size: 20,
+                            color: colors.onSurface,
+                          ),
+                          if (sidebarBadgeCount > 0)
+                            Positioned(
+                              key: const ValueKey('work-header-drawer-badge'),
+                              right: -2,
+                              top: -2,
+                              child: Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: mew.success,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: mew.glassSurface, width: 1.3),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     )
                   else
@@ -153,10 +175,30 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                       key: const ValueKey('work-header-toggle-sidebar'),
                       tooltip: sidebarOpen ? t('收起侧栏', 'Hide sidebar') : t('展开侧栏', 'Show sidebar'),
                       onTap: () => _unfocusAnd(onToggleSidebar),
-                      child: Icon(
-                        sidebarOpen ? Icons.menu_open_rounded : Icons.view_sidebar_outlined,
-                        size: 19.5,
-                        color: colors.onSurface,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(
+                            sidebarOpen ? Icons.menu_open_rounded : Icons.view_sidebar_outlined,
+                            size: 19.5,
+                            color: colors.onSurface,
+                          ),
+                          if (sidebarBadgeCount > 0 && !sidebarOpen)
+                            Positioned(
+                              key: const ValueKey('work-header-sidebar-badge'),
+                              right: -2,
+                              top: -2,
+                              child: Container(
+                                width: 8,
+                                height: 8,
+                                decoration: BoxDecoration(
+                                  color: mew.success,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: mew.glassSurface, width: 1.3),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                   const SizedBox(width: 10),

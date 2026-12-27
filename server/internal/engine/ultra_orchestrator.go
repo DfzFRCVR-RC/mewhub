@@ -256,7 +256,7 @@ func VerifyWorkspaceChanges(ctx context.Context, root string) WorkspaceVerificat
 // IsCollabItemType returns true when a Codex item type represents a spawned sub-agent / collab tool call.
 func IsCollabItemType(itemType string) bool {
 	switch strings.ToLower(strings.TrimSpace(itemType)) {
-	case "collabagenttoolcall", "collab_agent_tool_call", "subagent", "spawn_agent":
+	case "collabagenttoolcall", "collab_agent_tool_call", "subagent", "spawn_agent", "subagentactivity", "sub_agent_activity":
 		return true
 	default:
 		return false
@@ -266,7 +266,8 @@ func IsCollabItemType(itemType string) bool {
 // BuildCollabAgentPayload converts a Codex collab/subagent item into an AgentRecord-compatible event payload.
 func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]any, status string) map[string]any {
 	now := time.Now().UnixMilli()
-	name := firstString(item, "name", "agentName", "agent_name", "role", "tool", "title")
+	agentPath := firstString(item, "agentPath", "agent_path")
+	name := firstString(item, "name", "agentName", "agent_name", "role", "tool", "title", "agentPath", "agent_path")
 	if name == "" {
 		name = "Sub-Agent"
 	}
@@ -274,14 +275,15 @@ func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]a
 	if role == "" {
 		role = "helper"
 	}
+	prompt := firstString(item, "prompt", "task", "description", "summary", "query")
 	summary := firstString(item, "task", "prompt", "description", "summary", "query")
 	action := firstString(item, "status", "action", "current_action")
 	if action == "" {
 		action = status
 	}
 	out := firstString(item, "output", "result", "text", "aggregatedOutput")
-	if runes := []rune(out); len(runes) > 400 {
-		out = string(runes[:400]) + "…"
+	if runes := []rune(out); len(runes) > 8000 {
+		out = string(runes[:8000]) + "…"
 	}
 	agentID := itemID
 	if agentID == "" {
@@ -296,10 +298,31 @@ func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]a
 		"role":            role,
 		"status":          status,
 		"task_summary":    summary,
+		"prompt":          prompt,
 		"current_action":  action,
 		"output_preview":  out,
 		"started_at":      now,
 		"updated_at":      now,
+	}
+	if agentPath != "" {
+		payload["agent_path"] = agentPath
+	}
+	if model := firstString(item, "model"); model != "" {
+		payload["model_ref"] = model
+		payload["model"] = model
+	}
+	if effort := firstString(item, "reasoningEffort", "reasoning_effort"); effort != "" {
+		payload["reasoning_effort"] = effort
+	}
+	if recv, ok := item["receiverThreadIds"]; ok && recv != nil {
+		payload["receiver_thread_ids"] = recv
+	} else if recv, ok := item["receiver_thread_ids"]; ok && recv != nil {
+		payload["receiver_thread_ids"] = recv
+	}
+	if states, ok := item["agentsStates"]; ok && states != nil {
+		payload["agents_states"] = states
+	} else if states, ok := item["agents_states"]; ok && states != nil {
+		payload["agents_states"] = states
 	}
 	if status == "completed" || status == "failed" || status == "error" || status == "cancelled" {
 		payload["completed_at"] = now

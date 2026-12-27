@@ -206,13 +206,13 @@ class _BackupPageState extends State<BackupPage> {
             ),
             SettingsGroup(
               index: 3,
-              title: t('存储', 'Storage'),
+              title: t('本机存储', 'Local storage'),
               children: [
                 FutureBuilder<int>(
                   future: AppPaths.dirSize(AppPaths.support),
                   builder: (context, snap) => ListTile(
                     leading: const IconBadge(Icons.sd_storage_outlined),
-                    title: Text(t('应用数据', 'App data')),
+                    title: Text(t('本机应用数据', 'Local app data')),
                     trailing: MewPillBadge(
                       label: snap.hasData ? formatBytes(snap.data!) : t('计算中…', 'Calculating…'),
                       color: scheme.onSurfaceVariant,

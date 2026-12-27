@@ -285,7 +285,7 @@ void main() {
         'diff',
       };
 
-      expect(kWorkNativeSlashCommands, hasLength(14));
+      expect(kWorkNativeSlashCommands, hasLength(17));
       for (final cmd in kWorkNativeSlashCommands) {
         expect(excluded, isNot(contains(cmd.name)));
         for (final alias in cmd.aliases) {

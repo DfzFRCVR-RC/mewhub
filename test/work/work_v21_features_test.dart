@@ -623,6 +623,7 @@ void main() {
 
         final sid = projCtrl.session.id;
         await tester.runAsync(() async {
+          projCtrl.mergeRemoteMetadata(projCtrl.session.copyWith(gitBranch: 'main'));
           await projCtrl.applyBatchEvents([
             WorkEvent(
               eventId: 'ev-ag-spawn-1',
@@ -664,7 +665,10 @@ void main() {
         expect(find.textContaining('✦ 1 智能体'), findsOneWidget);
         expect(find.text('+18'), findsWidgets);
         expect(find.text('-5'), findsWidgets);
-        expect(find.byType(WorkAgentActivityCard), findsOneWidget);
+        expect(find.byType(WorkAgentGroupCard), findsOneWidget);
+        // Collapsed by default; expanding reveals verifier-a.
+        await tester.tap(find.byType(WorkAgentGroupCard));
+        await _frames(tester, 8);
         expect(find.text('verifier-a'), findsOneWidget);
 
         // Policy dropdown moved up to telemetry bar preserves Full Bypass confirmation dialog.

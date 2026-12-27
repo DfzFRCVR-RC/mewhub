@@ -8,8 +8,10 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -780,13 +782,13 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		return r
 	}
 
-	// 1. Capabilities reports default PackVersion 2.2.0 & new features.
+	// 1. Capabilities reports default PackVersion 2.3.0 & new features.
 	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.2.0" {
-		t.Fatalf("expected pack_version 2.2.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.3.0" {
+		t.Fatalf("expected pack_version 2.3.0, got %v", caps["pack_version"])
 	}
 
 	// 2. _none scratch workspace works automatically when no workspaces exist.
@@ -1296,10 +1298,23 @@ func TestWorkspaceCreateAndUpdateHardening(t *testing.T) {
 		t.Fatalf("expected %s to exist as directory", newDir)
 	}
 
-	// 2. POST mode="create" succeeds cleanly on an already-existing directory.
+	// 2. POST mode="create" rejects duplicate cleaned path already owned by ws_alpha (409),
+	//    but succeeds cleanly on an already-existing unregistered directory.
+	r, raw = doAuthed(http.MethodPost, "/api/v1/workspaces", map[string]any{
+		"id":   "ws_dup_path",
+		"path": newDir + "/",
+		"mode": "create",
+	})
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate path create status=%d body=%s, want 409", r.StatusCode, raw)
+	}
+	unregExisting := filepath.Join(tmp, "existing-unreg")
+	if err := os.MkdirAll(unregExisting, 0o755); err != nil {
+		t.Fatalf("mkdir existing-unreg: %v", err)
+	}
 	r, raw = doAuthed(http.MethodPost, "/api/v1/workspaces", map[string]any{
 		"id":   "ws_existing_ok",
-		"path": newDir + "/",
+		"path": unregExisting + "/",
 		"mode": "create",
 	})
 	if r.StatusCode != http.StatusCreated {
@@ -1307,7 +1322,7 @@ func TestWorkspaceCreateAndUpdateHardening(t *testing.T) {
 	}
 	var wsExistingOK config.WorkspaceConfig
 	_ = json.Unmarshal(raw, &wsExistingOK)
-	if wsExistingOK.Path != newDir || wsExistingOK.Name != "alpha-proj" {
+	if wsExistingOK.Path != unregExisting || wsExistingOK.Name != "existing-unreg" {
 		t.Fatalf("unexpected wsExistingOK: %+v", wsExistingOK)
 	}
 
@@ -1863,3 +1878,322 @@ func TestAdminUpgradeRollbackRestartAndUnlimitedBudget(t *testing.T) {
 		t.Fatalf("expected unlimited default session budget to allow $500 usage, got %v", err)
 	}
 }
+
+func TestV23CloudReadStateNonGitAndAgentTranscripts(t *testing.T) {
+	_, srv, store, _, tmp, doAuthed := setupV22TestServer(t)
+
+	// 1. Register a non-git workspace and verify enrichment in both /workspaces and /node/capabilities.
+	nonGitDir := filepath.Join(tmp, "plain_dir")
+	if err := os.MkdirAll(nonGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir plain_dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nonGitDir, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+	addResp := doAuthed(http.MethodPost, "/api/v1/workspaces", []byte(`{"id":"ws_plain","name":"Plain","path":"`+nonGitDir+`"}`))
+	_ = addResp.Body.Close()
+	if addResp.StatusCode != http.StatusCreated {
+		t.Fatalf("add ws_plain status %d", addResp.StatusCode)
+	}
+
+	wsListResp := doAuthed(http.MethodGet, "/api/v1/workspaces", nil)
+	var wsList struct {
+		Workspaces []workspaceResponse `json:"workspaces"`
+	}
+	_ = json.NewDecoder(wsListResp.Body).Decode(&wsList)
+	_ = wsListResp.Body.Close()
+	if wsListResp.StatusCode != http.StatusOK || len(wsList.Workspaces) != 1 || wsList.Workspaces[0].IsGitRepo {
+		t.Fatalf("expected enriched non-git workspace, status=%d list=%+v", wsListResp.StatusCode, wsList.Workspaces)
+	}
+
+	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
+	var capOut struct {
+		Workspaces []workspaceResponse `json:"workspaces"`
+	}
+	_ = json.NewDecoder(capResp.Body).Decode(&capOut)
+	_ = capResp.Body.Close()
+	if len(capOut.Workspaces) != 1 || capOut.Workspaces[0].ID != "ws_plain" || capOut.Workspaces[0].IsGitRepo {
+		t.Fatalf("expected enriched workspace in capabilities, got %+v", capOut.Workspaces)
+	}
+
+	// 2. Non-git branches & diff return 200 OK with is_git_repo=false.
+	brResp := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_plain/git/branches", nil)
+	var brOut map[string]any
+	_ = json.NewDecoder(brResp.Body).Decode(&brOut)
+	_ = brResp.Body.Close()
+	if brResp.StatusCode != http.StatusOK || brOut["is_git_repo"] != false || len(brOut["branches"].([]any)) != 0 {
+		t.Fatalf("unexpected non-git branches: status=%d body=%+v", brResp.StatusCode, brOut)
+	}
+
+	diffResp := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_plain/git/diff", nil)
+	var diffOut map[string]any
+	_ = json.NewDecoder(diffResp.Body).Decode(&diffOut)
+	_ = diffResp.Body.Close()
+	if diffResp.StatusCode != http.StatusOK || diffOut["is_git_repo"] != false || diffOut["files_changed"].(float64) != 0 || diffOut["raw_diff"] != "" {
+		t.Fatalf("unexpected non-git diff: status=%d body=%+v", diffResp.StatusCode, diffOut)
+	}
+
+	// 3. POST /api/v1/workspaces/{wid}/git/init turns it into an unborn git repo, and branches still returns 200.
+	initResp := doAuthed(http.MethodPost, "/api/v1/workspaces/ws_plain/git/init", nil)
+	var initOut struct {
+		OK        bool              `json:"ok"`
+		Workspace workspaceResponse `json:"workspace"`
+	}
+	_ = json.NewDecoder(initResp.Body).Decode(&initOut)
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || !initOut.OK || !initOut.Workspace.IsGitRepo {
+		t.Fatalf("expected git init ok & is_git_repo=true, status=%d body=%+v", initResp.StatusCode, initOut)
+	}
+	brAfter := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_plain/git/branches", nil)
+	var brAfterOut map[string]any
+	_ = json.NewDecoder(brAfter.Body).Decode(&brAfterOut)
+	_ = brAfter.Body.Close()
+	if brAfter.StatusCode != http.StatusOK || brAfterOut["is_git_repo"] != true {
+		t.Fatalf("expected unborn repo branches 200, status=%d body=%+v", brAfter.StatusCode, brAfterOut)
+	}
+
+	// 4. Cloud read state lifecycle + archive/unarchive + event broadcasts.
+	subNode, err := srv.hub.Subscribe(protocol.NodeSessionID, 0)
+	if err != nil {
+		t.Fatalf("subscribe _node: %v", err)
+	}
+	defer subNode.Cancel()
+
+	createResp := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"ws_plain","engine_id":"mock","execution_tier":"ultra","title":"V23 Read"}`))
+	var sess protocol.Session
+	_ = json.NewDecoder(createResp.Body).Decode(&sess)
+	_ = createResp.Body.Close()
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create session status %d", createResp.StatusCode)
+	}
+
+	// Emit turn completed directly through handleEngineEvent.
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventTurnStarted,
+		TurnID:  "trn_read_1",
+		Payload: map[string]any{"prompt": "build v23"},
+	})
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventReasoningCompleted,
+		TurnID:  "trn_read_1",
+		Payload: map[string]any{"text": "thinking deeply"},
+	})
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventToolCompleted,
+		TurnID:  "trn_read_1",
+		Payload: map[string]any{"kind": "shell", "output": "ok"},
+	})
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventMessageCompleted,
+		TurnID:  "trn_read_1",
+		Payload: map[string]any{"text": "all done"},
+	})
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventTurnCompleted,
+		TurnID:  "trn_read_1",
+		Payload: map[string]any{"ok": true},
+	})
+
+	afterComp, err := store.GetSession(sess.SessionID)
+	if err != nil || !afterComp.HasUnreadCompletion || afterComp.LastCompletedSeq == 0 {
+		t.Fatalf("expected unread completion after EventTurnCompleted, got %+v err=%v", afterComp, err)
+	}
+
+	// Mark read at seq=afterComp.LastCompletedSeq, then verify stale seq=1 cannot regress cursor.
+	readResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/read", []byte(`{"last_read_seq":`+strings.TrimSpace(jsonNumber(afterComp.LastCompletedSeq))+`}`))
+	var readOut struct {
+		OK      bool             `json:"ok"`
+		Session protocol.Session `json:"session"`
+	}
+	_ = json.NewDecoder(readResp.Body).Decode(&readOut)
+	_ = readResp.Body.Close()
+	if readResp.StatusCode != http.StatusOK || !readOut.OK || readOut.Session.HasUnreadCompletion || readOut.Session.LastReadSeq != afterComp.LastCompletedSeq {
+		t.Fatalf("unexpected mark-read response: status=%d body=%+v", readResp.StatusCode, readOut)
+	}
+	staleResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/read", []byte(`{"last_read_seq":1}`))
+	var staleOut struct {
+		Session protocol.Session `json:"session"`
+	}
+	_ = json.NewDecoder(staleResp.Body).Decode(&staleOut)
+	_ = staleResp.Body.Close()
+	if staleOut.Session.LastReadSeq != afterComp.LastCompletedSeq {
+		t.Fatalf("expected monotonic read cursor %d, got %d", afterComp.LastCompletedSeq, staleOut.Session.LastReadSeq)
+	}
+
+	// Emit turn failed -> unread becomes true again; empty body POST /read clears it.
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventTurnFailed,
+		TurnID:  "trn_read_2",
+		Payload: map[string]any{"error": "oops"},
+	})
+	afterFail, _ := store.GetSession(sess.SessionID)
+	if !afterFail.HasUnreadCompletion {
+		t.Fatalf("expected HasUnreadCompletion=true after EventTurnFailed, got %+v", afterFail)
+	}
+	emptyRead := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/read", nil)
+	var emptyReadOut struct {
+		Session protocol.Session `json:"session"`
+	}
+	_ = json.NewDecoder(emptyRead.Body).Decode(&emptyReadOut)
+	_ = emptyRead.Body.Close()
+	if emptyRead.StatusCode != http.StatusOK || emptyReadOut.Session.HasUnreadCompletion {
+		t.Fatalf("expected empty-body mark-read to clear unread, status=%d body=%+v", emptyRead.StatusCode, emptyReadOut)
+	}
+
+	// Starting a new turn clears stale unread completion automatically.
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventTurnCompleted,
+		TurnID:  "trn_read_3",
+		Payload: map[string]any{"ok": true},
+	})
+	if preTurn, _ := store.GetSession(sess.SessionID); !preTurn.HasUnreadCompletion {
+		t.Fatalf("expected unread before starting new turn")
+	}
+	turnResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"verify agent transcript"}`))
+	_ = turnResp.Body.Close()
+	if turnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("start turn status %d", turnResp.StatusCode)
+	}
+	// Wait briefly for mock turn to emit events and finish.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := store.GetSession(sess.SessionID)
+		if cur != nil && cur.State == protocol.SessionStateIdle {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Verify we captured read cleared on start (last_read_seq moved past pre-turn completed seq).
+	afterTurn, _ := store.GetSession(sess.SessionID)
+	if afterTurn.LastReadSeq < afterFail.LastCompletedSeq {
+		t.Fatalf("expected startTurnWithTier to advance last_read_seq, got %+v", afterTurn)
+	}
+
+	// Verify PATCH archived=true emits session.archived and POST /unarchive emits session.updated.
+	archPatch := doAuthed(http.MethodPatch, "/api/v1/sessions/"+sess.SessionID, []byte(`{"archived":true}`))
+	var archSess protocol.Session
+	_ = json.NewDecoder(archPatch.Body).Decode(&archSess)
+	_ = archPatch.Body.Close()
+	if archPatch.StatusCode != http.StatusOK || !archSess.Archived || archSess.State != protocol.SessionStateArchived {
+		t.Fatalf("PATCH archived=true failed: status=%d sess=%+v", archPatch.StatusCode, archSess)
+	}
+	unarchResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/unarchive", nil)
+	var unarchOut struct {
+		OK      bool             `json:"ok"`
+		Session protocol.Session `json:"session"`
+	}
+	_ = json.NewDecoder(unarchResp.Body).Decode(&unarchOut)
+	_ = unarchResp.Body.Close()
+	if unarchResp.StatusCode != http.StatusOK || !unarchOut.OK || unarchOut.Session.Archived || unarchOut.Session.State != protocol.SessionStateIdle {
+		t.Fatalf("POST unarchive failed: status=%d out=%+v", unarchResp.StatusCode, unarchOut)
+	}
+	sawArchivedEv := false
+	sawUnarchiveUpdated := false
+	drainDeadline := time.After(200 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case ev := <-subNode.Live:
+			if ev.Type == protocol.EventSessionArchived && strings.Contains(string(ev.Payload), sess.SessionID) {
+				sawArchivedEv = true
+			}
+			if ev.Type == protocol.EventSessionUpdated && strings.Contains(string(ev.Payload), `"archived":false`) && strings.Contains(string(ev.Payload), sess.SessionID) {
+				sawUnarchiveUpdated = true
+			}
+		case <-drainDeadline:
+			break drainLoop
+		}
+	}
+	if !sawArchivedEv || !sawUnarchiveUpdated {
+		t.Fatalf("expected session.archived (%v) and unarchive session.updated (%v)", sawArchivedEv, sawUnarchiveUpdated)
+	}
+
+	// 5. Agent transcript events & reconstruction after clearing in-memory map.
+	srv.hub.FlushSession(sess.SessionID)
+	longOut := strings.Repeat("X", 600)
+	collab := engine.BuildCollabAgentPayload(sess.SessionID, "trn_read_1", "sub_long", map[string]any{
+		"name":   "LongHelper",
+		"role":   "researcher",
+		"prompt": "inspect docs",
+		"output": longOut,
+	}, "completed")
+	if gotOut, _ := collab["output_preview"].(string); len([]rune(gotOut)) != 600 {
+		t.Fatalf("expected BuildCollabAgentPayload to keep 600 runes (>400), got %d", len([]rune(gotOut)))
+	}
+	srv.handleEngineEvent(sess.SessionID, engine.Event{
+		Type:    protocol.EventAgentCompleted,
+		TurnID:  "trn_read_1",
+		ItemID:  "sub_long",
+		Payload: collab,
+	})
+	srv.hub.FlushSession(sess.SessionID)
+
+	// Clear in-memory agent cache to simulate daemon restart.
+	srv.agentsMu.Lock()
+	delete(srv.agents, sess.SessionID)
+	srv.agentsMu.Unlock()
+
+	listAgResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+sess.SessionID+"/agents", nil)
+	var listAgOut struct {
+		Agents []protocol.AgentRecord `json:"agents"`
+	}
+	_ = json.NewDecoder(listAgResp.Body).Decode(&listAgOut)
+	_ = listAgResp.Body.Close()
+	if listAgResp.StatusCode != http.StatusOK || len(listAgOut.Agents) < 4 {
+		t.Fatalf("expected reconstructed ultra agents, status=%d agents=%+v", listAgResp.StatusCode, listAgOut.Agents)
+	}
+	foundCoder := false
+	foundSub := false
+	for _, a := range listAgOut.Agents {
+		if a.AgentID == "coder" && a.Prompt == "verify agent transcript" {
+			foundCoder = true
+		}
+		if a.AgentID == "sub_long" && a.Prompt == "inspect docs" && len(a.OutputPreview) == 600 {
+			foundSub = true
+		}
+	}
+	if !foundCoder || !foundSub {
+		t.Fatalf("reconstructed agents missing expected prompt/output: coder=%v sub=%v agents=%+v", foundCoder, foundSub, listAgOut.Agents)
+	}
+
+	// Verify coder's /events endpoint includes its turn's reasoning/tool/message events after binding turn_id.
+	srv.agentsMu.Lock()
+	if c := srv.agents[sess.SessionID]["coder"]; c != nil {
+		c.TurnID = "trn_read_1"
+	}
+	srv.agentsMu.Unlock()
+
+	evResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+sess.SessionID+"/agents/coder/events", nil)
+	var evOut struct {
+		Agent  protocol.AgentRecord     `json:"agent"`
+		Events []protocol.EventEnvelope `json:"events"`
+	}
+	_ = json.NewDecoder(evResp.Body).Decode(&evOut)
+	_ = evResp.Body.Close()
+	if evResp.StatusCode != http.StatusOK || evOut.Agent.AgentID != "coder" {
+		t.Fatalf("agent events status=%d body=%+v", evResp.StatusCode, evOut)
+	}
+	types := map[string]bool{}
+	for _, e := range evOut.Events {
+		types[e.Type] = true
+	}
+	for _, want := range []string{protocol.EventReasoningCompleted, protocol.EventToolCompleted, protocol.EventMessageCompleted, protocol.EventAgentSpawned} {
+		if !types[want] {
+			t.Fatalf("expected %s in coder events, got types=%v", want, types)
+		}
+	}
+
+	// Verify non-primary sub_long only returns its own events.
+	subEvResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+sess.SessionID+"/agents/sub_long/events", nil)
+	var subEvOut struct {
+		Events []protocol.EventEnvelope `json:"events"`
+	}
+	rawSub, _ := io.ReadAll(subEvResp.Body)
+	_ = subEvResp.Body.Close()
+	_ = json.Unmarshal(rawSub, &subEvOut)
+	if subEvResp.StatusCode != http.StatusOK || len(subEvOut.Events) != 1 || subEvOut.Events[0].ItemID != "sub_long" {
+		t.Fatalf("unexpected sub_long events: status=%d body=%s", subEvResp.StatusCode, string(rawSub))
+	}
+	_ = url.PathEscape("ok")
+}
+

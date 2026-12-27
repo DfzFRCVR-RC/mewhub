@@ -49,7 +49,7 @@ class _FakeTransport extends Fake implements WorkTransportClient {
   }
 
   @override
-  Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false}) async {}
+  Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false, bool deleteSessions = false}) async {}
 }
 
 class _FakeWorkAppState extends WorkAppState {
@@ -187,7 +187,11 @@ class _FakeWorkAppState extends WorkAppState {
   }
 
   @override
-  Future<void> deleteProjectWorkspace(String workspaceId, {bool deleteFiles = false}) async {
+  Future<void> deleteProjectWorkspace(
+    String workspaceId, {
+    bool deleteFiles = false,
+    bool deleteSessions = false,
+  }) async {
     lastDeletedWorkspace = workspaceId;
     lastDeleteFiles = deleteFiles;
     if (initialOverview != null) {
@@ -438,6 +442,9 @@ Widget _wrapApp({
       routes: {
         '/settings/storage': (ctx) {
           final arg = ModalRoute.of(ctx)?.settings.arguments;
+          if (arg is DataManagementRouteArgs) {
+            return DataManagementPage(initialScope: arg.scope, initialTab: arg.initialTab, initialNodeId: arg.nodeId);
+          }
           return DataManagementPage(initialTab: arg is int ? arg : 0);
         },
         '/work/preferences': (_) => const WorkPreferencesPage(),
@@ -562,7 +569,12 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    // Pill-clipped segmented tabs replace raw Material TabBar
+    // Separated remote vs local scope switcher
+    expect(find.byKey(const ValueKey('storage-scope-switcher')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-scope-remote')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-scope-local')), findsOneWidget);
+
+    // Pill-clipped segmented tabs replace raw Material TabBar (3 remote tabs)
     final segmentedTabs = find.byKey(const ValueKey('storage-segmented-tabs'));
     expect(segmentedTabs, findsOneWidget);
     final tabInkWells = tester.widgetList<InkWell>(find.descendant(of: segmentedTabs, matching: find.byType(InkWell)));
@@ -571,11 +583,15 @@ void main() {
       expect(inkWell.borderRadius, MewRadius.rPill);
     }
     expect(find.descendant(of: segmentedTabs, matching: find.byType(TabBar)), findsNothing);
+    expect(find.text('项目工作区'), findsOneWidget);
+    expect(find.text('无项目缓存'), findsOneWidget);
+    expect(find.text('远端工作会话'), findsOneWidget);
 
     // Tab 0: Workspaces
     expect(find.byType(PieChart), findsOneWidget);
     expect(find.text('mewhub-app'), findsOneWidget);
     expect(find.text('Git'), findsOneWidget);
+    expect(find.text('Large chat'), findsNothing);
 
     // Open clean cache checklist dialog and confirm
     await tester.tap(find.byKey(const ValueKey('ws-clean-cache-ws-1')));
@@ -594,88 +610,107 @@ void main() {
     expect(find.byKey(const ValueKey('scratch-clear-all-btn')), findsOneWidget);
     expect(find.byKey(const ValueKey('scratch-vacuum-db-btn')), findsOneWidget);
 
-    // Switch to Tab 2: Chat & Data
-    await tester.tap(find.text('聊天与数据'));
+    // Switch to Tab 2: Remote work sessions
+    await tester.tap(find.text('远端工作会话'));
+    await tester.pumpAndSettle();
+    expect(find.text('Refactor metrics card'), findsOneWidget);
+    expect(find.text('Old archived run'), findsOneWidget);
+    expect(find.byKey(const ValueKey('remote-session-unarchive-sess-2')), findsOneWidget);
+
+    // Switch to Local Device Storage scope (dismiss toast overlay from clean-cache first)
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('storage-scope-local')));
     await _pumpUntil(
       tester,
       () => find.byType(BarChart).evaluate().isNotEmpty && find.text('Large chat').evaluate().isNotEmpty,
     );
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('storage-segmented-tabs')), findsNothing);
     expect(find.byType(BarChart), findsOneWidget);
     expect(find.text('Large chat'), findsOneWidget);
     expect(find.text('Pinned chat'), findsOneWidget);
-
-    // Toggle to remote sessions sub-tab
-    await tester.tap(find.text('远端工作会话'));
-    await tester.pumpAndSettle();
-    expect(find.text('Refactor metrics card'), findsOneWidget);
-    expect(find.text('Old archived run'), findsOneWidget);
+    expect(find.text('Refactor metrics card'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('DataManagementPage shows upgrade card on HTTP 404 in Workspaces and Scratch tabs', (tester) async {
-    final h = await tester.runAsync(_createTestHarness);
-    final work = _FakeWorkAppState(
-      store: h!.store,
-      db: h.db,
-      initialNodes: [_sampleNode()],
-      storageError: ApiException('Not found', status: 404),
-    )..seed();
+  testWidgets(
+    'DataManagementPage shows upgrade card on HTTP 404 in Workspaces and Scratch tabs without local fallback',
+    (tester) async {
+      final h = await tester.runAsync(_createTestHarness);
+      final work = _FakeWorkAppState(
+        store: h!.store,
+        db: h.db,
+        initialNodes: [_sampleNode()],
+        storageError: ApiException('Not found', status: 404),
+      )..seed();
 
-    addTearDown(() async {
-      work.dispose();
-      await tester.runAsync(() async {
-        h.app.dispose();
-        await h.db.close();
-        if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+      addTearDown(() async {
+        work.dispose();
+        await tester.runAsync(() async {
+          h.app.dispose();
+          await h.db.close();
+          if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+        });
       });
-    });
 
-    tester.view.physicalSize = const Size(1200, 900);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.reset);
+      tester.view.physicalSize = const Size(1200, 900);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
 
-    await tester.pumpWidget(_wrapApp(store: h.store, app: h.app, work: work, child: const DataManagementPage()));
-    await _pumpUntil(
-      tester,
-      () =>
-          find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isNotEmpty &&
-          find.byType(CircularProgressIndicator).evaluate().isEmpty,
-    );
-    await tester.pumpAndSettle();
+      await tester.pumpWidget(_wrapApp(store: h.store, app: h.app, work: work, child: const DataManagementPage()));
+      await _pumpUntil(
+        tester,
+        () =>
+            find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isNotEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
-    expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
-    expect(find.byKey(const ValueKey('storage-open-node-detail-btn')), findsOneWidget);
+      // Remote hero card MUST NOT fall back to local storage metrics on 404/null overview.
+      expect(find.text('--'), findsOneWidget);
+      final heroPie = tester.widget<PieChart>(find.byType(PieChart));
+      expect(heroPie.data.sections, hasLength(1));
+      expect(heroPie.data.sections.single.value, 1);
+      expect(find.byType(BarChart), findsNothing);
+      expect(find.text('Large chat'), findsNothing);
+      expect(find.text('附件'), findsNothing);
+      expect(find.text('备份'), findsNothing);
 
-    await tester.tap(find.byKey(const ValueKey('storage-upgrade-node-btn')));
-    await _pumpUntil(
-      tester,
-      () => work.upgradeCallCount == 1 && find.byType(CircularProgressIndicator).evaluate().isEmpty,
-    );
-    await tester.pumpAndSettle();
-    expect(work.upgradeCallCount, 1);
-    expect(work.lastUpgradeForce, isTrue);
+      expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('storage-open-node-detail-btn')), findsOneWidget);
 
-    // Switch to Scratch tab: also renders upgrade card on 404
-    await tester.tap(find.text('无项目缓存'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
-    expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
-    expect(tester.takeException(), isNull);
+      await tester.tap(find.byKey(const ValueKey('storage-upgrade-node-btn')));
+      await _pumpUntil(
+        tester,
+        () => work.upgradeCallCount == 1 && find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
+      expect(work.upgradeCallCount, 1);
+      expect(work.lastUpgradeForce, isTrue);
 
-    // Non-404 network error renders generic error card instead
-    work.storageError = StateError('connection refused');
-    await tester.tap(find.text('重试'));
-    await _pumpUntil(
-      tester,
-      () =>
-          find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isEmpty &&
-          find.byType(CircularProgressIndicator).evaluate().isEmpty,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('无法读取无项目缓存'), findsOneWidget);
-  });
+      // Switch to Scratch tab: also renders upgrade card on 404
+      await tester.tap(find.text('无项目缓存'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
+      expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Non-404 network error renders generic error card instead (still no local fallback!)
+      work.storageError = StateError('connection refused');
+      await tester.tap(find.text('重试'));
+      await _pumpUntil(
+        tester,
+        () =>
+            find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isEmpty &&
+            find.byType(CircularProgressIndicator).evaluate().isEmpty,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('无法读取无项目缓存'), findsOneWidget);
+      expect(find.text('--'), findsOneWidget);
+    },
+  );
 
   testWidgets('WorkNodeMetricsCard shows upgrade-needed state on HTTP 404', (tester) async {
     final h = await tester.runAsync(_createTestHarness);

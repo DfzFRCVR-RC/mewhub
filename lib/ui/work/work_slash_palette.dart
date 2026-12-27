@@ -300,5 +300,8 @@ IconData _iconForSlashCommand(String iconKey) => switch (iconKey) {
   'storage' => Icons.storage_rounded,
   'download' => Icons.download_outlined,
   'stop_circle' => Icons.stop_circle_outlined,
+  'undo' => Icons.undo_rounded,
+  'terminal' => Icons.terminal_rounded,
+  'ps' => Icons.developer_board_rounded,
   _ => Icons.terminal_rounded,
 };

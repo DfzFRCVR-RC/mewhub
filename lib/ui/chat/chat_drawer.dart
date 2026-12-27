@@ -25,7 +25,7 @@ import 'compact_popover.dart';
 import 'profile_header.dart';
 import 'sidebar_widgets.dart';
 
-enum _ConvMenuAction { pin, rename, branch, move, delete }
+enum _ConvMenuAction { pin, rename, branch, move, archive, delete }
 
 /// Conversation list + navigation. Used as a Drawer on phones and as a
 /// permanent side panel on tablets ([embedded]).
@@ -339,6 +339,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
               mode: effectiveMode,
               runningCount: work.runningSessionCount,
               pendingApprovals: work.totalPendingApprovals,
+              unreadCompletedCount: work.unreadCompletedSessionCount,
               onChanged: (next) {
                 FocusManager.instance.primaryFocus?.unfocus();
                 if (widget.embedded) {
@@ -404,6 +405,8 @@ class _ChatDrawerState extends State<ChatDrawer> {
                       children: items,
                     ),
             ),
+            if (app.archivedConversations.isNotEmpty)
+              _buildArchivedChatsButton(context, app, app.archivedConversations.length),
             Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
             _AssistantHeader(onChanged: () => setState(() {})),
           ],
@@ -433,13 +436,6 @@ class _ChatDrawerState extends State<ChatDrawer> {
           border: Border(
             right: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.9),
           ),
-          boxShadow: [
-            BoxShadow(
-              color: mew.shadowColor.withValues(alpha: dark ? 0.24 : 0.045),
-              blurRadius: 18,
-              offset: const Offset(2, 0),
-            ),
-          ],
         ),
         child: Material(color: Colors.transparent, child: gradientSurface),
       );
@@ -586,6 +582,12 @@ class _ChatDrawerState extends State<ChatDrawer> {
             label: MewL10n.moveToFolderAction,
           ),
           CompactPopoverAction(
+            key: const ValueKey('conv-action-archive'),
+            value: _ConvMenuAction.archive,
+            icon: Icons.archive_outlined,
+            label: t('归档', 'Archive'),
+          ),
+          CompactPopoverAction(
             key: const ValueKey('conv-action-delete'),
             value: _ConvMenuAction.delete,
             icon: Icons.delete_outline_rounded,
@@ -615,11 +617,193 @@ class _ChatDrawerState extends State<ChatDrawer> {
         }
       case _ConvMenuAction.move:
         await _moveToFolder(app, c, anchorRect: anchorRect);
+      case _ConvMenuAction.archive:
+        await app.archiveConversation(c.id);
+        if (mounted) {
+          toast(context, t('已归档对话', 'Conversation archived'));
+        }
       case _ConvMenuAction.delete:
         if (await confirm(context, t('删除这个对话？', 'Delete this chat?'), destructive: true)) {
           await app.deleteConversation(c.id);
         }
     }
+  }
+
+  Widget _buildArchivedChatsButton(BuildContext context, AppState app, int count) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+      child: Material(
+        color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.06 : 0.03), mew.cardSurface),
+        shape: RoundedRectangleBorder(
+          borderRadius: MewRadius.rSm,
+          side: BorderSide(color: mew.cardBorder.withValues(alpha: 0.85), width: 0.8),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: const ValueKey('chat-drawer-archived-btn'),
+          onTap: () => unawaited(_showArchivedChatsSheet(context, app)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
+            child: Row(
+              children: [
+                Icon(Icons.archive_outlined, size: 16.5, color: scheme.onSurfaceVariant),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    t('已归档对话 ($count)', 'Archived chats ($count)'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 17, color: scheme.onSurfaceVariant.withValues(alpha: 0.72)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showArchivedChatsSheet(BuildContext context, AppState app) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final mew = MewThemeColors.of(context);
+    await showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: mew.elevatedSurface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MewRadius.sheet))),
+      builder: (sheetCtx) => ListenableBuilder(
+        listenable: app,
+        builder: (ctx, _) {
+          final theme = Theme.of(ctx);
+          final scheme = theme.colorScheme;
+          final archived = app.archivedConversations;
+          return ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.78),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.archive_outlined, size: 19, color: scheme.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          t('已归档对话 (${archived.length})', 'Archived chats (${archived.length})'),
+                          style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: t('关闭', 'Close'),
+                        onPressed: () => Navigator.of(sheetCtx).pop(),
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  if (archived.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 28),
+                      child: EmptyState(icon: Icons.inbox_outlined, title: t('暂无已归档对话', 'No archived chats')),
+                    )
+                  else
+                    Flexible(
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: archived.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 6),
+                        itemBuilder: (itemCtx, idx) {
+                          final c = archived[idx];
+                          final title = c.title.isEmpty
+                              ? (c.preview.isEmpty ? t('新对话', 'New chat') : c.preview)
+                              : c.title;
+                          return Material(
+                            color: mew.cardSurface,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: MewRadius.rMd,
+                              side: BorderSide(color: mew.cardBorder.withValues(alpha: 0.85), width: 0.8),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: ListTile(
+                              dense: true,
+                              contentPadding: const EdgeInsets.fromLTRB(12, 2, 4, 2),
+                              title: Text(
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                              ),
+                              subtitle: Text(
+                                formatDateTime(c.updatedAt),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                              onTap: () {
+                                Navigator.of(sheetCtx).pop();
+                                app.openConversation(c.id);
+                                _close();
+                              },
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  TextButton.icon(
+                                    key: ValueKey('chat-unarchive-${c.id}'),
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                                    ),
+                                    onPressed: () async {
+                                      await app.unarchiveConversation(c.id);
+                                      if (ctx.mounted) {
+                                        toast(ctx, t('已取消归档', 'Conversation restored'));
+                                      }
+                                    },
+                                    icon: const Icon(Icons.unarchive_outlined, size: 16),
+                                    label: Text(t('取消归档', 'Unarchive'), style: const TextStyle(fontSize: 12)),
+                                  ),
+                                  IconButton(
+                                    key: ValueKey('chat-archived-delete-${c.id}'),
+                                    tooltip: t('永久删除', 'Delete permanently'),
+                                    visualDensity: VisualDensity.compact,
+                                    onPressed: () async {
+                                      if (await confirm(
+                                        ctx,
+                                        t('永久删除这个对话？此操作不可恢复。', 'Permanently delete this chat?'),
+                                        destructive: true,
+                                      )) {
+                                        await app.deleteConversation(c.id);
+                                      }
+                                    },
+                                    icon: Icon(Icons.delete_outline_rounded, size: 18, color: scheme.error),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 }
 

@@ -446,40 +446,18 @@ class _MewAnimatedProgressBarState extends State<MewAnimatedProgressBar> with Si
   }
 }
 
-/// Slow drifting blobs of warm color behind content.
-class AmbientBackground extends StatefulWidget {
+/// Static warm/cool ambient radial washes behind content (zero idle repaints).
+class AmbientBackground extends StatelessWidget {
   const AmbientBackground({super.key, required this.child, this.intensity = 1.0});
   final Widget child;
   final double intensity;
 
   @override
-  State<AmbientBackground> createState() => _AmbientBackgroundState();
-}
-
-class _AmbientBackgroundState extends State<AmbientBackground> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(seconds: 28));
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (MewMotion.reduceMotion(context)) {
-      _c.stop();
-    } else if (!_c.isAnimating) {
-      _c.repeat();
-    }
-  }
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final dark = theme.brightness == Brightness.dark;
     final reduce = MewMotion.reduceMotion(context);
     return Stack(
       fit: StackFit.expand,
@@ -487,28 +465,27 @@ class _AmbientBackgroundState extends State<AmbientBackground> with SingleTicker
         ColoredBox(color: scheme.surface),
         if (!reduce)
           RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: _c,
-              builder: (context, _) => CustomPaint(
-                painter: _BlobPainter(
-                  t: _c.value,
-                  colors: [
-                    scheme.primary.withValues(alpha: (dark ? 0.10 : 0.13) * widget.intensity),
-                    mew.ambientWarm.withValues(alpha: (dark ? 0.05 : 0.22) * widget.intensity),
-                    mew.ambientCool.withValues(alpha: (dark ? 0.05 : 0.20) * widget.intensity),
-                  ],
-                ),
+            child: CustomPaint(
+              isComplex: true,
+              willChange: false,
+              painter: _StaticBlobPainter(
+                t: 0.08,
+                colors: [
+                  scheme.primary.withValues(alpha: (dark ? 0.10 : 0.13) * intensity),
+                  mew.ambientWarm.withValues(alpha: (dark ? 0.05 : 0.22) * intensity),
+                  mew.ambientCool.withValues(alpha: (dark ? 0.05 : 0.20) * intensity),
+                ],
               ),
             ),
           ),
-        widget.child,
+        child,
       ],
     );
   }
 }
 
-class _BlobPainter extends CustomPainter {
-  _BlobPainter({required this.t, required this.colors});
+class _StaticBlobPainter extends CustomPainter {
+  const _StaticBlobPainter({required this.t, required this.colors});
   final double t;
   final List<Color> colors;
 
@@ -530,7 +507,7 @@ class _BlobPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_BlobPainter old) => old.t != t || !listEquals(old.colors, colors);
+  bool shouldRepaint(_StaticBlobPainter old) => old.t != t || !listEquals(old.colors, colors);
 }
 
 /// Three softly bouncing dots shown while the model is thinking.

@@ -11,6 +11,8 @@ import '../widgets/code_block.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'work_subagent_view.dart';
+import 'work_tool_cards.dart';
 
 /// Opens the multi-agent collaboration inspector sheet for the active session.
 Future<void> showAgentsInspectorSheet(
@@ -154,6 +156,17 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
     }
   }
 
+  void _openAgentChat(WorkAgentInfo agent) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    unawaited(
+      Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => WorkSubagentChatPage(work: widget.work, controller: widget.controller, initialAgent: agent),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final ctrl = widget.controller;
@@ -171,8 +184,13 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
           final settings = context.watch<SettingsStore>().value;
           final activeNode = widget.work.activeNode;
           final tier = ctrl?.session.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
-          final agents = ctrl?.agents ?? const <WorkAgentInfo>[];
-          final activeCount = ctrl?.activeAgentCount ?? 0;
+          final agents = dedupeWorkAgents(ctrl?.agents ?? const <WorkAgentInfo>[]);
+          final runningAgents = agents.where((a) => a.isActive).toList();
+          final completedAgents = agents.where((a) => !a.isActive).toList();
+          final hasAbnormal = completedAgents.any((a) {
+            final s = a.status.trim().toLowerCase();
+            return s == 'failed' || s == 'error' || s == 'cancelled' || s == 'canceled';
+          });
           final canSpawn = ctrl != null;
           final isOnline =
               activeNode != null &&
@@ -236,8 +254,13 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                   padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
                   children: [
                     // Summary & execution tier card.
-                    MewCard(
+                    Container(
                       padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: mew.cardSurface,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: mew.cardBorder, width: 0.8),
+                      ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
@@ -251,7 +274,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                                 t('协作执行档位', 'Execution Tier'),
                                 style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
                               ),
-                              _CountBadge(activeCount: activeCount, totalCount: agents.length),
+                              _CountBadge(activeCount: runningAgents.length, totalCount: agents.length),
                             ],
                           ),
                           const SizedBox(height: 10),
@@ -298,7 +321,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                                 )
                               else
                                 Text(
-                                  t('实时追踪子智能体执行与输出', 'Live sub-agent status & logs'),
+                                  t('点击子智能体查看完整只读对话', 'Tap any sub-agent to view its read-only chat'),
                                   style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                                 ),
                               FilledButton.tonalIcon(
@@ -316,7 +339,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                                       },
                                 icon: Icon(_showSpawnForm ? Icons.close_rounded : Icons.add_rounded, size: 16),
                                 label: Text(
-                                  _showSpawnForm ? t('收起表单', 'Close form') : t('+ 派发协作子智能体', '+ Spawn sub-agent'),
+                                  _showSpawnForm ? t('收起表单', 'Close form') : t('派发子智能体', 'Spawn sub-agent'),
                                   style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                                 ),
                               ),
@@ -328,10 +351,14 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                     // Inline spawn form.
                     if (_showSpawnForm) ...[
                       const SizedBox(height: 10),
-                      MewCard(
+                      Container(
                         key: const ValueKey('agents-spawn-form'),
-                        borderColor: scheme.primary.withValues(alpha: 0.35),
                         padding: const EdgeInsets.all(14),
+                        decoration: BoxDecoration(
+                          color: mew.cardSurface,
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(color: scheme.primary.withValues(alpha: 0.35), width: 0.9),
+                        ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
@@ -413,28 +440,60 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                         icon: Icons.groups_outlined,
                         title: t('暂无智能体活动记录', 'No agents active yet'),
                         subtitle: t(
-                          '切换至 Ultra 多智能体协作档位或点击上方「+ 派发协作子智能体」并行推进任务。',
+                          '切换至 Ultra 多智能体协作档位或点击上方「派发子智能体」并行推进任务。',
                           'Switch to Ultra mode or spawn a sub-agent to run tasks in parallel.',
                         ),
                       )
-                    else
-                      for (final agent in agents) ...[
-                        _AgentCard(
-                          agent: agent,
-                          modelLabel: agent.modelRef.isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef),
-                          expanded: _expandedAgentIds.contains(agent.agentId),
-                          cancelling: _cancellingIds.contains(agent.agentId),
-                          onToggleExpand: () => setState(() {
-                            if (!_expandedAgentIds.add(agent.agentId)) {
-                              _expandedAgentIds.remove(agent.agentId);
-                            }
-                          }),
-                          onCancel: agent.isActive && ctrl != null && isOnline
-                              ? () => unawaited(_cancelAgent(agent))
-                              : null,
+                    else ...[
+                      if (runningAgents.isNotEmpty) ...[
+                        _RosterSectionHeader(
+                          label: t('正在运行 (${runningAgents.length})', 'Running (${runningAgents.length})'),
+                          color: scheme.primary,
                         ),
-                        const SizedBox(height: 8),
+                        const SizedBox(height: 6),
+                        for (final agent in runningAgents) ...[
+                          _AgentCard(
+                            agent: agent,
+                            modelLabel: agent.modelRef.isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef),
+                            expanded: _expandedAgentIds.contains(agent.agentId),
+                            cancelling: _cancellingIds.contains(agent.agentId),
+                            onOpenChat: () => _openAgentChat(agent),
+                            onToggleExpand: () => setState(() {
+                              if (!_expandedAgentIds.add(agent.agentId)) {
+                                _expandedAgentIds.remove(agent.agentId);
+                              }
+                            }),
+                            onCancel: ctrl != null && isOnline ? () => unawaited(_cancelAgent(agent)) : null,
+                          ),
+                          const SizedBox(height: 8),
+                        ],
                       ],
+                      if (completedAgents.isNotEmpty) ...[
+                        if (runningAgents.isNotEmpty) const SizedBox(height: 8),
+                        _RosterSectionHeader(
+                          label: hasAbnormal
+                              ? t('已完成 / 已结束 (${completedAgents.length})', 'Finished (${completedAgents.length})')
+                              : t('已完成 (${completedAgents.length})', 'Completed (${completedAgents.length})'),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(height: 6),
+                        for (final agent in completedAgents) ...[
+                          _AgentCard(
+                            agent: agent,
+                            modelLabel: agent.modelRef.isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef),
+                            expanded: _expandedAgentIds.contains(agent.agentId),
+                            cancelling: false,
+                            onOpenChat: () => _openAgentChat(agent),
+                            onToggleExpand: () => setState(() {
+                              if (!_expandedAgentIds.add(agent.agentId)) {
+                                _expandedAgentIds.remove(agent.agentId);
+                              }
+                            }),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                      ],
+                    ],
                   ],
                 ),
               ),
@@ -444,6 +503,27 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
       ),
     );
   }
+}
+
+class _RosterSectionHeader extends StatelessWidget {
+  const _RosterSectionHeader({required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(left: 4),
+    child: Text(
+      label,
+      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+        color: color,
+        fontWeight: FontWeight.w700,
+        letterSpacing: 0.2,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    ),
+  );
 }
 
 class _CountBadge extends StatelessWidget {
@@ -462,7 +542,7 @@ class _CountBadge extends StatelessWidget {
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.12),
         borderRadius: MewRadius.rPill,
-        border: Border.all(color: color.withValues(alpha: 0.28), width: 0.8),
+        border: Border.all(color: color.withValues(alpha: 0.26), width: 0.75),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -512,10 +592,13 @@ class _TierOptionCard extends StatelessWidget {
     final mew = MewThemeColors.of(context);
 
     return Material(
-      color: selected ? accent.withValues(alpha: 0.12) : mew.cardSurface,
+      color: selected ? accent.withValues(alpha: 0.11) : mew.codeSurface.withValues(alpha: 0.65),
       shape: RoundedRectangleBorder(
         borderRadius: MewRadius.rSm,
-        side: BorderSide(color: selected ? accent.withValues(alpha: 0.6) : mew.cardBorder, width: selected ? 1.2 : 0.8),
+        side: BorderSide(
+          color: selected ? accent.withValues(alpha: 0.56) : mew.cardBorder,
+          width: selected ? 1.1 : 0.75,
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -563,6 +646,7 @@ class _AgentCard extends StatelessWidget {
     required this.modelLabel,
     required this.expanded,
     required this.cancelling,
+    required this.onOpenChat,
     required this.onToggleExpand,
     this.onCancel,
   });
@@ -571,6 +655,7 @@ class _AgentCard extends StatelessWidget {
   final String modelLabel;
   final bool expanded;
   final bool cancelling;
+  final VoidCallback onOpenChat;
   final VoidCallback onToggleExpand;
   final VoidCallback? onCancel;
 
@@ -579,188 +664,211 @@ class _AgentCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final (roleLabel, roleIcon, roleColor) = _roleMeta(agent.role, scheme, mew);
-    final statusLower = agent.status.trim().toLowerCase();
-    final (statusLabel, statusColor) = switch (statusLower) {
-      'completed' || 'done' => (t('已完成', 'Completed'), mew.success),
-      'failed' || 'error' => (t('失败', 'Failed'), scheme.error),
-      'cancelled' || 'canceled' => (t('已取消', 'Cancelled'), mew.warning),
-      'queued' || 'pending' => (t('排队中', 'Queued'), mew.warning),
-      _ when agent.isActive => (t('运行中', 'Running'), scheme.primary),
-      _ => (agent.status.isEmpty ? t('空闲', 'Idle') : agent.status, scheme.onSurfaceVariant),
-    };
+    final (roleLabel, roleIcon, roleColor) = workAgentRoleMeta(agent.role, scheme, mew);
+    final (statusLabel, statusColor) = workAgentStatusMeta(agent.status, agent.isActive, scheme, mew);
     final effortLabel = agent.reasoningEffort.trim().isEmpty
         ? ''
-        : _effortShortLabel(WorkReasoningEffort.fromWire(agent.reasoningEffort));
+        : WorkReasoningEffort.fromWire(agent.reasoningEffort).label;
     final hasOutput = agent.outputPreview.trim().isNotEmpty;
 
-    return MewCard(
+    return Material(
       key: ValueKey('agent-card-${agent.agentId}'),
-      borderRadius: BorderRadius.circular(20),
-      borderColor: agent.isActive ? scheme.primary.withValues(alpha: 0.42) : null,
-      padding: const EdgeInsets.fromLTRB(13, 12, 13, 11),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(
+      color: mew.cardSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(
+          color: agent.isActive ? scheme.primary.withValues(alpha: 0.36) : mew.cardBorder.withValues(alpha: 0.9),
+          width: 0.8,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onOpenChat,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(13, 11, 12, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              IconBadge(roleIcon, size: 32, iconSize: 16, color: roleColor),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Flexible(
-                          child: Text(
-                            agent.name.isNotEmpty ? agent.name : roleLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        MewPillBadge(label: roleLabel, color: roleColor, compact: true),
-                      ],
+              Row(
+                children: [
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: roleColor.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                    const SizedBox(height: 3),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                    child: Icon(roleIcon, size: 16.5, color: roleColor),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
-                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (agent.isActive) ...[
-                              SizedBox(
-                                width: 11,
-                                height: 11,
-                                child: CircularProgressIndicator(strokeWidth: 1.8, color: statusColor),
+                            Flexible(
+                              child: Text(
+                                agent.name.isNotEmpty ? agent.name : roleLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                               ),
-                              const SizedBox(width: 5),
-                            ] else ...[
+                            ),
+                            const SizedBox(width: 6),
+                            if (agent.isActive)
+                              SizedBox(
+                                width: 10,
+                                height: 10,
+                                child: CircularProgressIndicator(strokeWidth: 1.6, color: statusColor),
+                              )
+                            else
                               Container(
                                 width: 6.5,
                                 height: 6.5,
                                 decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
                               ),
-                              const SizedBox(width: 4),
-                            ],
+                            const SizedBox(width: 4),
                             Text(
                               statusLabel,
                               style: theme.textTheme.labelSmall?.copyWith(
                                 color: statusColor,
                                 fontWeight: FontWeight.w700,
+                                fontSize: 10.8,
                               ),
                             ),
                           ],
                         ),
-                        if (modelLabel.isNotEmpty)
-                          MewPillBadge(label: modelLabel, icon: Icons.auto_awesome_rounded, compact: true),
-                        if (effortLabel.isNotEmpty)
-                          MewPillBadge(
-                            label: effortLabel,
-                            icon: Icons.psychology_outlined,
-                            color: scheme.tertiary,
-                            compact: true,
+                        const SizedBox(height: 2),
+                        Text(
+                          [
+                            roleLabel,
+                            if (modelLabel.isNotEmpty) modelLabel,
+                            if (effortLabel.isNotEmpty) effortLabel,
+                            if (agent.tokensUsed > 0) '${agent.tokensUsed} tok',
+                          ].join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontSize: 10.8,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                           ),
-                        if (agent.tokensUsed > 0)
-                          Text(
-                            '${agent.tokensUsed} tok',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.onSurfaceVariant,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                          ),
+                        ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-              if (onCancel != null)
-                TextButton(
-                  key: ValueKey('agent-cancel-${agent.agentId}'),
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    foregroundColor: scheme.error,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
                   ),
-                  onPressed: cancelling ? null : onCancel,
-                  child: cancelling
-                      ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
-                      : Text(t('取消', 'Cancel'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                  if (onCancel != null)
+                    TextButton(
+                      key: ValueKey('agent-cancel-${agent.agentId}'),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        foregroundColor: scheme.error,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: cancelling ? null : onCancel,
+                      child: cancelling
+                          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                          : Text(t('取消', 'Cancel'), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                    ),
+                ],
+              ),
+              if (agent.taskSummary.trim().isNotEmpty) ...[
+                const SizedBox(height: 7),
+                Text(
+                  agent.taskSummary.trim(),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface, height: 1.38),
                 ),
+              ],
+              if (agent.currentAction.trim().isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: mew.codeSurface,
+                    borderRadius: MewRadius.rXs,
+                    border: Border.all(color: mew.subtleBorder, width: 0.6),
+                  ),
+                  child: Text(
+                    agent.currentAction.trim(),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'monospace',
+                      fontFamilyFallback: const ['Menlo', 'Courier'],
+                      fontSize: 11.2,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  if (hasOutput)
+                    InkWell(
+                      borderRadius: MewRadius.rXs,
+                      onTap: onToggleExpand,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.subject_rounded, size: 14, color: scheme.onSurfaceVariant),
+                            const SizedBox(width: 4),
+                            Text(
+                              expanded ? t('收起预览', 'Hide preview') : t('输出预览', 'Preview'),
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            AnimatedRotation(
+                              turns: expanded ? 0.5 : 0,
+                              duration: MewMotion.duration(context, MewMotion.fast),
+                              child: Icon(Icons.expand_more_rounded, size: 16, color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  const Spacer(),
+                  InkWell(
+                    key: ValueKey('agent-open-chat-${agent.agentId}'),
+                    borderRadius: MewRadius.rPill,
+                    onTap: onOpenChat,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            t('查看对话', 'View chat'),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Icon(Icons.chevron_right_rounded, size: 16, color: scheme.primary),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (hasOutput && expanded) ...[
+                const SizedBox(height: 6),
+                CodeBlock(code: agent.outputPreview.trim(), wrap: true),
+              ],
             ],
           ),
-          if (agent.taskSummary.trim().isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              agent.taskSummary.trim(),
-              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface, height: 1.4),
-            ),
-          ],
-          if (agent.currentAction.trim().isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-              decoration: BoxDecoration(color: mew.codeSurface, borderRadius: MewRadius.rXs),
-              child: Text(
-                agent.currentAction.trim(),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontFamilyFallback: const ['Menlo', 'Courier'],
-                  fontSize: 11.2,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-          ],
-          if (hasOutput) ...[
-            const SizedBox(height: 6),
-            InkWell(
-              borderRadius: MewRadius.rXs,
-              onTap: onToggleExpand,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 2),
-                child: Row(
-                  children: [
-                    Icon(Icons.subject_rounded, size: 14, color: scheme.primary),
-                    const SizedBox(width: 5),
-                    Text(
-                      expanded ? t('收起输出预览', 'Hide output preview') : t('展开输出预览', 'Show output preview'),
-                      style: theme.textTheme.labelSmall?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
-                    ),
-                    const Spacer(),
-                    AnimatedRotation(
-                      turns: expanded ? 0.5 : 0,
-                      duration: MewMotion.duration(context, MewMotion.fast),
-                      child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (expanded) ...[const SizedBox(height: 6), CodeBlock(code: agent.outputPreview.trim(), wrap: true)],
-          ],
-        ],
+        ),
       ),
     );
   }
 }
-
-(String, IconData, Color) _roleMeta(String role, ColorScheme scheme, MewThemeColors mew) =>
-    switch (role.trim().toLowerCase()) {
-      'coordinator' => ('Coordinator', Icons.hub_rounded, const Color(0xFFB35F2C)),
-      'researcher' => ('Researcher', Icons.travel_explore_rounded, scheme.tertiary),
-      'planner' => ('Planner', Icons.architecture_rounded, scheme.primary),
-      'coder' => ('Coder', Icons.code_rounded, mew.success),
-      'verifier' => ('Verifier', Icons.verified_outlined, const Color(0xFF3E7CB1)),
-      _ => ('Subagent', Icons.smart_toy_outlined, scheme.secondary),
-    };
 
 List<MewDropdownOption<String>> _roleOptions() => const [
   MewDropdownOption(value: 'coordinator', label: 'Coordinator', icon: Icons.hub_rounded),
@@ -781,5 +889,3 @@ List<MewDropdownOption<WorkReasoningEffort>> _effortOptions() => [
       icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
     ),
 ];
-
-String _effortShortLabel(WorkReasoningEffort effort) => effort.label;

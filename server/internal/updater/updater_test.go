@@ -1147,4 +1147,85 @@ func TestUpdaterReconcilesWatchdogConfirmationWithoutClobber(t *testing.T) {
 			t.Fatalf("expected confirmed state with 0 crashes, got %+v", disk)
 		}
 	})
+
+	t.Run("upgrade_clears_stale_rolled_back_and_last_error", func(t *testing.T) {
+		homeDir := t.TempDir()
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			PreviousVersion:  "2.2.0",
+			State:            "rolled_back",
+			Tentative:        false,
+			TentativeCrashes: 2,
+			LastError:        "tentative_crash_rollback",
+		})
+		mgr := NewManager(homeDir, "2.3.0", "0.180.0", "stable", "", nil, nil)
+		st := mgr.Status()
+		if st.CurrentVersion != "2.3.0" || st.State != "confirmed" || st.Tentative || st.LastError != "" {
+			t.Fatalf("expected stale rolled_back cleared on upgrade to 2.3.0, got %+v", st)
+		}
+		disk := readStateFile(t, statePath)
+		if disk.CurrentVersion != "2.3.0" || disk.State != "confirmed" || disk.TentativeCrashes != 0 || disk.LastError != "" {
+			t.Fatalf("expected clean confirmed state persisted to disk, got %+v", disk)
+		}
+	})
+}
+
+func TestExtractTarGzSafeSymlinks(t *testing.T) {
+	writeSymlinkTar := func(t *testing.T, linkName, target string, extraFiles map[string]string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "test.tar.gz")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create tar.gz: %v", err)
+		}
+		gz := gzip.NewWriter(f)
+		tw := tar.NewWriter(gz)
+		for name, body := range extraFiles {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))}); err != nil {
+				t.Fatalf("write file header: %v", err)
+			}
+			if _, err := tw.Write([]byte(body)); err != nil {
+				t.Fatalf("write file body: %v", err)
+			}
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: linkName, Typeflag: tar.TypeSymlink, Linkname: target}); err != nil {
+			t.Fatalf("write symlink header: %v", err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatalf("close tar: %v", err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatalf("close gzip: %v", err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close file: %v", err)
+		}
+		return p
+	}
+
+	// Internal relative symlink (a/b -> ../c) is allowed.
+	okTar := writeSymlinkTar(t, "a/b", "../c", map[string]string{"c": "hello"})
+	okDest := t.TempDir()
+	if err := extractTarGzSafe(okTar, okDest); err != nil {
+		t.Fatalf("expected internal relative symlink allowed, got %v", err)
+	}
+	gotLink, err := os.Readlink(filepath.Join(okDest, "a", "b"))
+	if err != nil || gotLink != "../c" {
+		t.Fatalf("unexpected symlink target: %q err=%v", gotLink, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(okDest, "a", "b")); err != nil || string(data) != "hello" {
+		t.Fatalf("reading through symlink failed: %q err=%v", data, err)
+	}
+
+	// Escaping relative symlink (a/b -> ../../etc/passwd) is rejected.
+	escTar := writeSymlinkTar(t, "a/b", "../../etc/passwd", nil)
+	if err := extractTarGzSafe(escTar, t.TempDir()); err == nil || !strings.Contains(err.Error(), "unsafe symlink target") {
+		t.Fatalf("expected escaping symlink rejection, got %v", err)
+	}
+
+	// Absolute symlink (a/b -> /etc/passwd) is rejected.
+	absTar := writeSymlinkTar(t, "a/b", "/etc/passwd", nil)
+	if err := extractTarGzSafe(absTar, t.TempDir()); err == nil || !strings.Contains(err.Error(), "unsafe symlink target") {
+		t.Fatalf("expected absolute symlink rejection, got %v", err)
+	}
 }

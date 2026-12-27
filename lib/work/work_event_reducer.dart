@@ -15,6 +15,7 @@ class WorkReducedState {
     this.artifacts = const [],
     this.checkpoints = const [],
     this.agents = const [],
+    this.agentLogsById = const {},
     this.activeAgentCount = 0,
     this.totalFilesChanged = 0,
     this.totalAdditions = 0,
@@ -38,6 +39,7 @@ class WorkReducedState {
   final List<WorkArtifact> artifacts;
   final List<WorkCheckpoint> checkpoints;
   final List<WorkAgentInfo> agents;
+  final Map<String, List<WorkAgentLogStep>> agentLogsById;
   final int activeAgentCount;
   final int totalFilesChanged;
   final int totalAdditions;
@@ -89,6 +91,7 @@ abstract final class WorkEventReducer {
     final artifactEntryIndex = <String, int>{};
     final checkpoints = <WorkCheckpoint>[];
     final agentsById = <String, WorkAgentInfo>{};
+    final agentLogsById = <String, List<WorkAgentLogStep>>{};
 
     final reasoningIndexByKey = <String, int>{};
     final messageIndexByKey = <String, int>{};
@@ -674,7 +677,7 @@ abstract final class WorkEventReducer {
             entries.add(entry);
           }
           if (!req.resolved) {
-            sessionState = WorkSessionState.waitingApproval;
+            sessionState = req.isUserInput ? WorkSessionState.waitingInput : WorkSessionState.waitingApproval;
           }
 
         case 'approval.resolved':
@@ -702,7 +705,8 @@ abstract final class WorkEventReducer {
               );
             }
           }
-          if (sessionState == WorkSessionState.waitingApproval && approvalsById.values.every((a) => a.resolved)) {
+          if ((sessionState == WorkSessionState.waitingApproval || sessionState == WorkSessionState.waitingInput) &&
+              approvalsById.values.every((a) => a.resolved)) {
             sessionState = WorkSessionState.running;
           }
 
@@ -840,7 +844,10 @@ abstract final class WorkEventReducer {
           var msg = _extractErrorMessage(p['message']);
           if (msg.isEmpty) msg = _extractErrorMessage(p['error']);
           if (msg.trim().isEmpty) break;
-          final code = asStrOrNull(p['code']);
+          final code = asStrOrNull(p['code'])?.trim();
+          if (code == 'worker_idle_sleep' || msg.toLowerCase().contains('entered idle sleep to conserve memory')) {
+            break;
+          }
           final isRetrying = code == 'codex_retrying' || asBool(p['will_retry']);
           final severity = asStr(p['severity'], isRetrying ? 'warning' : 'info');
           if (isRetrying) {
@@ -903,6 +910,10 @@ abstract final class WorkEventReducer {
           final mergedOutput = ev.type == 'agent.output' && rawAgent['output_preview'] == null && p['delta'] != null
               ? '${existing?.outputPreview ?? ''}$previewChunk'
               : (previewChunk.isNotEmpty ? previewChunk : (existing?.outputPreview ?? ''));
+          final mergedPrompt = parsed.prompt.isNotEmpty
+              ? parsed.prompt
+              : (existing?.prompt.isNotEmpty == true ? existing!.prompt : parsed.taskSummary);
+          final stepAction = asStr(rawAgent['current_action'] ?? rawAgent['currentAction'] ?? p['action']);
           final mergedAgent = WorkAgentInfo(
             agentId: agentId,
             sessionId: parsed.sessionId.isNotEmpty ? parsed.sessionId : (existing?.sessionId ?? ev.sessionId),
@@ -919,6 +930,7 @@ abstract final class WorkEventReducer {
             reasoningEffort: parsed.reasoningEffort.isNotEmpty
                 ? parsed.reasoningEffort
                 : (existing?.reasoningEffort ?? activeReasoningEffort),
+            prompt: mergedPrompt,
             taskSummary: parsed.taskSummary.isNotEmpty ? parsed.taskSummary : (existing?.taskSummary ?? ''),
             currentAction: parsed.currentAction.isNotEmpty ? parsed.currentAction : (existing?.currentAction ?? ''),
             outputPreview: mergedOutput,
@@ -932,6 +944,28 @@ abstract final class WorkEventReducer {
                 : (parsed.completedAtMs ?? existing?.completedAtMs),
           );
           agentsById[agentId] = mergedAgent;
+          final logMessage = switch (ev.type) {
+            'agent.spawned' => asStr(
+              p['message'],
+              mergedAgent.prompt.isNotEmpty ? mergedAgent.prompt : mergedAgent.taskSummary,
+            ),
+            'agent.failed' => asStr(p['error'] ?? p['message'], previewChunk),
+            _ => asStr(p['message'] ?? p['error']),
+          };
+          agentLogsById
+              .putIfAbsent(agentId, () => <WorkAgentLogStep>[])
+              .add(
+                WorkAgentLogStep(
+                  eventId: ev.eventId,
+                  seq: ev.seq,
+                  tsMs: ev.tsMs,
+                  eventType: ev.type,
+                  status: resolvedStatus,
+                  action: stepAction,
+                  message: logMessage,
+                  output: previewChunk,
+                ),
+              );
           if (ev.type == 'agent.spawned' || ev.type == 'agent.completed' || ev.type == 'agent.failed') {
             final msg = asStr(
               p['message'] ??
@@ -1008,6 +1042,9 @@ abstract final class WorkEventReducer {
       artifacts: artifactsById.values.toList(),
       checkpoints: checkpoints,
       agents: agents,
+      agentLogsById: {
+        for (final entry in agentLogsById.entries) entry.key: List<WorkAgentLogStep>.unmodifiable(entry.value),
+      },
       activeAgentCount: activeAgentCount,
       totalFilesChanged: totalFilesChanged,
       totalAdditions: totalAdditions,

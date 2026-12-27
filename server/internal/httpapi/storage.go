@@ -48,7 +48,7 @@ var (
 	}
 )
 
-// WorkspaceStorageItem summarizes disk usage and cache detection for one registered workspace.
+// WorkspaceStorageItem summarizes disk usage and cache detection for one workspace entry.
 type WorkspaceStorageItem struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
@@ -61,6 +61,8 @@ type WorkspaceStorageItem struct {
 	IsGitRepo      bool     `json:"is_git_repo"`
 	SessionCount   int      `json:"session_count"`
 	LastModifiedMs int64    `json:"last_modified_ms"`
+	Registered     bool     `json:"registered"`
+	Source         string   `json:"source,omitempty"`
 }
 
 // ScratchFileEntry describes one file or directory under the daemon scratch directory.
@@ -109,6 +111,22 @@ func (s *Server) handleNodeMetrics(w http.ResponseWriter, _ *http.Request, _ *au
 	writeJSON(w, http.StatusOK, s.nodeMetricsSnapshot())
 }
 
+func canonicalAbsPaths(raw string) []string {
+	exp := expandUserPath(raw)
+	if exp == "" || !filepath.IsAbs(exp) {
+		return nil
+	}
+	cleaned, err := cleanWorkspacePath(exp)
+	if err != nil || cleaned == "" {
+		return nil
+	}
+	out := uniquePaths(cleaned)
+	if len(out) == 0 {
+		return []string{cleaned}
+	}
+	return out
+}
+
 func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
 	dataDirBytes, _, _ := dirStatsBounded(s.paths.DataDir, maxStorageWalkEntries, maxStorageWalkDuration)
 	runtimesBytes, _, _ := dirStatsBounded(s.paths.RuntimesDir, maxStorageWalkEntries, maxStorageWalkDuration)
@@ -138,10 +156,35 @@ func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _
 		}
 	}
 
+	s.cfgMu.Lock()
+	wsList := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
+	s.cfgMu.Unlock()
+
+	registeredByID := make(map[string]config.WorkspaceConfig, len(wsList))
+	registeredByCleanPath := make(map[string]config.WorkspaceConfig, len(wsList))
+	for _, ws := range wsList {
+		registeredByID[ws.ID] = ws
+		for _, cp := range canonicalAbsPaths(ws.Path) {
+			registeredByCleanPath[cp] = ws
+		}
+	}
+
+	scratchCleanSet := make(map[string]bool)
+	for _, sp := range uniquePaths(scratchDir) {
+		scratchCleanSet[sp] = true
+	}
+
+	type orphanGroup struct {
+		key   string
+		name  string
+		path  string
+		count int
+	}
+	orphanGroups := make(map[string]*orphanGroup)
 	wsSessionCounts := make(map[string]int)
 	sessionItems := make([]SessionStorageItem, 0, len(allSessions))
+
 	for _, sess := range allSessions {
-		wsSessionCounts[sess.WorkspaceID]++
 		st := statBySession[sess.SessionID]
 		sessionItems = append(sessionItems, SessionStorageItem{
 			SessionID:     sess.SessionID,
@@ -154,18 +197,226 @@ func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _
 			ApproxBytes:   st.ApproxBytes,
 			UpdatedAtMs:   sess.UpdatedAt,
 		})
+
+		sessPathCands := canonicalAbsPaths(sess.WorkspacePath)
+		sessIDCands := canonicalAbsPaths(sess.WorkspaceID)
+		isScratch := sess.WorkspaceID == NoProjectWorkspaceID
+		if !isScratch {
+			for _, cp := range sessPathCands {
+				if scratchCleanSet[cp] {
+					isScratch = true
+					break
+				}
+			}
+		}
+		if !isScratch {
+			for _, cp := range sessIDCands {
+				if scratchCleanSet[cp] {
+					isScratch = true
+					break
+				}
+			}
+		}
+		if isScratch {
+			continue
+		}
+
+		matched, ok := registeredByID[sess.WorkspaceID]
+		if !ok {
+			for _, cp := range sessPathCands {
+				if ws, hit := registeredByCleanPath[cp]; hit {
+					matched = ws
+					ok = true
+					break
+				}
+			}
+		}
+		if !ok {
+			for _, cp := range sessIDCands {
+				if ws, hit := registeredByCleanPath[cp]; hit {
+					matched = ws
+					ok = true
+					break
+				}
+			}
+		}
+		if ok {
+			wsSessionCounts[matched.ID]++
+			continue
+		}
+
+		groupKey := strings.TrimSpace(sess.WorkspaceID)
+		if groupKey == "" && len(sessPathCands) > 0 {
+			groupKey = sessPathCands[0]
+		}
+		if groupKey == "" {
+			continue
+		}
+		g, exists := orphanGroups[groupKey]
+		if !exists {
+			g = &orphanGroup{key: groupKey}
+			orphanGroups[groupKey] = g
+		}
+		g.count++
+		if g.name == "" && strings.TrimSpace(sess.WorkspaceName) != "" {
+			g.name = strings.TrimSpace(sess.WorkspaceName)
+		}
+		if g.path == "" {
+			if len(sessPathCands) > 0 {
+				g.path = sessPathCands[0]
+			} else if len(sessIDCands) > 0 {
+				g.path = sessIDCands[0]
+			}
+		}
 	}
 
-	s.cfgMu.Lock()
-	wsList := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
-	s.cfgMu.Unlock()
+	seenPaths := make(map[string]bool)
+	markSeen := func(cands []string) {
+		for _, c := range cands {
+			seenPaths[c] = true
+		}
+	}
+	hasSeen := func(cands []string) bool {
+		for _, c := range cands {
+			if seenPaths[c] {
+				return true
+			}
+		}
+		return false
+	}
 
-	wsItems := make([]WorkspaceStorageItem, 0, len(wsList))
+	wsItems := make([]WorkspaceStorageItem, 0, len(wsList)+len(orphanGroups))
 	var workspacesTotalBytes int64
 	for _, ws := range wsList {
 		item := scanWorkspaceStorage(ws, wsSessionCounts[ws.ID])
+		item.Registered = true
+		item.Source = "registered"
+		markSeen(canonicalAbsPaths(ws.Path))
 		workspacesTotalBytes += item.SizeBytes
 		wsItems = append(wsItems, item)
+	}
+
+	orphanKeys := make([]string, 0, len(orphanGroups))
+	for k := range orphanGroups {
+		orphanKeys = append(orphanKeys, k)
+	}
+	sort.Strings(orphanKeys)
+	for _, k := range orphanKeys {
+		g := orphanGroups[k]
+		name := g.name
+		if name == "" {
+			if g.path != "" {
+				name = filepath.Base(g.path)
+			} else {
+				name = g.key
+			}
+		}
+		var item WorkspaceStorageItem
+		cands := canonicalAbsPaths(g.path)
+		canScan := len(cands) > 0 && !hasSeen(cands) && !isForbiddenWorkspaceDir(cands[0], s.paths)
+		if canScan {
+			for _, c := range cands {
+				if scratchCleanSet[c] {
+					canScan = false
+					break
+				}
+			}
+		}
+		if canScan {
+			if fi, err := os.Stat(cands[0]); err == nil && fi.IsDir() {
+				item = scanWorkspaceStorage(config.WorkspaceConfig{
+					ID:   g.key,
+					Name: name,
+					Path: cands[0],
+				}, g.count)
+				markSeen(cands)
+			} else {
+				canScan = false
+			}
+		}
+		if !canScan {
+			item = WorkspaceStorageItem{
+				ID:           g.key,
+				Name:         name,
+				Path:         g.path,
+				Exists:       false,
+				CacheDirs:    []string{},
+				SessionCount: g.count,
+			}
+		}
+		item.Registered = false
+		item.Source = "orphan_session"
+		workspacesTotalBytes += item.SizeBytes
+		wsItems = append(wsItems, item)
+	}
+
+	var scanBases []string
+	if strings.TrimSpace(s.paths.HomeDir) != "" {
+		scanBases = append(scanBases, filepath.Join(s.paths.HomeDir, "workspaces"))
+	}
+	if projDir := expandUserPath("~/projects"); projDir != "" && filepath.IsAbs(projDir) {
+		scanBases = append(scanBases, projDir)
+	}
+	seenBases := make(map[string]bool)
+	for _, base := range scanBases {
+		baseCands := canonicalAbsPaths(base)
+		if len(baseCands) == 0 {
+			continue
+		}
+		dupBase := false
+		for _, bc := range baseCands {
+			if seenBases[bc] {
+				dupBase = true
+				break
+			}
+		}
+		if dupBase {
+			continue
+		}
+		for _, bc := range baseCands {
+			seenBases[bc] = true
+		}
+		dirEntries, err := os.ReadDir(baseCands[0])
+		if err != nil {
+			continue
+		}
+		for _, e := range dirEntries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || e.Type()&os.ModeSymlink != 0 || !e.IsDir() {
+				continue
+			}
+			absChild, cErr := cleanWorkspacePath(filepath.Join(baseCands[0], name))
+			if cErr != nil || absChild == "" {
+				continue
+			}
+			childCands := uniquePaths(absChild)
+			if len(childCands) == 0 {
+				childCands = []string{absChild}
+			}
+			if hasSeen(childCands) {
+				continue
+			}
+			inScratch := false
+			for _, cc := range childCands {
+				if scratchCleanSet[cc] {
+					inScratch = true
+					break
+				}
+			}
+			if inScratch || isForbiddenWorkspaceDir(absChild, s.paths) {
+				continue
+			}
+			item := scanWorkspaceStorage(config.WorkspaceConfig{
+				ID:   absChild,
+				Name: filepath.Base(absChild),
+				Path: absChild,
+			}, 0)
+			item.Registered = false
+			item.Source = "discovered_dir"
+			markSeen(childCands)
+			workspacesTotalBytes += item.SizeBytes
+			wsItems = append(wsItems, item)
+		}
 	}
 
 	diskSnap := s.metrics.Snapshot(0, 0).Disk
@@ -604,15 +855,178 @@ func (s *Server) findRegisteredWorkspaceByID(wid string) (config.WorkspaceConfig
 	return config.WorkspaceConfig{}, false
 }
 
+func (s *Server) handleScratchFileDownload(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	rel := r.URL.Query().Get("path")
+	cleaned, target, err := resolveScratchPath(s.scratchDir(), rel, true)
+	if err != nil {
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, errScratchPathEscape):
+			status = http.StatusForbidden
+		case errors.Is(err, os.ErrNotExist):
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	serveDownloadFile(w, r, target, filepath.Base(cleaned))
+}
+
+func (s *Server) handlePurgeOrphanWorkspace(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	var req struct {
+		WorkspaceKey   string `json:"workspace_key"`
+		DeleteFiles    bool   `json:"delete_files"`
+		DeleteSessions bool   `json:"delete_sessions"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	key := strings.TrimSpace(req.WorkspaceKey)
+	if key == "" || key == NoProjectWorkspaceID {
+		writeError(w, http.StatusBadRequest, "invalid workspace_key")
+		return
+	}
+	expandedKey := expandUserPath(key)
+	isAbsKey := filepath.IsAbs(expandedKey)
+	cleanedKey := ""
+	if isAbsKey {
+		if c, err := cleanWorkspacePath(expandedKey); err == nil && c != "" {
+			cleanedKey = c
+		} else {
+			cleanedKey = strings.TrimRight(expandedKey, `/\`)
+			if cleanedKey == "" {
+				cleanedKey = expandedKey
+			}
+		}
+	}
+
+	deletedSessions := 0
+	var freedEvents int64
+	if req.DeleteSessions && s.store != nil {
+		pathMatch := key
+		if cleanedKey != "" {
+			pathMatch = cleanedKey
+		}
+		sids, err := s.store.ListSessionIDsByWorkspace(key, pathMatch)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if pathMatch != key {
+			extra, eErr := s.store.ListSessionIDsByWorkspace(key, key)
+			if eErr != nil {
+				writeError(w, http.StatusInternalServerError, eErr.Error())
+				return
+			}
+			seenSID := make(map[string]bool, len(sids))
+			for _, id := range sids {
+				seenSID[id] = true
+			}
+			for _, id := range extra {
+				if !seenSID[id] {
+					seenSID[id] = true
+					sids = append(sids, id)
+				}
+			}
+		}
+		if len(sids) > 0 {
+			for _, sid := range sids {
+				s.stopSessionWorkerQuiet(sid)
+			}
+			deleted, freed, delErr := s.store.HardDeleteSessions(sids)
+			if delErr != nil {
+				writeError(w, http.StatusInternalServerError, delErr.Error())
+				return
+			}
+			deletedSessions = deleted
+			freedEvents = freed
+			for _, sid := range sids {
+				if s.hub != nil {
+					_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
+						"session_id":   sid,
+						"hard_deleted": true,
+					})
+				}
+			}
+		}
+	}
+
+	filesDeleted := false
+	if req.DeleteFiles && isAbsKey {
+		isRegistered := false
+		keyCandidates := uniquePaths(cleanedKey)
+		if len(keyCandidates) == 0 {
+			keyCandidates = []string{cleanedKey}
+		}
+		s.cfgMu.Lock()
+		for _, ws := range s.cfg.Workspaces {
+			if ws.ID == key || cleanPathEquals(ws.Path, expandedKey) {
+				isRegistered = true
+				break
+			}
+			wsPath := strings.TrimRight(expandUserPath(ws.Path), `/\`)
+			if wsPath == "" {
+				continue
+			}
+			for _, wc := range uniquePaths(wsPath) {
+				for _, kc := range keyCandidates {
+					if wc == kc {
+						isRegistered = true
+						break
+					}
+				}
+				if isRegistered {
+					break
+				}
+			}
+			if isRegistered {
+				break
+			}
+		}
+		s.cfgMu.Unlock()
+
+		lstatPath := strings.TrimRight(expandedKey, `/\`)
+		if lstatPath == "" {
+			lstatPath = expandedKey
+		}
+		if !isRegistered && isSafeToDeleteWorkspaceDir(lstatPath, s.paths) {
+			if fi, err := os.Lstat(lstatPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+				if rmErr := os.RemoveAll(lstatPath); rmErr != nil {
+					writeError(w, http.StatusInternalServerError, rmErr.Error())
+					return
+				}
+				filesDeleted = true
+			}
+		}
+	}
+
+	if (filesDeleted || deletedSessions > 0) && s.metrics != nil {
+		s.metrics.InvalidateDirSizeCache()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"workspace_key":    key,
+		"deleted_sessions": deletedSessions,
+		"freed_events":     freedEvents,
+		"files_deleted":    filesDeleted,
+	})
+}
+
 func isSafeToDeleteWorkspaceDir(wsPath string, paths config.Paths) bool {
 	trimmed := strings.TrimSpace(wsPath)
 	if trimmed == "" {
 		return false
 	}
-	if fi, err := os.Lstat(trimmed); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	lstatPath := strings.TrimRight(trimmed, `/\`)
+	if lstatPath == "" {
 		return false
 	}
-	absTarget, err := filepath.Abs(trimmed)
+	if fi, err := os.Lstat(lstatPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	absTarget, err := filepath.Abs(lstatPath)
 	if err != nil {
 		return false
 	}
@@ -635,6 +1049,7 @@ func isSafeToDeleteWorkspaceDir(wsPath string, paths config.Paths) bool {
 	var protectedRoots []string
 	if paths.HomeDir != "" {
 		protectedRoots = append(protectedRoots, uniquePaths(paths.HomeDir)...)
+		protectedRoots = append(protectedRoots, uniquePaths(filepath.Join(paths.HomeDir, "workspaces"))...)
 	}
 	if paths.DataDir != "" {
 		protectedRoots = append(protectedRoots, uniquePaths(paths.DataDir)...)

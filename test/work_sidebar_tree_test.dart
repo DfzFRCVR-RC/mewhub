@@ -46,14 +46,21 @@ class _RecordingWorkState extends WorkAppState {
       String? name,
       String? path,
       bool createIfMissing,
+      bool moveFiles,
       String? defaultEngine,
       String? defaultModel,
       String? approvalPolicy,
+      bool? sandboxNetwork,
     })
   >
   updateWorkspaceCalls = [];
-  final List<({String mode, String? name, String? path, bool gitInit})> createWorkspaceCalls = [];
-  final List<({String workspaceId, bool deleteFiles})> deleteWorkspaceCalls = [];
+  final List<({String mode, String? name, String? path, bool gitInit, String? adoptKey})> createWorkspaceCalls = [];
+  final List<({String workspaceId, bool deleteFiles, bool deleteSessions})> deleteWorkspaceCalls = [];
+  final List<({String workspaceKey, List<String> sessionIds, bool deleteFiles, bool deleteSessions})>
+  deleteOrphanCalls = [];
+  final List<({String workspaceKey, String? name, String? path, bool createIfMissing})> adoptWorkspaceCalls = [];
+  WorkRemoteDirListing? mockDirListing;
+  Object? mockDirError;
 
   Object? nextCreateError;
 
@@ -93,8 +100,9 @@ class _RecordingWorkState extends WorkAppState {
     String? branch,
     bool gitInit = false,
     String? githubToken,
+    String? adoptKey,
   }) async {
-    createWorkspaceCalls.add((mode: mode, name: name, path: path, gitInit: gitInit));
+    createWorkspaceCalls.add((mode: mode, name: name, path: path, gitInit: gitInit, adoptKey: adoptKey));
     final err = nextCreateError;
     if (err != null) {
       nextCreateError = null;
@@ -116,18 +124,22 @@ class _RecordingWorkState extends WorkAppState {
     String? name,
     String? path,
     bool createIfMissing = false,
+    bool moveFiles = false,
     String? defaultEngine,
     String? defaultModel,
     String? approvalPolicy,
+    bool? sandboxNetwork,
   }) async {
     updateWorkspaceCalls.add((
       workspaceId: workspaceId,
       name: name,
       path: path,
       createIfMissing: createIfMissing,
+      moveFiles: moveFiles,
       defaultEngine: defaultEngine,
       defaultModel: defaultModel,
       approvalPolicy: approvalPolicy,
+      sandboxNetwork: sandboxNetwork,
     ));
     final updated = WorkWorkspaceInfo(
       id: workspaceId,
@@ -136,6 +148,7 @@ class _RecordingWorkState extends WorkAppState {
       defaultEngine: defaultEngine ?? '',
       defaultModel: defaultModel ?? '',
       approvalPolicy: approvalPolicy ?? '',
+      sandboxNetwork: sandboxNetwork ?? false,
     );
     _workspaces = [for (final ws in _workspaces) ws.id == workspaceId ? updated : ws];
     notifyListeners();
@@ -143,9 +156,69 @@ class _RecordingWorkState extends WorkAppState {
   }
 
   @override
-  Future<void> deleteProjectWorkspace(String workspaceId, {bool deleteFiles = false}) async {
-    deleteWorkspaceCalls.add((workspaceId: workspaceId, deleteFiles: deleteFiles));
+  Future<WorkWorkspaceInfo> adoptProjectWorkspace({
+    required String workspaceKey,
+    String? name,
+    String? path,
+    bool createIfMissing = false,
+  }) async {
+    adoptWorkspaceCalls.add((workspaceKey: workspaceKey, name: name, path: path, createIfMissing: createIfMissing));
+    final adopted = WorkWorkspaceInfo(
+      id: 'ws-adopted',
+      name: (name != null && name.isNotEmpty) ? name : workspaceKey,
+      path: path ?? '/srv/workspaces/adopted',
+    );
+    _workspaces = [..._workspaces, adopted];
+    notifyListeners();
+    return adopted;
+  }
+
+  @override
+  Future<WorkRemoteDirListing> listRemoteDirs(String nodeId, {String? path, bool includeHidden = false}) async {
+    if (mockDirError != null) throw mockDirError!;
+    return mockDirListing ??
+        const WorkRemoteDirListing(
+          currentPath: '/home/mew/workspaces',
+          parentPath: '/home/mew',
+          homeDir: '/home/mew',
+          workspacesDir: '/home/mew/workspaces',
+          entries: [
+            WorkRemoteDirEntry(name: 'alpha', path: '/home/mew/workspaces/alpha', isGitRepo: true),
+            WorkRemoteDirEntry(name: 'notes', path: '/home/mew/workspaces/notes', isGitRepo: false),
+          ],
+        );
+  }
+
+  @override
+  Future<void> deleteProjectWorkspace(
+    String workspaceId, {
+    bool deleteFiles = false,
+    bool deleteSessions = false,
+  }) async {
+    deleteWorkspaceCalls.add((workspaceId: workspaceId, deleteFiles: deleteFiles, deleteSessions: deleteSessions));
     _workspaces = _workspaces.where((w) => w.id != workspaceId).toList();
+    if (deleteSessions) {
+      _sessions.removeWhere((s) => s.workspacePath == workspaceId);
+    }
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteOrphanProject(
+    String workspaceKey,
+    List<String> sessionIds, {
+    bool deleteFiles = true,
+    bool deleteSessions = true,
+  }) async {
+    deleteOrphanCalls.add((
+      workspaceKey: workspaceKey,
+      sessionIds: List<String>.from(sessionIds),
+      deleteFiles: deleteFiles,
+      deleteSessions: deleteSessions,
+    ));
+    if (deleteSessions) {
+      _sessions.removeWhere((s) => sessionIds.contains(s.id));
+    }
     notifyListeners();
   }
 
@@ -575,7 +648,9 @@ void main() {
     // Tap inline ⋯ button on expanded folder.
     await tester.tap(find.byKey(const ValueKey('work-folder-menu-ws-main')));
     await _pumpFrames(tester);
+    expect(find.byKey(const ValueKey('work-ws-action-rename')), findsOneWidget);
     expect(find.byKey(const ValueKey('work-ws-action-edit')), findsOneWidget);
+    expect(find.byKey(const ValueKey('work-ws-action-remove')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('work-ws-action-edit')));
     await _pumpFrames(tester);
 
@@ -583,12 +658,15 @@ void main() {
     expect(find.byType(Dialog), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-name')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-path')), findsOneWidget);
+    expect(find.byKey(const ValueKey('edit-project-browse-dir')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-create-if-missing')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-engine')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-policy')), findsOneWidget);
 
     await tester.enterText(find.byKey(const ValueKey('edit-project-name')), 'MewHub Core');
     await tester.enterText(find.byKey(const ValueKey('edit-project-path')), '/srv/mewhub-core/');
+    await _pumpFrames(tester);
+    expect(find.byKey(const ValueKey('edit-project-move-files')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('edit-project-submit')));
     await _pumpFrames(tester);
 
@@ -598,12 +676,13 @@ void main() {
     expect(call.name, 'MewHub Core');
     expect(call.path, '/srv/mewhub-core');
     expect(call.createIfMissing, isTrue);
+    expect(call.moveFiles, isFalse);
     expect(call.defaultEngine, 'codex-appserver');
     expect(call.approvalPolicy, 'ask');
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('Create-Dir validates bare base dir, auto-joins slug, and surfaces legacy-400 upgrade dialog', (
+  testWidgets('Create Project has only 2 tabs (no Existing or path field) and legacy-400 offers upgrade only', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1280, 800);
@@ -637,44 +716,43 @@ void main() {
     await _pumpFrames(tester);
     expect(find.byType(Dialog), findsOneWidget);
 
-    // Switch to 新建目录 tab.
-    await tester.tap(find.text('新建目录'));
+    // Only 2 tabs exist: GitHub / New project; Existing tab is gone.
+    expect(find.text('从 GitHub 拉取'), findsOneWidget);
+    expect(find.text('新建项目'), findsWidgets);
+    expect(find.text('绑定已有路径'), findsNothing);
+    expect(find.byKey(const ValueKey('create-project-existing-path')), findsNothing);
+
+    // Switch to 新建项目 tab (last occurrence is the segmented tab label; first is the sheet header).
+    await tester.tap(find.text('新建项目').last);
     await _pumpFrames(tester);
 
-    // 1. Bare ~/projects/ with empty name is blocked locally.
+    // Manual path input is completely removed.
+    expect(find.byKey(const ValueKey('create-project-folder-path')), findsNothing);
+    expect(find.byKey(const ValueKey('create-project-folder-name')), findsOneWidget);
+
+    // Empty name is blocked locally.
     await tester.tap(find.byKey(const ValueKey('create-project-folder-submit')));
     await _pumpFrames(tester);
     expect(work.createWorkspaceCalls, isEmpty);
-    expect(find.text('请填写项目名称或完整的目标目录路径'), findsOneWidget);
+    expect(find.text('请填写项目名称'), findsOneWidget);
 
-    // 2. Edit path manually to custom trailing-slash dir, enter name -> auto-joins slug & strips trailing slash.
-    await tester.enterText(find.byKey(const ValueKey('create-project-folder-path')), '/opt/work/');
+    // Entering name submits mode:'create' with path omitted (null).
     await tester.enterText(find.byKey(const ValueKey('create-project-folder-name')), 'My App');
     work.nextCreateError = ApiException('workspace path must be an existing directory', status: 400);
 
     await tester.tap(find.byKey(const ValueKey('create-project-folder-submit')));
     await _pumpFrames(tester);
     expect(work.createWorkspaceCalls, hasLength(1));
-    expect(work.createWorkspaceCalls.single.path, '/opt/work/My-App');
+    expect(work.createWorkspaceCalls.single.mode, 'create');
+    expect(work.createWorkspaceCalls.single.name, 'My App');
+    expect(work.createWorkspaceCalls.single.path, isNull);
 
-    // Legacy 400 dialog appears with upgrade and switch-existing actions.
+    // Legacy 400 dialog shows ONLY 关闭 + 一键升级云电脑 (NO switch-existing button).
+    expect(find.text('关闭'), findsOneWidget);
     expect(find.byKey(const ValueKey('create-project-legacy-upgrade')), findsOneWidget);
-    expect(find.byKey(const ValueKey('create-project-legacy-switch-existing')), findsOneWidget);
+    expect(find.byKey(const ValueKey('create-project-legacy-switch-existing')), findsNothing);
 
-    // Test 改用「绑定已有路径」 copies normalized path & name and switches to tab 2.
-    await tester.tap(find.byKey(const ValueKey('create-project-legacy-switch-existing')));
-    await _pumpFrames(tester);
-    final existingPathField = tester.widget<TextField>(find.byKey(const ValueKey('create-project-existing-path')));
-    final existingNameField = tester.widget<TextField>(find.byKey(const ValueKey('create-project-existing-name')));
-    expect(existingPathField.controller?.text, '/opt/work/My-App');
-    expect(existingNameField.controller?.text, 'My App');
-
-    // Re-trigger legacy error and tap 一键升级云电脑 -> opens WorkNodeDetailPage.
-    await tester.tap(find.text('新建目录'));
-    await _pumpFrames(tester);
-    work.nextCreateError = ApiException('workspace path must be an existing directory', status: 400);
-    await tester.tap(find.byKey(const ValueKey('create-project-folder-submit')));
-    await _pumpFrames(tester);
+    // Tap 一键升级云电脑 -> opens WorkNodeDetailPage.
     await tester.tap(find.byKey(const ValueKey('create-project-legacy-upgrade')));
     await _pumpFrames(tester);
     expect(find.byType(WorkNodeDetailPage), findsOneWidget);
