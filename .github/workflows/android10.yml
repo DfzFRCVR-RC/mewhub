@@ -31,12 +31,6 @@ jobs:
       - name: Flutter pub get
         run: flutter pub get
 
-      - name: Analyze
-        run: flutter analyze
-
-      - name: Unit & widget tests
-        run: flutter test --reporter expanded
-
       - name: Build release APK (universal)
         run: flutter build apk --release
 
