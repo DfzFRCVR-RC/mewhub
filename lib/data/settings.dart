@@ -115,7 +115,9 @@ class DisplaySettings {
   );
 
   factory DisplaySettings.fromJson(Map<String, dynamic> j) => DisplaySettings(
-    userName: asStr(j['userName']).trim().isEmpty || asStr(j['userName']) == 'MewHub' || asStr(j['userName']) == 'Mew' ? 'Miao' : asStr(j['userName']),
+    userName: asStr(j['userName']).trim().isEmpty || asStr(j['userName']) == 'MewHub' || asStr(j['userName']) == 'Mew'
+        ? 'Miao'
+        : asStr(j['userName']),
     userAvatar: asStr(j['userAvatar']),
     conversationSortByCreation: asBool(j['conversationSortByCreation']),
     showUserAvatar: asBool(j['showUserAvatar'], true),
@@ -735,14 +737,14 @@ class AppSettings {
         if (assistant.id == defaultAssistantId)
           defaults[defaultAssistantId]!
         else
-          assistant.copyWith(
-            avatar: _isEmojiAvatar(assistant.avatar) ? MewIcons.sparkles : assistant.avatar,
-          ),
+          assistant.copyWith(avatar: _isEmojiAvatar(assistant.avatar) ? MewIcons.sparkles : assistant.avatar),
     ];
     final cur = asStr(j['currentAssistantId']);
     final currentId = list.any((a) => a.id == cur) ? cur : list.first.id;
     final mcpServers = mapList(j['mcpServers'], McpServerConfig.fromJson);
-    if (j[_mcpLinkedKey] != true) list = linkOrphanMcpServers(list, mcpServers, currentId);
+    if (j[_mcpLinkedKey] != true) {
+      list = linkOrphanMcpServers(list, mcpServers, currentId);
+    }
     return AppSettings(
       themeMode: enumByName(ThemeModePref.values, j['themeMode'], ThemeModePref.system),
       language: enumByName(AppLang.values, j['language'], AppLang.system),
@@ -877,8 +879,12 @@ List<Assistant> linkOrphanMcpServers(List<Assistant> assistants, List<McpServerC
 
 /// Legacy emoji/kaomoji avatar values are never rendered as text glyphs.
 bool _isEmojiAvatar(String value) {
-  if (value.startsWith('assets/') || value.startsWith('asset:') ||
-      value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg') || value.endsWith('.svg')) {
+  if (value.startsWith('assets/') ||
+      value.startsWith('asset:') ||
+      value.contains('/') ||
+      value.endsWith('.png') ||
+      value.endsWith('.jpg') ||
+      value.endsWith('.svg')) {
     return false;
   }
   return value.isNotEmpty;

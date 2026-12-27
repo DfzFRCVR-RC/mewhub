@@ -1,5 +1,7 @@
 import 'dart:convert';
+
 import 'package:mewhub/ai/provider_config.dart';
+
 import 'dart:io';
 
 import 'package:archive/archive.dart';
@@ -121,7 +123,8 @@ void main() {
 
   test('sanitized backup excludes every credential and keeps local ones on restore', () {
     final initial = AppSettings.initial();
-    final provider = ProviderConfig(kind: ProviderKind.openai, 
+    final provider = ProviderConfig(
+      kind: ProviderKind.openai,
       id: 'test-gateway',
       name: 'Test Gateway',
       baseUrl: 'https://example.com/v1',

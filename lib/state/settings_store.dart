@@ -347,8 +347,7 @@ class SettingsStore extends ChangeNotifier {
     return s.copyWith(providers: list);
   });
 
-  void removeProvider(String id) =>
-      update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
+  void removeProvider(String id) => update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
 
   void upsertProxy(ProxyConfig proxy) => update((s) {
     final list = [...s.proxies];

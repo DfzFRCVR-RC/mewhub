@@ -65,10 +65,33 @@ void main() {
     testWidgets(
       'ProviderLogo renders circular HD emblems edge-to-edge without dark inversion and custom monograms; dark=$dark',
       (tester) async {
-        final anthropic = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'p-anthropic', name: 'Anthropic', builtIn: true);
-        final xai = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'p-xai', name: 'xAI', builtIn: true);
-        final gemini = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'p-gemini', name: 'Gemini', builtIn: true);
-        final custom = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'custom-gw', name: 'My Gateway');
+        final anthropic = ProviderConfig(
+          kind: ProviderKind.openai,
+          baseUrl: 'https://example.com/v1',
+          id: 'p-anthropic',
+          name: 'Anthropic',
+          builtIn: true,
+        );
+        final xai = ProviderConfig(
+          kind: ProviderKind.openai,
+          baseUrl: 'https://example.com/v1',
+          id: 'p-xai',
+          name: 'xAI',
+          builtIn: true,
+        );
+        final gemini = ProviderConfig(
+          kind: ProviderKind.openai,
+          baseUrl: 'https://example.com/v1',
+          id: 'p-gemini',
+          name: 'Gemini',
+          builtIn: true,
+        );
+        final custom = ProviderConfig(
+          kind: ProviderKind.openai,
+          baseUrl: 'https://example.com/v1',
+          id: 'custom-gw',
+          name: 'My Gateway',
+        );
         // Custom provider without builtIn flag triggers the deterministic circular monogram badge.
         final customNonBuiltIn = ProviderConfig.fromJson({...custom.toJson(), 'builtIn': false});
 
@@ -94,7 +117,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        for (final key in [const ValueKey('logo-anthropic'), const ValueKey('logo-xai'), const ValueKey('logo-gemini')]) {
+        for (final key in const [ValueKey('logo-anthropic'), ValueKey('logo-xai'), ValueKey('logo-gemini')]) {
           expect(find.descendant(of: find.byKey(key), matching: find.byType(ColorFiltered)), findsNothing);
           final img = tester.widget<Image>(find.descendant(of: find.byKey(key), matching: find.byType(Image)));
           expect(img.fit, BoxFit.cover);
@@ -109,7 +132,6 @@ void main() {
         await tester.pumpAndSettle();
       },
     );
-
   }
 
   for (final dark in [false, true]) {
@@ -131,8 +153,24 @@ void main() {
   }
 
   testWidgets('user-added providers preserve their order', (tester) async {
-    store.upsertProvider(ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'gw-a', name: 'Gateway A', enabled: true));
-    store.upsertProvider(ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'gw-b', name: 'Gateway B', enabled: false));
+    store.upsertProvider(
+      ProviderConfig(
+        kind: ProviderKind.openai,
+        baseUrl: 'https://example.com/v1',
+        id: 'gw-a',
+        name: 'Gateway A',
+        enabled: true,
+      ),
+    );
+    store.upsertProvider(
+      ProviderConfig(
+        kind: ProviderKind.openai,
+        baseUrl: 'https://example.com/v1',
+        id: 'gw-b',
+        name: 'Gateway B',
+        enabled: false,
+      ),
+    );
     await tester.pumpWidget(app(const ProvidersPage()));
     await tester.pumpAndSettle();
     expect(store.value.providers.map((p) => p.id), ['gw-a', 'gw-b']);
@@ -142,7 +180,13 @@ void main() {
   });
 
   test('user-added providers can be edited, reordered and deleted', () async {
-    final p = ProviderConfig(kind: ProviderKind.openai, id: 'gw', name: 'Gateway', baseUrl: 'https://example.com/v1', apiKey: 'fixture-key');
+    final p = ProviderConfig(
+      kind: ProviderKind.openai,
+      id: 'gw',
+      name: 'Gateway',
+      baseUrl: 'https://example.com/v1',
+      apiKey: 'fixture-key',
+    );
     store.upsertProvider(p);
     expect(store.value.providers.single.enabled, isTrue);
     store.upsertProvider(p.copyWith(enabled: false, name: 'Edited'));
@@ -172,7 +216,8 @@ void main() {
     // Only the API client uses a real loopback connection; site icons retain
     // Flutter's offline HTTP stub, so this test never contacts an external site.
     HttpOverrides.runWithHttpOverrides(Net.reconfigure, _LoopbackHttpOverrides());
-    final fixture = ProviderConfig(kind: ProviderKind.openai, 
+    final fixture = ProviderConfig(
+      kind: ProviderKind.openai,
       id: 'balance-fixture',
       name: 'Balance Fixture',
       baseUrl: 'https://example.com/v1',
@@ -182,7 +227,7 @@ void main() {
     store.upsertProvider(fixture);
     await tester.runAsync(store.flush);
     I18n.apply(AppLang.zh);
-    await tester.pumpWidget(app(const ProviderDetailPage(providerId: fixture.id)));
+    await tester.pumpWidget(app(ProviderDetailPage(providerId: fixture.id)));
     await tester.pumpAndSettle();
     await tester.scrollUntilVisible(find.text('查询余额'), 300, scrollable: find.byType(Scrollable).first);
     final tile = tester.widget<ListTile>(find.widgetWithText(ListTile, '查询余额'));

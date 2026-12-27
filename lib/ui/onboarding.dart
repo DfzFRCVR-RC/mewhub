@@ -268,8 +268,10 @@ class _OnboardingPageState extends State<OnboardingPage> {
         EntranceFx(
           index: 1,
           child: Text(
-            t('本应用不提供任何预设供应商。进入 设置 → 供应商 自行添加 API 地址与密钥即可开始对话。',
-              'No providers are preconfigured. Go to Settings → Providers to add your own endpoint and API key.'),
+            t(
+              '本应用不提供任何预设供应商。进入 设置 → 供应商 自行添加 API 地址与密钥即可开始对话。',
+              'No providers are preconfigured. Go to Settings → Providers to add your own endpoint and API key.',
+            ),
             style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
           ),
         ),
@@ -294,8 +296,10 @@ class _OnboardingPageState extends State<OnboardingPage> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  t('支持 OpenAI 兼容、Anthropic、Google Gemini 协议，也支持扫码或剪贴板导入配置。',
-                    'Supports OpenAI-compatible, Anthropic and Google Gemini protocols, plus QR / clipboard import.'),
+                  t(
+                    '支持 OpenAI 兼容、Anthropic、Google Gemini 协议，也支持扫码或剪贴板导入配置。',
+                    'Supports OpenAI-compatible, Anthropic and Google Gemini protocols, plus QR / clipboard import.',
+                  ),
                   style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
                 ),
               ],
