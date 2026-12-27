@@ -731,6 +731,7 @@ void main() {
       await tester.enterText(find.byType(TextField).last, 'sk-new-9999');
       await tester.tap(find.byKey(const ValueKey('node-update-key-save-btn')));
       await _frames(tester, 12);
+      await tester.runAsync(() => h.store.flush());
 
       final savedProvider = h.store.value.providers.firstWhere((p) => p.id == 'prov-oa');
       expect(savedProvider.apiKey, 'sk-new-9999');
