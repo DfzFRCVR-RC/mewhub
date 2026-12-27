@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+
+import '../../core/mew_icons.dart';
 import 'package:flutter/services.dart';
 
 import '../../ai/model_registry.dart';
@@ -833,14 +835,16 @@ class AvatarView extends StatelessWidget {
   final double size;
   final bool bordered;
 
-  bool get _isImage => value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg');
+  bool get _isImage => value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg') || value.endsWith('.svg');
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
     Widget inner;
-    if (value.startsWith('asset:')) {
+    if (value.startsWith('assets/icons/') && value.endsWith('.svg')) {
+      inner = MewIcons.icon(value, size: size * 0.62, color: scheme.primary);
+    } else if (value.startsWith('asset:')) {
       inner = Image.asset(
         value.substring('asset:'.length),
         fit: BoxFit.cover,
@@ -851,6 +855,8 @@ class AvatarView extends StatelessWidget {
       if (value == 'asset:assets/images/icon.png') {
         inner = Transform.scale(scale: 1.35, child: inner);
       }
+    } else if (value.endsWith('.svg') && value.contains('/')) {
+      inner = MewSvgOrMono(value, size: size * 0.62, color: scheme.primary, fallback: MewIcons.cat);
     } else if (value.isNotEmpty && _isImage) {
       inner = Image.file(
         File(AppPaths.resolve(value)),
@@ -858,10 +864,6 @@ class AvatarView extends StatelessWidget {
         width: size,
         height: size,
         errorBuilder: (context, error, stack) => _mono(context),
-      );
-    } else if (value.isNotEmpty) {
-      inner = Center(
-        child: Text(value, style: TextStyle(fontSize: size * 0.52)),
       );
     } else {
       inner = _mono(context);

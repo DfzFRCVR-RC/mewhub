@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mewhub/core/paths.dart';
+import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/data/models_misc.dart';
 import 'package:mewhub/data/proxy_config.dart';
 import 'package:mewhub/state/settings_store.dart';
@@ -25,7 +26,8 @@ void main() {
 
   test('secrets are kept out of settings.json and restored on load', () async {
     final store = await SettingsStore.load();
-    final p = store.value.providers.first;
+    final p = ProviderConfig(id: 'test-gateway', name: 'Test Gateway', baseUrl: 'https://example.com/v1');
+    store.upsertProvider(p);
     store.upsertProvider(p.copyWith(apiKey: 'sk-super-secret', enabled: true));
     store.update(
       (s) => s.copyWith(

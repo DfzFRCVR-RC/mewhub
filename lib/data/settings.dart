@@ -4,6 +4,7 @@ import '../core/util.dart';
 import 'assistant.dart';
 import 'chat_folder.dart';
 import 'defaults.dart';
+import 'mew_icons.dart';
 import 'models_misc.dart';
 import 'network_settings.dart';
 import 'proxy_config.dart';
@@ -14,7 +15,7 @@ enum ChatFont { system, serif, mono }
 
 class DisplaySettings {
   const DisplaySettings({
-    this.userName = 'Mew',
+    this.userName = 'Miao',
     this.userAvatar = '',
     this.conversationSortByCreation = false,
     this.showUserAvatar = true,
@@ -114,7 +115,7 @@ class DisplaySettings {
   );
 
   factory DisplaySettings.fromJson(Map<String, dynamic> j) => DisplaySettings(
-    userName: asStr(j['userName']).trim().isEmpty || asStr(j['userName']) == 'MewHub' ? 'Mew' : asStr(j['userName']),
+    userName: asStr(j['userName']).trim().isEmpty || asStr(j['userName']) == 'MewHub' || asStr(j['userName']) == 'Mew' ? 'Miao' : asStr(j['userName']),
     userAvatar: asStr(j['userAvatar']),
     conversationSortByCreation: asBool(j['conversationSortByCreation']),
     showUserAvatar: asBool(j['showUserAvatar'], true),
@@ -728,15 +729,15 @@ class AppSettings {
   factory AppSettings.fromJson(Map<String, dynamic> j) {
     final assistants = mapList(j['assistants'], Assistant.fromJson);
     final loadedAssistants = assistants.isEmpty ? defaultAssistants() : assistants;
+    final defaults = {for (final a in defaultAssistants()) a.id: a};
     var list = [
       for (final assistant in loadedAssistants)
         if (assistant.id == defaultAssistantId)
-          assistant.copyWith(
-            name: assistant.name == 'Mew' ? 'MewBot' : assistant.name,
-            avatar: assistant.avatar == 'asset:assets/images/icon.png' ? defaultAssistantAvatar : assistant.avatar,
-          )
+          defaults[defaultAssistantId]!
         else
-          assistant,
+          assistant.copyWith(
+            avatar: _isEmojiAvatar(assistant.avatar) ? MewIcons.sparkles : assistant.avatar,
+          ),
     ];
     final cur = asStr(j['currentAssistantId']);
     final currentId = list.any((a) => a.id == cur) ? cur : list.first.id;
@@ -872,4 +873,13 @@ List<Assistant> linkOrphanMcpServers(List<Assistant> assistants, List<McpServerC
   return [
     for (final a in assistants) a.id == currentId ? a.copyWith(mcpServerIds: {...a.mcpServerIds, ...orphans}) : a,
   ];
+}
+
+/// Legacy emoji/kaomoji avatar values are never rendered as text glyphs.
+bool _isEmojiAvatar(String value) {
+  if (value.startsWith('assets/') || value.startsWith('asset:') ||
+      value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg') || value.endsWith('.svg')) {
+    return false;
+  }
+  return value.isNotEmpty;
 }

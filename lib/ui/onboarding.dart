@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../ai/factory.dart';
 import '../ai/model_registry.dart';
 import '../ai/provider_config.dart';
 import '../core/i18n.dart';
@@ -23,16 +22,11 @@ class OnboardingPage extends StatefulWidget {
 class _OnboardingPageState extends State<OnboardingPage> {
   final _pages = PageController();
   int _page = 0;
-  String _templateId = 'p-openai';
-  final _key = TextEditingController();
   final _url = TextEditingController();
-  bool _busy = false;
-  bool _obscureKey = true;
 
   @override
   void dispose() {
     _pages.dispose();
-    _key.dispose();
     _url.dispose();
     super.dispose();
   }
@@ -58,38 +52,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
   }
 
   Future<void> _connect() async {
-    final store = context.read<SettingsStore>();
-    final tpl = store.value.providers.firstWhere((p) => p.id == _templateId);
-    if (_key.text.trim().isEmpty && !tpl.baseUrl.contains('127.0.0.1')) {
-      toast(context, t('请填写 API Key', 'Enter your API key'), error: true);
-      return;
-    }
-    setState(() => _busy = true);
-    var p = tpl.copyWith(
-      apiKey: _key.text.trim(),
-      baseUrl: _url.text.trim().isEmpty ? tpl.baseUrl : _url.text.trim(),
-      enabled: true,
-    );
-    try {
-      final remote = await providerFor(p).listModels();
-      if (remote.isNotEmpty) {
-        final existing = p.models.map((m) => m.modelId).toSet();
-        final chatLike = remote.where((r) => ModelRegistry.guess(r.id).type == ModelType.chat).take(40);
-        p = p.copyWith(
-          models: [
-            ...p.models.where((m) => remote.any((r) => r.id == m.modelId) || remote.length < 3),
-            for (final r in chatLike)
-              if (!existing.contains(r.id)) ModelRegistry.guess(r.id, displayName: r.name),
-          ],
-        );
-      }
-    } catch (e) {
-      if (mounted) toast(context, t('无法获取模型列表，已使用预设模型：$e', 'Could not list models, using presets: $e'), error: true);
-    }
-    store.upsertProvider(p);
-    final first = p.models.where((m) => m.type == ModelType.chat).firstOrNull;
-    if (first != null) store.update((s) => s.copyWith(chatModelId: s.chatModelId ?? first.id));
-    if (mounted) setState(() => _busy = false);
     _finish();
   }
 
@@ -299,16 +261,12 @@ class _OnboardingPageState extends State<OnboardingPage> {
   Widget _connectPage(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final store = context.watch<SettingsStore>();
-    final templates = store.value.providers.where((p) => p.builtIn).toList();
-    final tpl = templates.firstWhere((p) => p.id == _templateId, orElse: () => templates.first);
-    final isLocal = tpl.baseUrl.contains('127.0.0.1');
     return ListView(
       padding: const EdgeInsets.fromLTRB(22, 4, 22, 20),
       children: [
         EntranceFx(
           child: Text(
-            t('连接一个模型服务', 'Connect a model service'),
+            t('手动添加模型服务', 'Add a model service'),
             style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
           ),
         ),
@@ -316,122 +274,39 @@ class _OnboardingPageState extends State<OnboardingPage> {
         EntranceFx(
           index: 1,
           child: Text(
-            t('之后可以在 设置 → 供应商 添加更多，或导入第三方配置。', 'Add more later in Settings → Providers, or import configs.'),
+            t('本应用不提供任何预设供应商。进入 设置 → 供应商 自行添加 API 地址与密钥即可开始对话。',
+              'No providers are preconfigured. Go to Settings → Providers to add your own endpoint and API key.'),
             style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
-          ),
-        ),
-        const SizedBox(height: 18),
-        EntranceFx(
-          index: 2,
-          child: MewCard(
-            borderRadius: MewRadius.rLg,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  MewL10n.presetTemplates,
-                  style: theme.textTheme.labelMedium?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final p in templates)
-                      ChoiceChip(
-                        label: Text(p.name),
-                        selected: p.id == tpl.id,
-                        onSelected: (_) => setState(() {
-                          _templateId = p.id;
-                          _url.text = '';
-                        }),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 14),
-        EntranceFx(
-          index: 3,
-          child: MewCard(
-            borderRadius: MewRadius.rLg,
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              children: [
-                TextField(
-                  controller: _url,
-                  autofocus: false,
-                  autocorrect: false,
-                  keyboardType: TextInputType.url,
-                  decoration: InputDecoration(labelText: 'Base URL', hintText: tpl.baseUrl),
-                ),
-                if (!isLocal) ...[
-                  const SizedBox(height: 12),
-                  TextField(
-                    controller: _key,
-                    autofocus: false,
-                    obscureText: _obscureKey,
-                    autocorrect: false,
-                    enableSuggestions: false,
-                    decoration: InputDecoration(
-                      labelText: 'API Key',
-                      hintText: 'sk-...',
-                      suffixIcon: IconButton(
-                        tooltip: _obscureKey ? t('显示 API Key', 'Show API key') : t('隐藏 API Key', 'Hide API key'),
-                        onPressed: () => setState(() => _obscureKey = !_obscureKey),
-                        icon: Icon(_obscureKey ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 19),
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    Icon(Icons.lock_outline_rounded, size: 14, color: scheme.onSurfaceVariant),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        t(
-                          'Key 加密保存在系统钥匙串中，只发送给上面的地址。',
-                          'Keys are kept in the system keychain and only sent to the URL above.',
-                        ),
-                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
           ),
         ),
         const SizedBox(height: 22),
         EntranceFx(
-          index: 4,
-          child: SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: _busy ? null : _connect,
-              child: MewAnimatedSwitcher(
-                duration: MewMotion.fast,
-                child: _busy
-                    ? const SizedBox(
-                        key: ValueKey('busy'),
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
-                      )
-                    : Text(t('连接并开始聊天', 'Connect & start chatting'), key: const ValueKey('idle')),
-              ),
+          index: 2,
+          child: MewCard(
+            borderRadius: MewRadius.rLg,
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.hub_outlined, color: scheme.primary),
+                    const SizedBox(width: 10),
+                    Text(
+                      t('开始配置', 'Get started'),
+                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  t('支持 OpenAI 兼容、Anthropic、Google Gemini 协议，也支持扫码或剪贴板导入配置。',
+                    'Supports OpenAI-compatible, Anthropic and Google Gemini protocols, plus QR / clipboard import.'),
+                  style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
             ),
           ),
-        ),
-        const SizedBox(height: 8),
-        SizedBox(
-          width: double.infinity,
-          child: TextButton(onPressed: _finish, child: Text(t('稍后再说', 'Later'))),
         ),
       ],
     );

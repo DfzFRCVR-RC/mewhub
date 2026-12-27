@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mewhub/core/mew_icons.dart';
 import 'package:mewhub/data/defaults.dart';
 import 'package:mewhub/data/settings.dart';
 import 'package:mewhub/ui/chat/profile_header.dart';
@@ -7,9 +8,9 @@ import 'package:mewhub/ui/chat/profile_header.dart';
 void main() {
   test('new settings use the first preset avatar for the default assistant', () {
     expect(defaultAssistants().first.avatar, defaultAssistantAvatar);
-    expect(defaultAssistantAvatar, '🐱');
-    expect(defaultAssistants().first.name, 'MewBot');
-    expect(AppSettings.initial().display.userName, 'Mew');
+    expect(defaultAssistantAvatar, MewIcons.cat);
+    expect(defaultAssistants().first.name, '猫娘 Nekomusume');
+    expect(AppSettings.initial().display.userName, 'Miao');
   });
 
   test('saved default icon avatar migrates while the assistant id stays stable', () {
@@ -20,7 +21,7 @@ void main() {
 
     expect(settings.currentAssistant.id, defaultAssistantId);
     expect(settings.currentAssistant.avatar, defaultAssistantAvatar);
-    expect(settings.currentAssistant.name, 'MewBot');
+    expect(settings.currentAssistant.name, '猫娘 Nekomusume');
 
     final otherAssistant = {...oldAssistant, 'id': 'custom-assistant'};
     final otherSettings = AppSettings.fromJson({

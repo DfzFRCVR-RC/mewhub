@@ -57,7 +57,7 @@ class _ActiveToken {
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
 /// Codex native slash command palette (`Actions`), `@file` and `$skill`
 /// autocomplete palettes, attachment chips, anchored [MewDropdownButton]
-/// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, mid-turn
+/// unified 6-level reasoning effort (`Low`..`Ultra`), model picker, mid-turn
 /// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
   const WorkComposer({

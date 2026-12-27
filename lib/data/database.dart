@@ -614,11 +614,21 @@ class AppDatabase {
 
   Future<void> recordAppLaunch() async {
     final day = _day(DateTime.now());
-    await _db.rawInsert(
-      'INSERT INTO app_launches(day, launches) VALUES(?, 1) '
-      'ON CONFLICT(day) DO UPDATE SET launches = launches + 1',
-      [day],
-    );
+    // Android 10 ships SQLite 3.22, which predates UPSERT (3.24).
+    // A single transaction keeps the read-modify-write atomic.
+    await _db.transaction((txn) async {
+      final rows = await txn.query('app_launches', columns: ['launches'], where: 'day = ?', whereArgs: [day], limit: 1);
+      if (rows.isEmpty) {
+        await txn.insert('app_launches', {'day': day, 'launches': 1});
+      } else {
+        await txn.update(
+          'app_launches',
+          {'launches': asInt(rows.first['launches']) + 1},
+          where: 'day = ?',
+          whereArgs: [day],
+        );
+      }
+    });
   }
 
   Future<int> appLaunchCount() async =>
@@ -943,14 +953,44 @@ class AppDatabase {
   }) async {
     final now = DateTime.now();
     final day = _day(now);
-    await _db.rawInsert(
-      'INSERT INTO usage_stats(day, model_id, model_name, source, requests, input_tokens, output_tokens, cached_tokens) '
-      'VALUES(?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(day, model_id, source) DO UPDATE SET '
-      'requests = requests + 1, input_tokens = input_tokens + excluded.input_tokens, '
-      'output_tokens = output_tokens + excluded.output_tokens, cached_tokens = cached_tokens + excluded.cached_tokens, '
-      'model_name = excluded.model_name',
-      [day, modelId, modelName, source, input, output, cached],
-    );
+    final key = [day, modelId, source];
+    // Android 10 ships SQLite 3.22: no UPSERT and no `excluded.*`.
+    // Perform the increment inside a serialized transaction instead.
+    await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'usage_stats',
+        columns: ['requests', 'input_tokens', 'output_tokens', 'cached_tokens'],
+        where: 'day = ? AND model_id = ? AND source = ?',
+        whereArgs: key,
+        limit: 1,
+      );
+      if (rows.isEmpty) {
+        await txn.insert('usage_stats', {
+          'day': day,
+          'model_id': modelId,
+          'model_name': modelName,
+          'source': source,
+          'requests': 1,
+          'input_tokens': input,
+          'output_tokens': output,
+          'cached_tokens': cached,
+        });
+      } else {
+        final row = rows.first;
+        await txn.update(
+          'usage_stats',
+          {
+            'requests': asInt(row['requests']) + 1,
+            'input_tokens': asInt(row['input_tokens']) + input,
+            'output_tokens': asInt(row['output_tokens']) + output,
+            'cached_tokens': asInt(row['cached_tokens']) + cached,
+            'model_name': modelName,
+          },
+          where: 'day = ? AND model_id = ? AND source = ?',
+          whereArgs: key,
+        );
+      }
+    });
   }
 
   Future<List<Map<String, Object?>>> usageByDay({int? days = 30}) {

@@ -297,7 +297,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                                   key: const ValueKey('agents-tier-ultra'),
                                   selected: tier == WorkExecutionTier.ultra,
                                   icon: Icons.auto_awesome_rounded,
-                                  title: t('✦ Ultra 多智能体协作', '✦ Ultra Multi-Agent'),
+                                  title: t('Ultra 多智能体协作', 'Ultra Multi-Agent'),
                                   subtitle: t('并行规划 / 编码 / 验证', 'Parallel plan / code / verify'),
                                   accent: const Color(0xFFB35F2C),
                                   onTap: () => unawaited(_setExecutionTier(WorkExecutionTier.ultra)),

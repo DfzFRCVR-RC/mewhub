@@ -12,7 +12,6 @@ import '../core/paths.dart';
 import '../core/util.dart';
 import '../data/assistant.dart';
 import '../data/defaults.dart';
-import '../data/provider_branding.dart';
 import '../data/models_misc.dart';
 import '../data/proxy_config.dart';
 import '../data/settings.dart';
@@ -348,10 +347,8 @@ class SettingsStore extends ChangeNotifier {
     return s.copyWith(providers: list);
   });
 
-  void removeProvider(String id) {
-    if (id == zakoProviderId) return;
-    update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
-  }
+  void removeProvider(String id) =>
+      update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
 
   void upsertProxy(ProxyConfig proxy) => update((s) {
     final list = [...s.proxies];

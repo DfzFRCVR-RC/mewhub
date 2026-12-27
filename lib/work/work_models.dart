@@ -74,7 +74,7 @@ enum WorkReasoningEffort {
     high => 'High',
     xhigh => 'xHigh',
     max => 'Max',
-    ultra => '✦ Ultra',
+    ultra => 'Ultra',
   };
 
   String get labelZh => label;

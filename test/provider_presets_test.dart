@@ -14,25 +14,14 @@ import 'package:mewhub/data/provider_branding.dart';
 import 'package:mewhub/data/settings.dart';
 
 void main() {
-  test('fresh install has Zako Responses first, /usage and all bundled website icons', () {
+  test('fresh install has no preset providers', () {
     final list = AppSettings.initial().providers;
-    final p = list.first;
-    expect(p.name, 'Zako AI');
-    expect(p.isZako, isTrue);
-    expect(p.baseUrl, 'https://api.zakoapi.ai');
-    expect(p.kind, ProviderKind.openai);
-    expect(p.useResponsesApi, isTrue);
-    expect(p.balanceUrl.replaceAll('{{baseUrl}}', p.trimmedBaseUrl), 'https://api.zakoapi.ai/usage');
-    expect(p.apiKey, isEmpty);
-    expect(p.enabled, isTrue);
-    expect(list.any((p) => p.id == 'p-ollama'), isFalse);
-    for (final provider in list) {
-      expect(provider.iconAsset, isNotNull, reason: provider.name);
-      expect(File(provider.iconAsset!).readAsBytesSync().take(4), [137, 80, 78, 71]);
-    }
+    expect(list, isEmpty);
+    expect(defaultProviders(), isEmpty);
+    expect(normalizeProviders([]), isEmpty);
   });
 
-  test('existing settings preserve custom providers and restore the required Zako preset', () {
+  test('existing settings preserve user-added providers without injecting any preset', () {
     final custom = ProviderConfig(
       id: 'custom',
       kind: ProviderKind.openai,
@@ -45,163 +34,28 @@ void main() {
       'providers': [
         custom.toJson(),
         {'id': 'p-ollama', 'builtIn': true, 'name': 'Ollama (local)', 'baseUrl': 'http://localhost:11434/v1'},
-        {'id': 'user-ollama', 'name': 'My local service', 'baseUrl': 'http://localhost:11434/v1'},
       ],
       'chatModelId': 'model',
     };
     final s = AppSettings.fromJson(old);
-    expect(s.providers.map((p) => p.id), [zakoProviderId, 'custom', 'user-ollama']);
-    expect(s.providers[1].toJson(), custom.toJson());
+    expect(s.providers.map((p) => p.id), ['custom', 'p-ollama']);
+    expect(s.providers.first.toJson(), custom.toJson());
     expect(s.chatModelId, 'model');
-    final restored = AppSettings.fromJson(s.toJson());
-    expect(restored.providers.where((p) => p.isZako), hasLength(1));
-    final deleted = s.copyWith(providers: s.providers.where((p) => !p.isZako).toList());
-    expect(AppSettings.fromJson(deleted.toJson()).providers.first.isZako, isTrue);
+    expect(AppSettings.fromJson(s.toJson()).providers.map((p) => p.id), ['custom', 'p-ollama']);
   });
 
-  test('existing Zako keeps user data while its official identity and endpoint are restored', () {
-    final p = zakoProvider().copyWith(
-      apiKey: 'fixture-key',
-      enabled: true,
-      balancePath: 'remaining',
-      responsesPath: '/custom/responses',
-      models: [ModelConfig(modelId: 'my-model')],
-    );
-    final list = normalizeProviders([defaultProviders()[1], p]);
-    expect(list.first, same(p));
-    expect(list.first.name, 'Zako AI');
-    expect(list.first.baseUrl, zakoBaseUrl);
-    expect(list.first.builtIn, isTrue);
-    expect(list.first.enabled, isTrue);
-    expect(list.first.apiKey, 'fixture-key');
-    expect(list.first.balancePath, 'remaining');
-    expect(list.first.responsesPath, '/custom/responses');
-    expect(list.first.models.single.modelId, 'my-model');
-    expect(list.where((p) => p.isZako), hasLength(1));
-
-    final previous = p.copyWith(baseUrl: 'https://api.old.example');
-    final migrated = AppSettings.fromJson({
-      'providers': [previous.toJson()],
-    }).providers.first;
-    expect(migrated.toJson(), p.toJson());
+  test('normalization preserves order and enabled state without adding providers', () {
+    final a = ProviderConfig(id: 'a', name: 'A', enabled: false);
+    final b = ProviderConfig(id: 'b', name: 'B', enabled: true);
+    expect(normalizeProviders([a, b]).map((p) => p.id), ['a', 'b']);
+    expect(normalizeProviders([]), isEmpty);
   });
 
-  test('normalization repairs tampered Zako name and base URL', () {
-    final tampered = zakoProvider().copyWith(name: 'Editable name', baseUrl: 'https://example.invalid', enabled: false);
-    final locked = normalizeProviders([tampered]).single;
-    expect(locked.name, 'Zako AI');
-    expect(locked.baseUrl, zakoBaseUrl);
-    expect(locked.builtIn, isTrue);
-    expect(locked.enabled, isTrue);
-  });
-
-  test('normalization locks Zako on and stably groups enabled providers first', () {
-    final defaults = defaultProviders();
-    final offA = defaults[1];
-    final onA = defaults[2].copyWith(enabled: true);
-    final offB = defaults[3];
-    final onB = defaults[4].copyWith(enabled: true);
-    final zako = zakoProvider().copyWith(enabled: false, apiKey: 'fixture-key');
-    final list = normalizeProviders([offA, onA, offB, zako, onB]);
-    expect(list.map((p) => p.id), [zakoProviderId, onA.id, onB.id, offA.id, offB.id]);
-    expect(list.first.enabled, isTrue);
-    expect(list.first.apiKey, 'fixture-key');
-    expect(normalizeProviders(list).map((p) => p.id), list.map((p) => p.id));
-    expect(normalizeProviders([]).single.isZako, isTrue);
-    final restored = AppSettings.fromJson({'providerPresetsVersion': 1, 'providers': []});
-    expect(restored.providers.single.isZako, isTrue);
-    expect(restored.providers.single.enabled, isTrue);
-  });
-
-  test('Zako uses the Responses protocol and the root /responses endpoint', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    final requests = <(String, String, String?)>[];
-    server.listen((req) async {
-      requests.add((req.method, req.uri.path, req.headers.value('Authorization')));
-      final body = jsonDecode(await utf8.decodeStream(req)) as Map;
-      expect(body['model'], 'fixture-model');
-      expect(body['input'], isNotEmpty);
-      req.response.headers.contentType = ContentType.json;
-      req.response.write(
-        jsonEncode({
-          'status': 'completed',
-          'output': [
-            {
-              'type': 'message',
-              'content': [
-                {'type': 'output_text', 'text': 'pong'},
-              ],
-            },
-          ],
-        }),
-      );
-      await req.response.close();
-    });
-    try {
-      final config = zakoProvider().copyWith(baseUrl: 'http://127.0.0.1:${server.port}', apiKey: 'fixture-key');
-      final chunks = await providerFor(config).stream([
-        ChatMessage.text(Role.user, 'ping'),
-      ], GenerationParams(model: ModelConfig(modelId: 'fixture-model'), stream: false)).toList();
-      expect(requests, [('POST', '/responses', 'Bearer fixture-key')]);
-      expect(chunks.whereType<TextDelta>().map((c) => c.text).join(), 'pong');
-    } finally {
-      await server.close(force: true);
-    }
-  });
-
-  test('live icon resolves declared relative URLs and never sends provider credentials', () async {
-    final png = File('assets/providers/zako.png').readAsBytesSync();
-    final seen = <http.Request>[];
-    final client = MockClient((req) async {
-      seen.add(req);
-      if (req.url.path.isEmpty) return http.Response("<link href='/brand.png?x=1&amp;y=2' rel='shortcut icon'>", 200);
-      return http.Response.bytes(png, 200);
-    });
-    final icon = await loadSiteIcon(Uri.parse(zakoBaseUrl), client: client);
-    expect(icon, png);
-    expect(seen.last.url.toString(), '$zakoBaseUrl/brand.png?x=1&y=2');
-    for (final req in seen) {
-      expect(req.headers.containsKey('authorization'), isFalse);
-      expect(req.headers.containsKey('x-api-key'), isFalse);
-    }
-    client.close();
-  });
-
-  test('live icon follows a changed embedded site icon, including API access notices', () async {
-    final icons = ['zako', 'deepseek'].map((name) => File('assets/providers/$name.png').readAsBytesSync()).toList();
-    var visit = 0;
-    final client = MockClient(
-      (_) async =>
-          http.Response('<img alt="site icon" src="data:image/png;base64,${base64Encode(icons[visit++])}">', 403),
-    );
-    expect(await loadSiteIcon(Uri.parse(zakoBaseUrl), client: client), icons[0]);
-    expect(await loadSiteIcon(Uri.parse(zakoBaseUrl), client: client), icons[1]);
-    expect(visit, 2);
-    client.close();
-  });
-
-  test('invalid favicon or offline request yields the bundled fallback', () async {
-    final invalid = MockClient((_) async => http.Response('<html>not an icon</html>', 200));
-    expect(await loadSiteIcon(Uri.parse(zakoBaseUrl), client: invalid), isNull);
-    invalid.close();
-    final offline = MockClient((_) async => throw const SocketException('offline'));
-    expect(await loadSiteIcon(Uri.parse(zakoBaseUrl), client: offline), isNull);
-    offline.close();
-  });
-
-  test('every built-in provider has tuned HD full-bleed branding and custom providers get deterministic monograms', () {
-    for (final provider in defaultProviders()) {
-      final style = provider.brandStyle;
-      expect(builtInProviderBrandStyles.containsKey(provider.id), isTrue, reason: provider.id);
-      expect(style.surface, ProviderIconSurface.fullBleedArt, reason: provider.id);
-      expect(style.paddingFraction, 0.0, reason: provider.id);
-      expect(style.assetScale, 1.0, reason: provider.id);
-      expect(style.darkColorMatrix, isNull, reason: '${provider.id} HD emblem should not invert in dark mode');
-    }
-    expect(builtInProviderBrandStyles['p-gemini']!.backdropTone, ProviderBackdropTone.light);
-    expect(builtInProviderBrandStyles['p-volc']!.backdropTone, ProviderBackdropTone.light);
-    for (final darkId in ['p-openai', 'p-openrouter', 'p-moonshot', 'p-xai']) {
-      expect(builtInProviderBrandStyles[darkId]!.backdropTone, ProviderBackdropTone.dark, reason: darkId);
+  test('every built-in provider brand icon asset exists and custom providers get deterministic monograms', () {
+    for (final entry in providerIconAssets.entries) {
+      expect(File(entry.value).existsSync(), isTrue, reason: entry.key);
+      expect(File(entry.value).readAsBytesSync().take(4), [137, 80, 78, 71]);
+      expect(builtInProviderBrandStyles.containsKey(entry.key), isTrue, reason: entry.key);
     }
     expect(providerMonogram('My Gateway'), 'MG');
     expect(providerMonogram('OpenRouter'), 'OR');
@@ -209,5 +63,33 @@ void main() {
     expect(providerMonogram('自定义供应商'), '自');
     expect(providerMonogram('   '), 'P');
     expect(customProviderBrandStyle('my-gateway'), equals(customProviderBrandStyle('my-gateway')));
+  });
+
+  test('live icon resolves declared relative URLs and never sends provider credentials', () async {
+    final host = 'https://api.example.com';
+    final png = File('assets/providers/deepseek.png').readAsBytesSync();
+    final seen = <http.Request>[];
+    final client = MockClient((req) async {
+      seen.add(req);
+      if (req.url.path.isEmpty) return http.Response("<link href='/brand.png?x=1&amp;y=2' rel='shortcut icon'>", 200);
+      return http.Response.bytes(png, 200);
+    });
+    final icon = await loadSiteIcon(Uri.parse(host), client: client);
+    expect(icon, png);
+    expect(seen.last.url.toString(), '$host/brand.png?x=1&y=2');
+    for (final req in seen) {
+      expect(req.headers.containsKey('authorization'), isFalse);
+      expect(req.headers.containsKey('x-api-key'), isFalse);
+    }
+    client.close();
+  });
+
+  test('invalid favicon or offline request yields the bundled fallback', () async {
+    final invalid = MockClient((_) async => http.Response('<html>not an icon</html>', 200));
+    expect(await loadSiteIcon(Uri.parse('https://api.example.com'), client: invalid), isNull);
+    invalid.close();
+    final offline = MockClient((_) async => throw const SocketException('offline'));
+    expect(await loadSiteIcon(Uri.parse('https://api.example.com'), client: offline), isNull);
+    offline.close();
   });
 }

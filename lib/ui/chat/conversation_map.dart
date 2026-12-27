@@ -42,7 +42,7 @@ String messagePreview(ChatMessage message, Assistant assistant) {
   return [
     shown,
     for (final part in message.parts) ...[
-      if (part is DocumentPart) '📎 ${part.fileName}',
+      if (part is DocumentPart) '[Attachment] ${part.fileName}',
       if (part is ImagePart) t('[图片]', '[Image]'),
       if (part is ToolPart) part.name,
     ],

@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../../core/attachments.dart';
 import '../../core/i18n.dart';
+import '../../core/mew_icons.dart';
 import '../../core/paths.dart';
 import '../../data/assistant.dart';
 import '../../data/character_card.dart';
@@ -61,7 +62,7 @@ class AssistantsPage extends StatelessWidget {
         icon: const Icon(Icons.add_rounded),
         label: Text(t('新建', 'New')),
         onPressed: () {
-          final a = Assistant(name: t('新助手', 'New assistant'), avatar: '✨');
+          final a = Assistant(name: t('新助手', 'New assistant'), avatar: MewIcons.sparkles);
           store.upsertAssistant(a);
           Navigator.of(context).push(MaterialPageRoute(builder: (_) => AssistantEditPage(assistantId: a.id)));
         },

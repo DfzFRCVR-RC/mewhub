@@ -5,7 +5,6 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../ai/factory.dart';
 import '../../ai/message.dart';
@@ -46,84 +45,6 @@ class ProviderDetailPage extends StatefulWidget {
   State<ProviderDetailPage> createState() => _ProviderDetailPageState();
 }
 
-class _QuickPreset {
-  const _QuickPreset({
-    required this.label,
-    required this.name,
-    required this.kind,
-    required this.baseUrl,
-    this.useResponsesApi = false,
-    this.promptCaching = false,
-    this.balanceUrl = '',
-    this.balancePath = '',
-  });
-
-  final String label;
-  final String name;
-  final ProviderKind kind;
-  final String baseUrl;
-  final bool useResponsesApi;
-  final bool promptCaching;
-  final String balanceUrl;
-  final String balancePath;
-}
-
-const _quickPresets = <_QuickPreset>[
-  _QuickPreset(
-    label: 'OpenAI',
-    name: 'OpenAI',
-    kind: ProviderKind.openai,
-    baseUrl: 'https://api.openai.com/v1',
-    useResponsesApi: true,
-  ),
-  _QuickPreset(
-    label: 'Anthropic',
-    name: 'Anthropic',
-    kind: ProviderKind.anthropic,
-    baseUrl: 'https://api.anthropic.com/v1',
-    promptCaching: true,
-  ),
-  _QuickPreset(
-    label: 'Gemini',
-    name: 'Gemini',
-    kind: ProviderKind.google,
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-  ),
-  _QuickPreset(
-    label: 'DeepSeek',
-    name: 'DeepSeek',
-    kind: ProviderKind.openai,
-    baseUrl: 'https://api.deepseek.com/v1',
-    balanceUrl: '{{baseUrl}}/user/balance',
-    balancePath: 'balance_infos.0.total_balance',
-  ),
-  _QuickPreset(
-    label: 'OpenRouter',
-    name: 'OpenRouter',
-    kind: ProviderKind.openai,
-    baseUrl: 'https://openrouter.ai/api/v1',
-    balanceUrl: '{{baseUrl}}/credits',
-    balancePath: 'data.total_credits',
-  ),
-  _QuickPreset(
-    label: 'SiliconFlow',
-    name: '硅基流动 SiliconFlow',
-    kind: ProviderKind.openai,
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    balanceUrl: '{{baseUrl}}/user/info',
-    balancePath: 'data.totalBalance',
-  ),
-  _QuickPreset(
-    label: 'Moonshot',
-    name: '月之暗面 Moonshot',
-    kind: ProviderKind.openai,
-    baseUrl: 'https://api.moonshot.cn/v1',
-    balanceUrl: '{{baseUrl}}/users/me/balance',
-    balancePath: 'data.available_balance',
-  ),
-  _QuickPreset(label: 'xAI', name: 'xAI', kind: ProviderKind.openai, baseUrl: 'https://api.x.ai/v1'),
-];
-
 class _ProviderDetailPageState extends State<ProviderDetailPage> {
   late final SettingsStore _store = context.read<SettingsStore>();
   late final bool _isNew =
@@ -142,7 +63,6 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
   bool _fetching = false;
   bool _deleted = false;
   String? _balance;
-  String? _activePreset;
 
   bool get _hasDraftEdits {
     final init = widget.initialProvider;
@@ -182,26 +102,6 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
   );
 
   void _saveFields() => _save(_collectFields());
-
-  void _applyPreset(_QuickPreset preset) {
-    HapticFeedback.selectionClick();
-    _name.text = preset.name;
-    _url.text = preset.baseUrl;
-    _balUrl.text = preset.balanceUrl;
-    _balPath.text = preset.balancePath;
-    _activePreset = preset.label;
-    _save(
-      _p.copyWith(
-        name: preset.name,
-        kind: preset.kind,
-        baseUrl: preset.baseUrl,
-        useResponsesApi: preset.useResponsesApi,
-        promptCaching: preset.promptCaching,
-        balanceUrl: preset.balanceUrl,
-        balancePath: preset.balancePath,
-      ),
-    );
-  }
 
   void _changeProtocol(String? value) {
     if (value == null) return;
@@ -349,15 +249,6 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
     );
   }
 
-  Future<void> _openZako() async {
-    try {
-      final opened = await launchUrl(Uri.parse(zakoWebsite), mode: LaunchMode.externalApplication);
-      if (!opened && mounted) toast(context, t('无法打开官网', 'Could not open the website'), error: true);
-    } catch (_) {
-      if (mounted) toast(context, t('无法打开官网', 'Could not open the website'), error: true);
-    }
-  }
-
   Future<void> _selectProxy(List<ProxyConfig> proxies) async {
     if (proxies.isEmpty) {
       final openSettings = await showDialog<bool>(
@@ -425,10 +316,8 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
         appBar: AppBar(
           title: Row(
             children: [
-              if (!_p.isZako) ...[
-                ProviderLogo(provider: livePreview, size: 30, showStatusDot: true),
-                const SizedBox(width: 10),
-              ],
+              ProviderLogo(provider: livePreview, size: 30, showStatusDot: true),
+              const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   _isNew && !_persisted ? t('添加供应商', 'Add provider') : livePreview.name,
@@ -467,8 +356,7 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
               ),
             ] else ...[
               IconButton(tooltip: t('分享', 'Share'), icon: const Icon(Icons.qr_code_2_rounded), onPressed: _share),
-              if (!_p.isZako)
-                IconButton(
+              IconButton(
                   tooltip: t('删除', 'Delete'),
                   icon: Icon(Icons.delete_outline_rounded, color: scheme.error),
                   onPressed: () async {
@@ -485,63 +373,10 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
         body: ListView(
           padding: const EdgeInsets.only(bottom: 44),
           children: [
-            if (_p.isZako)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                child: Pressable(
-                  scale: 0.985,
-                  onTap: _openZako,
-                  child: Container(
-                    padding: const EdgeInsets.all(15),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [
-                          scheme.primaryContainer.withValues(alpha: dark ? 0.55 : 0.72),
-                          scheme.secondaryContainer.withValues(alpha: dark ? 0.35 : 0.55),
-                        ],
-                      ),
-                      borderRadius: MewRadius.rLg,
-                      border: Border.all(color: scheme.primary.withValues(alpha: dark ? 0.32 : 0.24)),
-                    ),
-                    child: Row(
-                      children: [
-                        ProviderLogo(provider: _p, size: 42),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                t('前往 Zako AI', 'Visit Zako AI'),
-                                style: Theme.of(context).textTheme.titleSmall
-                                    ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onPrimaryContainer),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                zakoWebsiteHost,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: scheme.onPrimaryContainer.withValues(alpha: 0.78),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const OfficialProviderTag(),
-                        const SizedBox(width: 8),
-                        Icon(Icons.open_in_new_rounded, size: 19, color: scheme.onPrimaryContainer),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            if (_isNew) _quickPresetStrip(context),
             SettingsGroup(
               title: t('基本', 'Basics'),
               children: [
-                if (!_p.isZako && !_isNew)
+                if (!_isNew)
                   SwitchListTile(
                     secondary: const IconBadge(Icons.power_settings_new_rounded),
                     title: Text(t('启用', 'Enabled')),
@@ -554,19 +389,15 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                   label: t('名称', 'Name'),
                   onChanged: (_) => setState(() {}),
                   onDone: _saveFields,
-                  enabled: !_p.isZako,
-                  suffix: _p.isZako ? const Icon(Icons.lock_outline_rounded) : null,
                 ),
                 _Field(
                   controller: _url,
                   label: 'Base URL',
                   hint: 'https://api.example.com/v1',
                   onDone: _saveFields,
-                  enabled: !_p.isZako,
-                  suffix: _p.isZako ? const Icon(Icons.lock_outline_rounded) : null,
                 ),
                 if (!_isNew) _apiKeyField(context),
-                if (!_p.isZako && _isNew)
+                if (_isNew)
                   SwitchListTile(
                     secondary: const IconBadge(Icons.power_settings_new_rounded),
                     title: Text(t('启用', 'Enabled')),
@@ -785,44 +616,6 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
       ],
     ),
   );
-
-  Widget _quickPresetStrip(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 4, bottom: 6),
-            child: Text(
-              t('快速预设', 'Quick presets'),
-              style: Theme.of(context).textTheme.labelMedium
-                  ?.copyWith(color: scheme.onSurfaceVariant, fontWeight: FontWeight.w600),
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (final preset in _quickPresets)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      shape: const StadiumBorder(),
-                      label: Text(preset.label),
-                      selected: _activePreset == preset.label,
-                      visualDensity: VisualDensity.compact,
-                      onSelected: (_) => _applyPreset(preset),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
   Widget _modelsSection(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
