@@ -11,6 +11,7 @@ import '../../core/i18n.dart';
 import '../../data/settings.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/image_viewer.dart';
 import '../widgets/motion.dart';
 import 'image_editor.dart';
@@ -77,10 +78,19 @@ class Composer extends StatefulWidget {
 
 class ComposerState extends State<Composer> {
   late final TextEditingController _text = widget.controller ?? TextEditingController();
-  final _focus = FocusNode();
+  late final FocusNode _focus = FocusNode(onKeyEvent: _handleKeyEvent);
   final List<Part> _attachments = [];
   bool _busy = false;
   bool _toolsOpen = false;
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (!MewDesktop.isDesktop && !widget.settings.display.sendOnEnter) {
+      return KeyEventResult.ignored;
+    }
+    return handleDesktopComposerKeyEvent(_text, event, () {
+      if (!widget.generating && _canSend) unawaited(_send());
+    });
+  }
 
   @override
   void initState() {
@@ -360,8 +370,10 @@ class ComposerState extends State<Composer> {
                             autofocus: false,
                             minLines: 1,
                             maxLines: 7,
-                            textInputAction: s.display.sendOnEnter ? TextInputAction.send : TextInputAction.newline,
-                            onSubmitted: s.display.sendOnEnter ? (_) => _send() : null,
+                            textInputAction: (s.display.sendOnEnter && !MewDesktop.isDesktop)
+                                ? TextInputAction.send
+                                : TextInputAction.newline,
+                            onSubmitted: (s.display.sendOnEnter && !MewDesktop.isDesktop) ? (_) => _send() : null,
                             style: TextStyle(fontSize: 15.5 * s.display.fontScale, height: 1.45),
                             decoration: InputDecoration(
                               hintText: t('和 MewBot 说点什么…', 'Message MewBot…'),
@@ -573,13 +585,14 @@ class ComposerState extends State<Composer> {
         enabled: widget.supportsVision,
         onTap: _pickPhotosAndEdit,
       ),
-      _ActionPill(
-        key: const ValueKey('composer-action-camera'),
-        icon: Icons.photo_camera_outlined,
-        label: t('拍照', 'Camera'),
-        enabled: widget.supportsVision,
-        onTap: _takePhotoAndEdit,
-      ),
+      if (!MewDesktop.isDesktop)
+        _ActionPill(
+          key: const ValueKey('composer-action-camera'),
+          icon: Icons.photo_camera_outlined,
+          label: t('拍照', 'Camera'),
+          enabled: widget.supportsVision,
+          onTap: _takePhotoAndEdit,
+        ),
       _ActionPill(
         key: const ValueKey('composer-action-files'),
         icon: Icons.attach_file_rounded,

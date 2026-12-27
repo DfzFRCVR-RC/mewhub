@@ -255,7 +255,7 @@ class WorkPreferences {
     this.syncPromptsByNode = const {},
     this.preferredMirrorPrefix = '',
     this.activeNodeId = '',
-    this.defaultReasoningEffort = 'medium',
+    this.defaultReasoningEffort = 'high',
     this.defaultExecutionTier = 'standard',
     this.githubUsername = '',
     this.githubAvatarUrl = '',
@@ -325,7 +325,7 @@ class WorkPreferences {
   factory WorkPreferences.fromJson(Map<String, dynamic> j) {
     final rawPolicy = asStr(j['defaultApprovalPolicy'], 'ask').trim().toLowerCase();
     final rawCloneDir = asStr(j['githubDefaultCloneDir'], '~/projects').trim();
-    final rawEffort = asStr(j['defaultReasoningEffort'], 'medium').trim().toLowerCase();
+    final rawEffort = asStr(j['defaultReasoningEffort'], 'high').trim().toLowerCase();
     final rawTier = asStr(j['defaultExecutionTier'], 'standard').trim().toLowerCase();
     return WorkPreferences(
       showHeaderSwitch: asBool(j['showHeaderSwitch'], true),
@@ -337,7 +337,7 @@ class WorkPreferences {
       syncPromptsByNode: _parseBoolMap(j['syncPromptsByNode']),
       preferredMirrorPrefix: asStr(j['preferredMirrorPrefix']),
       activeNodeId: asStr(j['activeNodeId']),
-      defaultReasoningEffort: rawEffort.isEmpty ? 'medium' : rawEffort,
+      defaultReasoningEffort: rawEffort.isEmpty ? 'high' : rawEffort,
       defaultExecutionTier: rawTier == 'ultra' ? 'ultra' : 'standard',
       githubUsername: asStr(j['githubUsername']),
       githubAvatarUrl: asStr(j['githubAvatarUrl']),

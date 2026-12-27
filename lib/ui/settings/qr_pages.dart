@@ -1,10 +1,15 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../../core/i18n.dart';
 import '../theme.dart';
+import '../widgets/common.dart';
 
-/// Full-screen QR scanner; pops with the decoded text.
+/// Full-screen QR scanner on camera-capable platforms, or a paste fallback on Windows/Linux.
 class QrScanPage extends StatefulWidget {
   const QrScanPage({super.key});
 
@@ -13,17 +18,53 @@ class QrScanPage extends StatefulWidget {
 }
 
 class _QrScanPageState extends State<QrScanPage> {
-  final _controller = MobileScannerController(formats: const [BarcodeFormat.qrCode]);
+  static bool get _supportsScanner => !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+  static bool get _supportsTorch => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
+  MobileScannerController? _controller;
+  TextEditingController? _textController;
   bool _done = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_supportsScanner) {
+      _controller = MobileScannerController(formats: const [BarcodeFormat.qrCode]);
+    } else {
+      _textController = TextEditingController();
+    }
+  }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
+    _textController?.dispose();
     super.dispose();
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.trim().isEmpty || !mounted) return;
+    _textController?.text = text.trim();
+    setState(() => _error = null);
+  }
+
+  void _submitText() {
+    final text = _textController?.text.trim() ?? '';
+    if (text.isEmpty) {
+      setState(() => _error = t('请先粘贴二维码内容', 'Paste QR code text first'));
+      return;
+    }
+    Navigator.pop(context, text);
   }
 
   @override
   Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) return _buildDesktopFallback(context);
+
     final size = MediaQuery.sizeOf(context);
     final box = size.shortestSide * 0.68;
     final window = Rect.fromCenter(center: Offset(size.width / 2, size.height / 2 - 40), width: box, height: box);
@@ -35,17 +76,18 @@ class _QrScanPageState extends State<QrScanPage> {
         foregroundColor: Colors.white,
         title: Text(t('扫描配置二维码', 'Scan config QR')),
         actions: [
-          IconButton(
-            tooltip: t('手电筒', 'Torch'),
-            icon: const Icon(Icons.flashlight_on_rounded),
-            onPressed: () => _controller.toggleTorch(),
-          ),
+          if (_supportsTorch)
+            IconButton(
+              tooltip: t('手电筒', 'Torch'),
+              icon: const Icon(Icons.flashlight_on_rounded),
+              onPressed: () => controller.toggleTorch(),
+            ),
         ],
       ),
       body: Stack(
         children: [
           MobileScanner(
-            controller: _controller,
+            controller: controller,
             scanWindow: window,
             onDetect: (capture) {
               if (_done) return;
@@ -96,6 +138,94 @@ class _QrScanPageState extends State<QrScanPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopFallback(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final tt = Theme.of(context).textTheme;
+    return Scaffold(
+      appBar: AppBar(title: Text(t('粘贴二维码内容', 'Paste QR content'))),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 560),
+            child: Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: mew.cardSurface,
+                borderRadius: MewRadius.rXl,
+                border: Border.all(color: mew.cardBorder),
+                boxShadow: MewShadows.soft(context),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const IconBadge(Icons.qr_code_2_rounded, size: 44),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(t('桌面端文本导入', 'Desktop text import'), style: tt.titleMedium),
+                            const SizedBox(height: 2),
+                            Text(
+                              t(
+                                '当前平台暂不支持相机扫码，请直接粘贴二维码文本内容。',
+                                'Camera scanning is not available on this platform. Paste the QR text directly.',
+                              ),
+                              style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  TextField(
+                    key: const ValueKey('qr-desktop-input'),
+                    controller: _textController,
+                    minLines: 5,
+                    maxLines: 10,
+                    autofocus: true,
+                    onChanged: (_) {
+                      if (_error != null) setState(() => _error = null);
+                    },
+                    decoration: InputDecoration(
+                      labelText: t('二维码内容', 'QR content'),
+                      hintText: t('粘贴从其他设备复制的二维码文本或链接…', 'Paste QR text or link copied from another device…'),
+                      errorText: _error,
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _pasteFromClipboard,
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        label: Text(t('从剪贴板粘贴', 'Paste')),
+                      ),
+                      const Spacer(),
+                      FilledButton.icon(
+                        key: const ValueKey('qr-desktop-submit'),
+                        onPressed: _submitText,
+                        icon: const Icon(Icons.check_rounded, size: 18),
+                        label: Text(t('解析并导入', 'Use content')),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

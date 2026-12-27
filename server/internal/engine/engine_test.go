@@ -601,6 +601,79 @@ func TestUltraOrchestratorHelpers(t *testing.T) {
 	}
 }
 
+func TestMapCodexReasoningEffortAndUltraConfig(t *testing.T) {
+	if EngineClaudeCode != "claude-code" {
+		t.Fatalf("EngineClaudeCode = %q, want claude-code", EngineClaudeCode)
+	}
+	if !IsUltraEffort("ultra") || !IsUltraEffort(" ULTRA ") || IsUltraEffort("high") {
+		t.Fatal("IsUltraEffort returned unexpected result")
+	}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"none", ""},
+		{"NONE", ""},
+		{"minimal", "low"},
+		{"min", "low"},
+		{"low", "low"},
+		{"medium", "medium"},
+		{"med", "medium"},
+		{"middle", "medium"},
+		{"moddle", "medium"},
+		{"high", "high"},
+		{"xhigh", "xhigh"},
+		{"x_high", "xhigh"},
+		{"max", "xhigh"},
+		{"ultra", "xhigh"},
+		{"ULTRA", "xhigh"},
+		{"custom_level", "custom_level"},
+	}
+	for _, tc := range cases {
+		if got := MapCodexReasoningEffort(tc.in); got != tc.want {
+			t.Fatalf("MapCodexReasoningEffort(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	ultraHome := t.TempDir()
+	ultraPath, err := WriteCodexConfigTOML(LaunchConfig{
+		CodexHome:       ultraHome,
+		ReasoningEffort: "ultra",
+		ExecutionTier:   "standard",
+	})
+	if err != nil {
+		t.Fatalf("WriteCodexConfigTOML ultra: %v", err)
+	}
+	ultraRaw, _ := os.ReadFile(ultraPath)
+	ultraTxt := string(ultraRaw)
+	for _, want := range []string{`model_reasoning_effort = "xhigh"`, `[features]`, `multi_agent = true`} {
+		if !strings.Contains(ultraTxt, want) {
+			t.Fatalf("ultra effort config.toml missing %q:\n%s", want, ultraTxt)
+		}
+	}
+
+	maxHome := t.TempDir()
+	maxPath, err := WriteCodexConfigTOML(LaunchConfig{
+		CodexHome:       maxHome,
+		ReasoningEffort: "max",
+		ExecutionTier:   "standard",
+	})
+	if err != nil {
+		t.Fatalf("WriteCodexConfigTOML max: %v", err)
+	}
+	maxRaw, _ := os.ReadFile(maxPath)
+	maxTxt := string(maxRaw)
+	if !strings.Contains(maxTxt, `model_reasoning_effort = "xhigh"`) {
+		t.Fatalf("max effort config.toml should map to xhigh:\n%s", maxTxt)
+	}
+	if strings.Contains(maxTxt, "multi_agent") {
+		t.Fatalf("max effort with standard tier must not enable multi_agent:\n%s", maxTxt)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,34 +22,67 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/mizaawa/mewhub/server/internal/config"
 )
 
 const (
-	defaultManifestURL   = "https://github.com/mizaawa/mewhub/releases/latest/download/workpack-manifest.json"
-	defaultProtocolVer   = 1
-	tentativeCrashLimit  = 2
-	maxChunkSizeBytes    = 64 << 20
-	maxTarballSizeBytes  = 1024 << 20
-	updaterStateFileName = "updater-state.json"
-	badVersionsFileName  = "bad-versions.json"
+	defaultManifestURL      = "https://github.com/mizaawa/mewhub/releases/latest/download/workpack-manifest.json"
+	defaultReleaseBaseURL   = "https://github.com/mizaawa/mewhub"
+	defaultProtocolVer      = 1
+	tentativeCrashLimit     = 2
+	maxChunkSizeBytes       = 64 << 20
+	maxTarballSizeBytes     = 1024 << 20
+	updaterStateFileName    = "updater-state.json"
+	badVersionsFileName     = "bad-versions.json"
+	checkCooldownDuration   = 5 * time.Minute
+	rateLimitMinBackoff     = 15 * time.Minute
+	rateLimitJitterMinSec   = 10
+	rateLimitJitterMaxSec   = 60
+	lowQuotaThreshold       = 5
+	autoApplyIdlePollPeriod = 5 * time.Minute
+	startupCheckDelay       = 30 * time.Second
+	maxScheduleJitter       = 30 * time.Minute
+)
+
+var (
+	// ErrInvalidTargetVersion is returned when a requested target release tag fails validation.
+	ErrInvalidTargetVersion = errors.New("updater: invalid target version")
+	// ErrUpgradeInProgress is returned when a second apply/upgrade is attempted concurrently.
+	ErrUpgradeInProgress = errors.New("updater: upgrade already in progress")
+	// ErrRateLimited is returned when upstream rate limits block an update check with no cached manifest.
+	ErrRateLimited = errors.New("updater: rate limited by upstream")
 )
 
 // Manager coordinates checking, verifying, downloading, staging, applying,
 // confirming, and rolling back MewHub WorkPack releases.
 type Manager struct {
-	mu              sync.Mutex
-	homeDir         string
-	pinnedPubKey    ed25519.PublicKey
-	pinnedPubKeyB64 string
-	onProgress      func(ProgressEvent)
-	onDrain         func(ctx context.Context) error
-	httpClient      *http.Client
+	mu                sync.Mutex
+	homeDir           string
+	pinnedPubKey      ed25519.PublicKey
+	pinnedPubKeyB64   string
+	onProgress        func(ProgressEvent)
+	onDrain           func(ctx context.Context) error
+	onUpdateAvailable func(PackStatus)
+	httpClient        *http.Client
+	baseURL           string
+	nowFn             func() time.Time
+	cooldownDuration  time.Duration
+	idleRetryDuration time.Duration
+	startupDelay      time.Duration
 
 	state        persistedUpdaterState
 	lastRawBytes map[string][]byte // keyed by pack_version:pack_serial for signature verification
 	lastSigs     map[string]string // keyed by pack_version:pack_serial for verified manifest signatures
 	uploadMu     sync.Mutex
+	upgrading    atomic.Bool
+
+	policyCh   chan struct{}
+	loopMu     sync.Mutex
+	loopCancel context.CancelFunc
+	loopWG     sync.WaitGroup
 }
 
 // NewManager creates an updater Manager rooted at homeDir ($MEWHUB_HOME).
@@ -58,22 +93,34 @@ func NewManager(
 	onDrain func(ctx context.Context) error,
 ) *Manager {
 	if channel == "" {
-		channel = "stable"
+		channel = config.DefaultUpdateChannel
 	}
 	m := &Manager{
-		homeDir:         homeDir,
-		pinnedPubKeyB64: strings.TrimSpace(pinnedPubKeyB64),
-		onProgress:      onProgress,
-		onDrain:         onDrain,
-		httpClient:      &http.Client{Timeout: 10 * time.Minute},
-		lastRawBytes:    make(map[string][]byte),
-		lastSigs:        make(map[string]string),
+		homeDir:           homeDir,
+		pinnedPubKeyB64:   strings.TrimSpace(pinnedPubKeyB64),
+		onProgress:        onProgress,
+		onDrain:           onDrain,
+		httpClient:        &http.Client{Timeout: 10 * time.Minute},
+		nowFn:             time.Now,
+		cooldownDuration:  checkCooldownDuration,
+		idleRetryDuration: autoApplyIdlePollPeriod,
+		startupDelay:      startupCheckDelay,
+		lastRawBytes:      make(map[string][]byte),
+		lastSigs:          make(map[string]string),
+		policyCh:          make(chan struct{}, 1),
 		state: persistedUpdaterState{
-			CurrentVersion:  currentVer,
-			CodexVersion:    codexVer,
-			Channel:         channel,
-			ProtocolVersion: defaultProtocolVer,
-			State:           "confirmed",
+			CurrentVersion:    currentVer,
+			CodexVersion:      codexVer,
+			Channel:           channel,
+			ProtocolVersion:   defaultProtocolVer,
+			State:             "confirmed",
+			PolicyInitialized: true,
+			Policy: UpdatePolicy{
+				AutoCheckEnabled:   config.DefaultAutoUpdateCheck,
+				AutoApplyEnabled:   config.DefaultAutoUpdateApply,
+				CheckIntervalHours: config.DefaultAutoUpdateIntervalHours,
+				Channel:            channel,
+			},
 		},
 	}
 
@@ -111,13 +158,126 @@ func NewManager(
 	if m.state.ProtocolVersion == 0 {
 		m.state.ProtocolVersion = defaultProtocolVer
 	}
+	if !m.state.PolicyInitialized {
+		m.state.Policy = UpdatePolicy{
+			AutoCheckEnabled:   config.DefaultAutoUpdateCheck,
+			AutoApplyEnabled:   config.DefaultAutoUpdateApply,
+			CheckIntervalHours: config.DefaultAutoUpdateIntervalHours,
+			Channel:            m.state.Channel,
+		}
+		m.state.PolicyInitialized = true
+	} else {
+		m.state.Policy.CheckIntervalHours = config.ClampUpdateIntervalHours(m.state.Policy.CheckIntervalHours)
+		if m.state.Policy.Channel == "" {
+			m.state.Policy.Channel = m.state.Channel
+		}
+	}
+	m.hydrateCachedManifestLocked()
 	return m
+}
+
+// SetOnUpdateAvailable registers a callback invoked outside Manager's mutex
+// whenever a fresh check discovers an available update newer than CurrentVersion.
+func (m *Manager) SetOnUpdateAvailable(cb func(PackStatus)) {
+	m.mu.Lock()
+	m.onUpdateAvailable = cb
+	m.mu.Unlock()
+}
+
+// SetBaseURLForTest overrides the release base URL (for example an httptest.Server URL).
+func (m *Manager) SetBaseURLForTest(baseURL string) {
+	m.mu.Lock()
+	m.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	m.mu.Unlock()
+}
+
+// SetTimingForTest overrides cooldown, idle auto-apply poll, and startup delay durations.
+func (m *Manager) SetTimingForTest(cooldown, idleRetry, startupDelay time.Duration) {
+	m.mu.Lock()
+	if cooldown >= 0 {
+		m.cooldownDuration = cooldown
+	}
+	if idleRetry > 0 {
+		m.idleRetryDuration = idleRetry
+	}
+	if startupDelay >= 0 {
+		m.startupDelay = startupDelay
+	}
+	m.mu.Unlock()
+}
+
+// SetNowForTest overrides the clock function used for cooldown, backoff, and scheduling.
+func (m *Manager) SetNowForTest(fn func() time.Time) {
+	m.mu.Lock()
+	if fn != nil {
+		m.nowFn = fn
+	} else {
+		m.nowFn = time.Now
+	}
+	m.mu.Unlock()
+}
+
+// SetHTTPClientForTest overrides the HTTP client used for manifest and artifact requests.
+func (m *Manager) SetHTTPClientForTest(client *http.Client) {
+	m.mu.Lock()
+	if client != nil {
+		m.httpClient = client
+	}
+	m.mu.Unlock()
+}
+
+// IsUpgrading reports whether an upgrade apply is currently running.
+func (m *Manager) IsUpgrading() bool {
+	return m.upgrading.Load()
+}
+
+// Policy returns the active normalized UpdatePolicy.
+func (m *Manager) Policy() UpdatePolicy {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.Policy
+}
+
+// SetPolicy updates and persists the UpdatePolicy, recalculates next_check_at,
+// and signals any running auto-updater loop to reset its timer immediately.
+func (m *Manager) SetPolicy(p UpdatePolicy) UpdatePolicy {
+	p.CheckIntervalHours = config.ClampUpdateIntervalHours(p.CheckIntervalHours)
+	p.Channel = strings.ToLower(strings.TrimSpace(p.Channel))
+	if p.Channel == "" {
+		p.Channel = config.DefaultUpdateChannel
+	}
+	p.MirrorPrefix = strings.TrimSpace(p.MirrorPrefix)
+
+	m.mu.Lock()
+	now := m.now()
+	m.state.Policy = p
+	m.state.PolicyInitialized = true
+	m.state.Channel = p.Channel
+	if !p.AutoCheckEnabled {
+		m.state.NextCheckAt = 0
+	} else {
+		delay := m.computeNextCheckDelayLocked(now)
+		m.state.NextCheckAt = now.Add(delay).UnixMilli()
+	}
+	m.state.UpdatedAt = now.UnixMilli()
+	_ = m.saveStateLocked()
+	m.mu.Unlock()
+
+	select {
+	case m.policyCh <- struct{}{}:
+	default:
+	}
+	return p
 }
 
 // Status returns a point-in-time snapshot of the WorkPack updater status.
 func (m *Manager) Status() PackStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.statusLocked()
+}
+
+func (m *Manager) statusLocked() PackStatus {
 	return PackStatus{
 		CurrentVersion:   m.state.CurrentVersion,
 		PreviousVersion:  m.state.PreviousVersion,
@@ -128,41 +288,202 @@ func (m *Manager) Status() PackStatus {
 		State:            m.state.State,
 		Tentative:        m.state.Tentative,
 		AvailableVersion: m.state.AvailableVersion,
+		UpdateAvailable:  isUpdateAvailable(m.state.AvailableVersion, m.state.CurrentVersion),
+		MinAppVersion:    m.state.MinAppVersion,
+		LastCheckAt:      m.state.LastCheckAt,
+		NextCheckAt:      m.state.NextCheckAt,
+		ETag:             m.state.ETag,
+		RateLimitedUntil: m.state.RateLimitedUntil,
+		LastCheckStatus:  m.state.LastCheckStatus,
 		LastError:        m.state.LastError,
+		Policy:           m.state.Policy,
 	}
 }
 
-// CheckUpdate fetches workpack-manifest.json (optionally via mirrorPrefix),
-// verifies Ed25519 signature (when pinnedPubKey is configured), checks
-// expiration, anti-downgrade pack_serial, and bad-versions.json blacklist.
+// CheckUpdate performs a forced manifest check against the latest release channel
+// (preserving legacy behavior for CLI callers).
 func (m *Manager) CheckUpdate(ctx context.Context, mirrorPrefix string) (*PackManifest, error) {
-	manifestURL := applyMirrorPrefix(defaultManifestURL, mirrorPrefix)
+	return m.CheckUpdateWithOptions(ctx, mirrorPrefix, true)
+}
+
+// CheckUpdateWithOptions fetches workpack-manifest.json using CDN-first URLs,
+// conditional ETag headers, 5-minute cooldown protection, and GitHub rate-limit backoff.
+func (m *Manager) CheckUpdateWithOptions(ctx context.Context, mirrorPrefix string, force bool) (*PackManifest, error) {
+	return m.checkManifest(ctx, "", mirrorPrefix, force)
+}
+
+// CheckUpdateForVersion fetches and verifies the manifest for a specific release tag.
+func (m *Manager) CheckUpdateForVersion(ctx context.Context, targetVersion, mirrorPrefix string) (*PackManifest, error) {
+	if _, err := normalizeTargetVersion(targetVersion); err != nil {
+		return nil, err
+	}
+	return m.checkManifest(ctx, targetVersion, mirrorPrefix, true)
+}
+
+func (m *Manager) checkManifest(ctx context.Context, targetVersion, mirrorPrefix string, force bool) (*PackManifest, error) {
+	isLatest := strings.TrimSpace(targetVersion) == ""
+	manifestURL, err := m.manifestURLForTarget(targetVersion, mirrorPrefix)
+	if err != nil {
+		return nil, err
+	}
+
+	m.mu.Lock()
+	now := m.now()
+	nowMs := now.UnixMilli()
+	ua := m.userAgentLocked()
+	client := m.httpClient
+	cooldown := m.cooldownDuration
+
+	// 1. Honor active upstream rate-limit backoff before any outbound request.
+	if m.state.RateLimitedUntil > nowMs {
+		untilStr := time.UnixMilli(m.state.RateLimitedUntil).UTC().Format(time.RFC3339)
+		m.state.LastCheckStatus = "rate_limited"
+		if isLatest {
+			if cached, ok := m.unmarshalCachedManifestLocked(); ok {
+				m.hydrateManifestMapLocked(&cached, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+				m.syncAvailableFromManifestLocked(&cached)
+				_ = m.saveStateLocked()
+				m.mu.Unlock()
+				return &cached, nil
+			}
+		} else if cached, ok := m.unmarshalCachedManifestLocked(); ok {
+			if CompareSemver(cached.PackVersion, targetVersion) == 0 {
+				m.hydrateManifestMapLocked(&cached, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+				_ = m.saveStateLocked()
+				m.mu.Unlock()
+				return &cached, nil
+			}
+		}
+		err = fmt.Errorf("%w: backing off until %s", ErrRateLimited, untilStr)
+		m.state.LastError = err.Error()
+		_ = m.saveStateLocked()
+		m.mu.Unlock()
+		return nil, err
+	}
+
+	// 2. Enforce check cooldown unless forced or mirror changed.
+	sameMirror := mirrorPrefix == m.state.CachedMirrorPrefix
+	if isLatest && !force && sameMirror && cooldown > 0 && m.state.LastCheckAt > 0 {
+		if now.Sub(time.UnixMilli(m.state.LastCheckAt)) < cooldown {
+			if cached, ok := m.unmarshalCachedManifestLocked(); ok {
+				m.hydrateManifestMapLocked(&cached, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+				m.syncAvailableFromManifestLocked(&cached)
+				m.state.LastCheckStatus = "cached"
+				m.state.LastError = ""
+				_ = m.saveStateLocked()
+				m.mu.Unlock()
+				if verr := m.validateManifestPolicy(&cached); verr != nil {
+					m.setLastError(verr.Error())
+					return nil, verr
+				}
+				return &cached, nil
+			}
+		}
+	}
+
+	cachedETag := ""
+	if isLatest && sameMirror && len(m.state.CachedManifestJSON) > 0 {
+		cachedETag = strings.TrimSpace(m.state.ETag)
+	}
+	m.mu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("updater: build manifest request: %w", err)
 	}
-	resp, err := m.httpClient.Do(req)
+	req.Header.Set("User-Agent", ua)
+	if cachedETag != "" {
+		req.Header.Set("If-None-Match", cachedETag)
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
-		m.setLastError(err.Error())
+		m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 		return nil, fmt.Errorf("updater: fetch manifest: %w", err)
 	}
 	defer resp.Body.Close()
+
+	// 3. Handle 304 Not Modified by returning cached manifest and refreshing check metadata.
+	if resp.StatusCode == http.StatusNotModified && isLatest {
+		lowQuotaUntil := parseLowQuotaReset(resp, now, rateLimitJitter())
+		m.mu.Lock()
+		cached, ok := m.unmarshalCachedManifestLocked()
+		if !ok {
+			m.state.LastCheckAt = nowMs
+			m.state.LastCheckStatus = "error"
+			m.state.LastError = "received HTTP 304 without cached manifest"
+			_ = m.saveStateLocked()
+			m.mu.Unlock()
+			return nil, errors.New("updater: received HTTP 304 without cached manifest")
+		}
+		m.hydrateManifestMapLocked(&cached, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+		m.state.LastCheckAt = nowMs
+		m.state.LastCheckStatus = "not_modified"
+		m.state.LastError = ""
+		if newETag := strings.TrimSpace(resp.Header.Get("ETag")); newETag != "" {
+			m.state.ETag = newETag
+		}
+		if lowQuotaUntil > 0 && lowQuotaUntil > m.state.RateLimitedUntil {
+			m.state.RateLimitedUntil = lowQuotaUntil
+		} else if m.state.RateLimitedUntil <= nowMs {
+			m.state.RateLimitedUntil = 0
+		}
+		m.syncAvailableFromManifestLocked(&cached)
+		_ = m.saveStateLocked()
+		m.mu.Unlock()
+
+		if verr := m.validateManifestPolicy(&cached); verr != nil {
+			m.setLastError(verr.Error())
+			return nil, verr
+		}
+		return &cached, nil
+	}
+
+	// 4. Detect 429 / 403 rate limiting and apply backoff + jitter.
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+		snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if until, limited := parseRateLimitBackoff(resp, string(snippetBytes), now); limited {
+			untilWithJitter := until.Add(rateLimitJitter())
+			msg := fmt.Sprintf("HTTP %d rate limited; backing off until %s", resp.StatusCode, untilWithJitter.UTC().Format(time.RFC3339))
+			m.mu.Lock()
+			m.state.RateLimitedUntil = untilWithJitter.UnixMilli()
+			m.state.LastCheckStatus = "rate_limited"
+			m.state.LastError = msg
+			if isLatest {
+				m.state.LastCheckAt = nowMs
+				if cached, ok := m.unmarshalCachedManifestLocked(); ok {
+					m.hydrateManifestMapLocked(&cached, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+					m.syncAvailableFromManifestLocked(&cached)
+					_ = m.saveStateLocked()
+					m.mu.Unlock()
+					return &cached, nil
+				}
+			}
+			_ = m.saveStateLocked()
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: %s", ErrRateLimited, msg)
+		}
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("updater: manifest HTTP %d", resp.StatusCode)
-		m.setLastError(err.Error())
+		m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 		return nil, err
 	}
+
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
-		m.setLastError(err.Error())
+		m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 		return nil, fmt.Errorf("updater: read manifest: %w", err)
 	}
 
 	var manifest PackManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
-		m.setLastError(err.Error())
+		m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 		return nil, fmt.Errorf("updater: parse manifest: %w", err)
 	}
+
+	lowQuotaUntil := parseLowQuotaReset(resp, now, rateLimitJitter())
 
 	var verifiedSig string
 	if len(m.pinnedPubKey) == ed25519.PublicKeySize {
@@ -171,51 +492,236 @@ func (m *Manager) CheckUpdate(ctx context.Context, mirrorPrefix string) (*PackMa
 		if err != nil {
 			return nil, err
 		}
-		sigResp, err := m.httpClient.Do(sigReq)
+		sigReq.Header.Set("User-Agent", ua)
+		sigResp, err := client.Do(sigReq)
 		if err != nil {
-			m.setLastError(err.Error())
+			m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 			return nil, fmt.Errorf("updater: fetch manifest signature: %w", err)
 		}
 		sigRaw, readErr := io.ReadAll(io.LimitReader(sigResp.Body, 4096))
 		_ = sigResp.Body.Close()
+		if sigResp.StatusCode == http.StatusTooManyRequests || sigResp.StatusCode == http.StatusForbidden {
+			if until, limited := parseRateLimitBackoff(sigResp, string(sigRaw), now); limited {
+				untilWithJitter := until.Add(rateLimitJitter())
+				msg := fmt.Sprintf("HTTP %d rate limited fetching signature; backing off until %s", sigResp.StatusCode, untilWithJitter.UTC().Format(time.RFC3339))
+				m.mu.Lock()
+				m.state.RateLimitedUntil = untilWithJitter.UnixMilli()
+				m.state.LastCheckStatus = "rate_limited"
+				m.state.LastError = msg
+				if isLatest {
+					m.state.LastCheckAt = nowMs
+				}
+				_ = m.saveStateLocked()
+				m.mu.Unlock()
+				return nil, fmt.Errorf("%w: %s", ErrRateLimited, msg)
+			}
+		}
 		if readErr != nil || sigResp.StatusCode != http.StatusOK {
 			err = fmt.Errorf("updater: missing required manifest signature (HTTP %d)", sigResp.StatusCode)
-			m.setLastError(err.Error())
+			m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 			return nil, err
 		}
 		verifiedSig = strings.TrimSpace(string(sigRaw))
 		if err := m.verifySignature(raw, verifiedSig); err != nil {
-			m.setLastError(err.Error())
+			m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 			return nil, err
 		}
 	}
 
 	if err := m.validateManifestPolicy(&manifest); err != nil {
-		m.setLastError(err.Error())
+		m.recordCheckFailure(nowMs, isLatest, "error", err.Error())
 		return nil, err
 	}
 
+	etag := strings.TrimSpace(resp.Header.Get("ETag"))
 	m.mu.Lock()
-	cacheKey := manifestCacheKey(manifest.PackVersion, manifest.PackSerial)
-	m.lastRawBytes[cacheKey] = raw
-	if verifiedSig != "" {
-		m.lastSigs[cacheKey] = verifiedSig
+	m.hydrateManifestMapLocked(&manifest, raw, verifiedSig)
+	if lowQuotaUntil > 0 && lowQuotaUntil > m.state.RateLimitedUntil {
+		m.state.RateLimitedUntil = lowQuotaUntil
+	} else if m.state.RateLimitedUntil <= nowMs {
+		m.state.RateLimitedUntil = 0
 	}
-	if manifest.PackVersion != "" && manifest.PackVersion != m.state.CurrentVersion {
-		m.state.AvailableVersion = manifest.PackVersion
-	} else {
-		m.state.AvailableVersion = ""
+	var statusSnap PackStatus
+	var notifyCB func(PackStatus)
+	if isLatest {
+		m.state.CachedManifestJSON = append([]byte(nil), raw...)
+		m.state.CachedManifestSig = verifiedSig
+		m.state.CachedMirrorPrefix = mirrorPrefix
+		m.state.ETag = etag
+		m.state.LastCheckAt = nowMs
+		m.state.LastCheckStatus = "ok"
+		m.state.LastError = ""
+		m.syncAvailableFromManifestLocked(&manifest)
+		statusSnap = m.statusLocked()
+		notifyCB = m.onUpdateAvailable
 	}
-	m.state.LastError = ""
 	_ = m.saveStateLocked()
 	m.mu.Unlock()
 
+	if isLatest && statusSnap.UpdateAvailable && notifyCB != nil {
+		notifyCB(statusSnap)
+	}
 	return &manifest, nil
+}
+
+// StartAutoUpdater starts the background update check and optional auto-apply loop.
+// It stops cleanly when ctx is canceled or Close is called.
+func (m *Manager) StartAutoUpdater(ctx context.Context, isBusy func() bool) {
+	m.loopMu.Lock()
+	if m.loopCancel != nil {
+		m.loopMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	m.loopCancel = cancel
+	m.loopWG.Add(1)
+	m.loopMu.Unlock()
+
+	go m.autoUpdateLoop(loopCtx, isBusy)
+}
+
+// Close stops the background auto-updater goroutine and waits for it to exit.
+func (m *Manager) Close() {
+	m.loopMu.Lock()
+	cancel := m.loopCancel
+	m.loopCancel = nil
+	m.loopMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.loopWG.Wait()
+}
+
+func (m *Manager) autoUpdateLoop(ctx context.Context, isBusy func() bool) {
+	defer m.loopWG.Done()
+
+	var pendingManifest *PackManifest
+	deferringApply := false
+
+	for {
+		m.mu.Lock()
+		policy := m.state.Policy
+		now := m.now()
+		var delay time.Duration
+		shouldWait := policy.AutoCheckEnabled || (deferringApply && policy.AutoApplyEnabled && pendingManifest != nil)
+		if !shouldWait {
+			m.state.NextCheckAt = 0
+			_ = m.saveStateLocked()
+		} else if deferringApply && policy.AutoApplyEnabled && pendingManifest != nil {
+			delay = m.idleRetryDuration
+			if delay <= 0 {
+				delay = autoApplyIdlePollPeriod
+			}
+		} else {
+			delay = m.computeNextCheckDelayLocked(now)
+			m.state.NextCheckAt = now.Add(delay).UnixMilli()
+			_ = m.saveStateLocked()
+		}
+		m.mu.Unlock()
+
+		if !shouldWait {
+			select {
+			case <-ctx.Done():
+				return
+			case <-m.policyCh:
+				continue
+			}
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			stopAndDrainTimer(timer)
+			return
+		case <-m.policyCh:
+			stopAndDrainTimer(timer)
+			continue
+		case <-timer.C:
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		policy = m.Policy()
+		if deferringApply {
+			if !policy.AutoApplyEnabled || pendingManifest == nil {
+				deferringApply = false
+				pendingManifest = nil
+				continue
+			}
+			if isBusy != nil && isBusy() {
+				continue
+			}
+			if err := m.ApplyFromManifest(ctx, *pendingManifest, "", policy.MirrorPrefix); err != nil {
+				if errors.Is(err, ErrUpgradeInProgress) {
+					continue
+				}
+			}
+			deferringApply = false
+			pendingManifest = nil
+			continue
+		}
+
+		if !policy.AutoCheckEnabled {
+			continue
+		}
+
+		manifest, err := m.CheckUpdateWithOptions(ctx, policy.MirrorPrefix, false)
+		if err != nil || manifest == nil {
+			continue
+		}
+		st := m.Status()
+		if !st.UpdateAvailable || !policy.AutoApplyEnabled {
+			continue
+		}
+		if isBusy != nil && isBusy() {
+			cp := *manifest
+			pendingManifest = &cp
+			deferringApply = true
+			continue
+		}
+		if err := m.ApplyFromManifest(ctx, *manifest, "", policy.MirrorPrefix); errors.Is(err, ErrUpgradeInProgress) {
+			cp := *manifest
+			pendingManifest = &cp
+			deferringApply = true
+		}
+	}
+}
+
+func (m *Manager) computeNextCheckDelayLocked(now time.Time) time.Duration {
+	interval := time.Duration(config.ClampUpdateIntervalHours(m.state.Policy.CheckIntervalHours)) * time.Hour
+	var delay time.Duration
+	if m.state.LastCheckAt <= 0 {
+		delay = m.startupDelay
+	} else {
+		elapsed := now.Sub(time.UnixMilli(m.state.LastCheckAt))
+		if elapsed >= interval {
+			delay = m.startupDelay
+		} else {
+			delay = (interval - elapsed) + computeScheduleJitter(interval)
+		}
+	}
+	if m.state.RateLimitedUntil > now.UnixMilli() {
+		rlWait := time.UnixMilli(m.state.RateLimitedUntil).Sub(now)
+		if rlWait > delay {
+			delay = rlWait
+		}
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	return delay
 }
 
 // ApplyFromManifest validates manifest & signature, downloads the current
 // platform's tarball into staging, and applies it atomically.
 func (m *Manager) ApplyFromManifest(ctx context.Context, manifest PackManifest, sigB64 string, mirrorPrefix string) error {
+	if !m.upgrading.CompareAndSwap(false, true) {
+		return ErrUpgradeInProgress
+	}
+	defer m.upgrading.Store(false)
+
 	if err := m.validateManifestSignatureIfPinned(&manifest, sigB64); err != nil {
 		m.failProgress(manifest.PackVersion, err)
 		return err
@@ -265,7 +771,13 @@ func (m *Manager) ApplyFromManifest(ctx context.Context, manifest PackManifest, 
 		m.failProgress(manifest.PackVersion, err)
 		return err
 	}
-	resp, err := m.httpClient.Do(req)
+	m.mu.Lock()
+	ua := m.userAgentLocked()
+	client := m.httpClient
+	m.mu.Unlock()
+	req.Header.Set("User-Agent", ua)
+
+	resp, err := client.Do(req)
 	if err != nil {
 		m.failProgress(manifest.PackVersion, err)
 		return fmt.Errorf("updater: download tarball: %w", err)
@@ -334,13 +846,27 @@ func (m *Manager) ApplyFromManifest(ctx context.Context, manifest PackManifest, 
 	}
 	defer os.Remove(stagingPath)
 
-	return m.ApplyFromTarball(ctx, stagingPath, art.SHA256, &manifest, sigB64)
+	return m.applyFromTarballUnchecked(ctx, stagingPath, art.SHA256, &manifest, sigB64)
 }
 
 // ApplyFromTarball verifies SHA-256 and optional manifest policy/signature,
 // extracts the release into $MEWHUB_HOME/releases/<ver>, drains active work,
 // and atomically flips the current/previous symlinks into TENTATIVE trial mode.
 func (m *Manager) ApplyFromTarball(
+	ctx context.Context,
+	tarballPath string,
+	expectedSHA256 string,
+	manifest *PackManifest,
+	sigB64 string,
+) error {
+	if !m.upgrading.CompareAndSwap(false, true) {
+		return ErrUpgradeInProgress
+	}
+	defer m.upgrading.Store(false)
+	return m.applyFromTarballUnchecked(ctx, tarballPath, expectedSHA256, manifest, sigB64)
+}
+
+func (m *Manager) applyFromTarballUnchecked(
 	ctx context.Context,
 	tarballPath string,
 	expectedSHA256 string,
@@ -493,6 +1019,11 @@ func (m *Manager) ApplyFromTarball(
 	m.state.TentativeCrashes = 0
 	m.state.State = "tentative"
 	m.state.AvailableVersion = ""
+	if manifest != nil {
+		m.state.MinAppVersion = manifest.Compat.MinAppVersion
+	} else {
+		m.state.MinAppVersion = ""
+	}
 	m.state.LastError = ""
 	m.state.UpdatedAt = time.Now().UnixMilli()
 	_ = m.saveStateLocked()
@@ -622,7 +1153,11 @@ func (m *Manager) HandleChunkUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := m.ApplyFromTarball(r.Context(), partPath, expectedSHA, manifest, sigB64); err != nil {
-		writeUpdaterJSON(w, http.StatusBadRequest, map[string]any{
+		status := http.StatusBadRequest
+		if errors.Is(err, ErrUpgradeInProgress) {
+			status = http.StatusConflict
+		}
+		writeUpdaterJSON(w, status, map[string]any{
 			"error":          err.Error(),
 			"upload_id":      uploadID,
 			"received_bytes": received,
@@ -1179,4 +1714,247 @@ func writeUpdaterJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
+}
+
+func (m *Manager) userAgentLocked() string {
+	ver := strings.TrimSpace(m.state.CurrentVersion)
+	if ver == "" {
+		ver = "dev"
+	}
+	return "mewhubd/" + ver
+}
+
+func isUpdateAvailable(available, current string) bool {
+	if strings.TrimSpace(available) == "" {
+		return false
+	}
+	return CompareSemver(available, current) > 0
+}
+
+func (m *Manager) hydrateCachedManifestLocked() {
+	if len(m.state.CachedManifestJSON) == 0 {
+		return
+	}
+	var manifest PackManifest
+	if err := json.Unmarshal(m.state.CachedManifestJSON, &manifest); err != nil {
+		return
+	}
+	m.hydrateManifestMapLocked(&manifest, m.state.CachedManifestJSON, m.state.CachedManifestSig)
+	m.syncAvailableFromManifestLocked(&manifest)
+}
+
+func (m *Manager) unmarshalCachedManifestLocked() (PackManifest, bool) {
+	if len(m.state.CachedManifestJSON) == 0 {
+		return PackManifest{}, false
+	}
+	var manifest PackManifest
+	if err := json.Unmarshal(m.state.CachedManifestJSON, &manifest); err != nil {
+		return PackManifest{}, false
+	}
+	return manifest, true
+}
+
+func (m *Manager) hydrateManifestMapLocked(manifest *PackManifest, raw []byte, sig string) {
+	if manifest == nil {
+		return
+	}
+	cacheKey := manifestCacheKey(manifest.PackVersion, manifest.PackSerial)
+	if len(raw) > 0 {
+		m.lastRawBytes[cacheKey] = append([]byte(nil), raw...)
+	}
+	if strings.TrimSpace(sig) != "" {
+		m.lastSigs[cacheKey] = strings.TrimSpace(sig)
+	}
+}
+
+func (m *Manager) syncAvailableFromManifestLocked(manifest *PackManifest) {
+	if manifest == nil {
+		return
+	}
+	m.state.MinAppVersion = manifest.Compat.MinAppVersion
+	if isUpdateAvailable(manifest.PackVersion, m.state.CurrentVersion) {
+		m.state.AvailableVersion = manifest.PackVersion
+	} else {
+		m.state.AvailableVersion = ""
+	}
+}
+
+func (m *Manager) recordCheckFailure(nowMs int64, isLatest bool, status, msg string) {
+	m.mu.Lock()
+	if isLatest {
+		m.state.LastCheckAt = nowMs
+		m.state.LastCheckStatus = status
+	}
+	m.state.LastError = msg
+	m.state.UpdatedAt = nowMs
+	_ = m.saveStateLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) manifestURLForTarget(targetVersion, mirrorPrefix string) (string, error) {
+	m.mu.Lock()
+	base := m.baseURL
+	m.mu.Unlock()
+
+	var rawURL string
+	if strings.TrimSpace(targetVersion) == "" {
+		if base != "" {
+			rawURL = strings.TrimRight(base, "/") + "/releases/latest/download/workpack-manifest.json"
+		} else {
+			rawURL = defaultManifestURL
+		}
+		return applyMirrorPrefix(rawURL, mirrorPrefix), nil
+	}
+
+	norm, err := normalizeTargetVersion(targetVersion)
+	if err != nil {
+		return "", err
+	}
+	if base != "" {
+		rawURL = strings.TrimRight(base, "/") + "/releases/download/v" + norm + "/workpack-manifest.json"
+	} else {
+		rawURL = defaultReleaseBaseURL + "/releases/download/v" + norm + "/workpack-manifest.json"
+	}
+	return applyMirrorPrefix(rawURL, mirrorPrefix), nil
+}
+
+func normalizeTargetVersion(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("%w: empty version", ErrInvalidTargetVersion)
+	}
+	if s[0] == 'v' || s[0] == 'V' {
+		s = s[1:]
+	}
+	if s == "" || len(s) > 64 {
+		return "", fmt.Errorf("%w: %q", ErrInvalidTargetVersion, raw)
+	}
+	if s[0] == '.' || s[0] == '-' || strings.Contains(s, "..") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidTargetVersion, raw)
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= '0' && c <= '9') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return "", fmt.Errorf("%w: %q", ErrInvalidTargetVersion, raw)
+		}
+	}
+	return s, nil
+}
+
+func parseRateLimitBackoff(resp *http.Response, bodySnippet string, now time.Time) (time.Time, bool) {
+	limited := resp.StatusCode == http.StatusTooManyRequests
+	if !limited && resp.StatusCode == http.StatusForbidden {
+		rem := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
+		ra := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		lowerBody := strings.ToLower(bodySnippet)
+		if rem == "0" || ra != "" ||
+			strings.Contains(lowerBody, "rate limit") ||
+			strings.Contains(lowerBody, "abuse detection") {
+			limited = true
+		}
+	}
+	if !limited {
+		return time.Time{}, false
+	}
+
+	var headerReset time.Time
+	if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+		if secs, err := strconv.ParseInt(ra, 10, 64); err == nil && secs > 0 {
+			headerReset = now.Add(time.Duration(secs) * time.Second)
+		} else if t, err := http.ParseTime(ra); err == nil && t.After(headerReset) {
+			headerReset = t
+		}
+	}
+	if rlr := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")); rlr != "" {
+		if unixSec, err := strconv.ParseInt(rlr, 10, 64); err == nil {
+			t := time.Unix(unixSec, 0)
+			if t.After(headerReset) {
+				headerReset = t
+			}
+		}
+	}
+
+	minUntil := now.Add(rateLimitMinBackoff)
+	if headerReset.Before(minUntil) {
+		return minUntil, true
+	}
+	return headerReset, true
+}
+
+func parseLowQuotaReset(resp *http.Response, now time.Time, jitter time.Duration) int64 {
+	remStr := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
+	if remStr == "" {
+		return 0
+	}
+	rem, err := strconv.ParseInt(remStr, 10, 64)
+	if err != nil || rem > lowQuotaThreshold {
+		return 0
+	}
+	resetStr := strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset"))
+	if resetStr == "" {
+		return 0
+	}
+	unixSec, err := strconv.ParseInt(resetStr, 10, 64)
+	if err != nil {
+		return 0
+	}
+	resetTime := time.Unix(unixSec, 0)
+	if !resetTime.After(now) {
+		return 0
+	}
+	return resetTime.Add(jitter).UnixMilli()
+}
+
+func rateLimitJitter() time.Duration {
+	span := rateLimitJitterMaxSec - rateLimitJitterMinSec + 1
+	return time.Duration(rateLimitJitterMinSec+int(cryptoRandInt64(int64(span)))) * time.Second
+}
+
+func computeScheduleJitter(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	// 5%-15% of interval, with max capped at 30m and min scaled proportionally
+	// (10m when capped) so large fleets do not synchronize at the cap.
+	maxJ := (interval * 15) / 100
+	if maxJ > maxScheduleJitter {
+		maxJ = maxScheduleJitter
+	}
+	minJ := maxJ / 3
+	if maxJ <= minJ {
+		return minJ
+	}
+	diff := int64(maxJ - minJ)
+	return minJ + time.Duration(cryptoRandInt64(diff+1))
+}
+
+func cryptoRandInt64(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(b[:]) % uint64(n))
+}
+
+func stopAndDrainTimer(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
 }

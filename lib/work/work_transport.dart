@@ -662,9 +662,9 @@ class WorkTransportClient {
     return WorkWorkspaceInfo.fromJson(wsMap);
   }
 
-  Future<void> deleteWorkspace(String workspaceId) async {
+  Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false}) async {
     final wid = Uri.encodeComponent(workspaceId);
-    await _requestJson('DELETE', '/api/v1/workspaces/$wid');
+    await _requestJson('DELETE', '/api/v1/workspaces/$wid', query: deleteFiles ? const {'delete_files': '1'} : null);
   }
 
   Future<List<WorkFileEntry>> listFiles(String workspaceId, {String path = '', int depth = 2}) async {
@@ -882,11 +882,9 @@ class WorkTransportClient {
   }
 
   Future<List<WorkSkillInfo>> listSkills({String? workspaceId}) async {
-    final data = await _requestJson(
-      'GET',
-      '/api/v1/skills',
-      query: {if (workspaceId != null && workspaceId.trim().isNotEmpty) 'workspace_id': workspaceId.trim()},
-    );
+    final trimmed = workspaceId?.trim() ?? '';
+    final sendWorkspace = trimmed.isNotEmpty && trimmed != '_none' && trimmed != '.';
+    final data = await _requestJson('GET', '/api/v1/skills', query: {if (sendWorkspace) 'workspace_id': trimmed});
     if (data is List) return mapList(data, WorkSkillInfo.fromJson);
     return mapList(asMap(data)['skills'], WorkSkillInfo.fromJson);
   }
@@ -928,6 +926,31 @@ class WorkTransportClient {
     await _requestJson('DELETE', '/api/v1/skills/$encoded');
   }
 
+  Future<WorkCheckpoint> createCheckpoint(String workspaceId, {String label = ''}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final sanitized = label
+        .trim()
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]+'), '-')
+        .replaceAll(RegExp(r'\.{2,}'), '.')
+        .replaceAll(RegExp(r'^-+|-+$'), '');
+    final turnId = sanitized.length > 64 ? sanitized.substring(0, 64) : sanitized;
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$wid/git/checkpoint',
+      body: {if (turnId.isNotEmpty) 'turn_id': turnId},
+    );
+    final map = asMap(data);
+    final id = asStr(map['checkpoint_id'] ?? map['checkpointId'] ?? map['turn_id'] ?? map['turnId']);
+    final ref = asStr(map['git_ref'] ?? map['gitRef'] ?? map['ref_name'] ?? map['tree_oid']);
+    return WorkCheckpoint(
+      checkpointId: id,
+      turnId: asStrOrNull(map['turn_id'] ?? map['turnId']),
+      gitRef: ref,
+      summary: label.trim().isNotEmpty ? label.trim() : asStr(map['summary']),
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
   Future<void> rollbackCheckpoint(String workspaceId, String checkpointId) async {
     final wid = Uri.encodeComponent(workspaceId);
     await _requestJson(
@@ -946,6 +969,156 @@ class WorkTransportClient {
     );
   }
 
+  Future<WorkNodeMetrics> fetchNodeMetrics() async {
+    final data = await _requestJson('GET', '/api/v1/node/metrics');
+    return WorkNodeMetrics.fromJson(asMap(data));
+  }
+
+  Future<WorkStorageOverview> fetchStorageOverview() async {
+    final data = await _requestJson('GET', '/api/v1/storage/overview');
+    return WorkStorageOverview.fromJson(asMap(data));
+  }
+
+  Future<List<WorkScratchFile>> listScratchFiles() async {
+    final data = await _requestJson('GET', '/api/v1/storage/scratch');
+    if (data is List) return mapList(data, WorkScratchFile.fromJson);
+    return mapList(asMap(data)['files'], WorkScratchFile.fromJson);
+  }
+
+  Future<WorkFileContent> readScratchFile(String relPath) async {
+    final data = await _requestJson('GET', '/api/v1/storage/scratch/file', query: {'path': relPath});
+    final map = asMap(data);
+    return WorkFileContent(
+      path: asStr(map['path'], relPath),
+      content: asStr(map['content']),
+      size: asInt(map['size_bytes'] ?? map['size']),
+      isBinary: asBool(map['is_binary'] ?? map['isBinary']),
+      truncated: asBool(map['truncated']),
+    );
+  }
+
+  Future<Map<String, dynamic>> deleteScratchFile(String relPath) async {
+    final data = await _requestJson('DELETE', '/api/v1/storage/scratch', query: {'path': relPath});
+    return asMap(data);
+  }
+
+  Future<Map<String, dynamic>> clearAllScratchFiles() async {
+    final data = await _requestJson('DELETE', '/api/v1/storage/scratch', query: const {'all': '1'});
+    return asMap(data);
+  }
+
+  Future<WorkCleanResult> cleanWorkspaceCache(String workspaceId, {List<String>? categories}) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/storage/workspaces/$wid/clean',
+      body: {if (categories != null && categories.isNotEmpty) 'categories': categories},
+    );
+    return WorkCleanResult.fromJson(asMap(data));
+  }
+
+  Future<WorkPruneResult> pruneNodeStorage({
+    bool blobs = false,
+    bool staging = false,
+    bool archivedSessions = false,
+    bool scratch = false,
+    bool vacuumDb = false,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/storage/prune',
+      body: {
+        'blobs': blobs,
+        'staging': staging,
+        'archived_sessions': archivedSessions,
+        'scratch': scratch,
+        'vacuum_db': vacuumDb,
+      },
+    );
+    return WorkPruneResult.fromJson(asMap(data));
+  }
+
+  Future<({int deletedCount, int freedEvents})> bulkDeleteSessions(
+    List<String> sessionIds, {
+    bool hardDelete = false,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/bulk-delete',
+      body: {'session_ids': sessionIds, 'hard_delete': hardDelete},
+    );
+    final map = asMap(data);
+    return (
+      deletedCount: asInt(map['deleted_count'] ?? map['deletedCount']),
+      freedEvents: asInt(map['freed_events'] ?? map['freedEvents']),
+    );
+  }
+
+  Future<Map<String, dynamic>> compactSession(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('POST', '/api/v1/sessions/$sid/compact', body: const <String, dynamic>{});
+    return asMap(data);
+  }
+
+  Future<Map<String, dynamic>> reviewSession(
+    String sessionId, {
+    String instructions = '',
+    String baseBranch = '',
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/review',
+      body: {
+        if (instructions.trim().isNotEmpty) 'instructions': instructions.trim(),
+        if (baseBranch.trim().isNotEmpty) 'base_branch': baseBranch.trim(),
+      },
+    );
+    return asMap(data);
+  }
+
+  Future<({WorkUpdatePolicy policy, WorkPackStatus status})> fetchUpdatePolicy() async {
+    final map = asMap(await _requestJson('GET', '/api/v1/admin/update-policy'));
+    final statusMap = asMap(map['pack_status'] ?? map['status']);
+    final status = WorkPackStatus.fromJson(statusMap);
+    final policyMap = asMap(map['policy']);
+    final policy = policyMap.isNotEmpty
+        ? WorkUpdatePolicy.fromJson(policyMap)
+        : (status.policy ?? const WorkUpdatePolicy());
+    return (policy: policy, status: status.policy != null ? status : status.copyWith(policy: policy));
+  }
+
+  Future<({WorkUpdatePolicy policy, WorkPackStatus status})> saveUpdatePolicy(WorkUpdatePolicy policy) async {
+    final map = asMap(await _requestJson('PUT', '/api/v1/admin/update-policy', body: policy.toJson()));
+    final statusMap = asMap(map['pack_status'] ?? map['status']);
+    final status = WorkPackStatus.fromJson(statusMap);
+    final policyMap = asMap(map['policy']);
+    final resolvedPolicy = policyMap.isNotEmpty ? WorkUpdatePolicy.fromJson(policyMap) : (status.policy ?? policy);
+    return (policy: resolvedPolicy, status: status.policy != null ? status : status.copyWith(policy: resolvedPolicy));
+  }
+
+  Future<WorkPackStatus> checkNodeUpdate({bool force = false, String? mirrorPrefix}) async {
+    final trimmedMirror = mirrorPrefix?.trim() ?? '';
+    try {
+      final data = await _requestJson(
+        'POST',
+        '/api/v1/admin/upgrade/check',
+        body: {'force': force, if (trimmedMirror.isNotEmpty) 'mirror': trimmedMirror},
+      );
+      final map = asMap(data);
+      final statusMap = map['pack_status'] is Map ? asMap(map['pack_status']) : map;
+      return WorkPackStatus.fromJson(statusMap);
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      final fallback = await _requestJson(
+        'GET',
+        '/api/v1/admin/pack/status',
+        query: {'check': '1', if (trimmedMirror.isNotEmpty) 'mirror': trimmedMirror},
+      );
+      return WorkPackStatus.fromJson(asMap(fallback));
+    }
+  }
+
   Future<WorkPackStatus> checkWorkPackUpdate({String? mirrorPrefix}) async {
     final data = await _requestJson(
       'GET',
@@ -955,16 +1128,26 @@ class WorkTransportClient {
     return WorkPackStatus.fromJson(asMap(data));
   }
 
-  Future<void> triggerRemoteUpgrade({String? channel, String? mirrorPrefix, bool force = false}) async {
-    await _requestJson(
+  Future<WorkPackStatus?> triggerRemoteUpgrade({
+    String? channel,
+    String? mirrorPrefix,
+    bool force = false,
+    String? targetVersion,
+  }) async {
+    final data = await _requestJson(
       'POST',
       '/api/v1/admin/upgrade',
       body: {
         if (channel != null && channel.isNotEmpty) 'channel': channel,
         if (mirrorPrefix != null && mirrorPrefix.trim().isNotEmpty) 'mirror': mirrorPrefix.trim(),
         'force': force,
+        if (targetVersion != null && targetVersion.trim().isNotEmpty) 'target_version': targetVersion.trim(),
       },
     );
+    final map = asMap(data);
+    final statusMap = asMap(map['pack_status']);
+    if (statusMap.isEmpty) return null;
+    return WorkPackStatus.fromJson(statusMap);
   }
 
   /// Uploads a WorkPack `.tar.gz` bundle in resumable chunks for air-gapped

@@ -77,12 +77,15 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 		writeError(w, http.StatusBadRequest, "cannot delete reserved scratch workspace")
 		return
 	}
+	deleteFiles := r.URL.Query().Get("delete_files") == "1"
 
 	s.cfgMu.Lock()
 	idx := -1
+	var targetPath string
 	for i, ws := range s.cfg.Workspaces {
 		if ws.ID == wid {
 			idx = i
+			targetPath = ws.Path
 			break
 		}
 	}
@@ -91,13 +94,33 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 		writeError(w, http.StatusNotFound, "workspace not found")
 		return
 	}
+	if deleteFiles && !isSafeToDeleteWorkspaceDir(targetPath, s.paths) {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusBadRequest, "refusing to delete unsafe or protected workspace path")
+		return
+	}
 	s.cfg.Workspaces = append(s.cfg.Workspaces[:idx], s.cfg.Workspaces[idx+1:]...)
 	if s.cfgPath != "" {
 		_ = config.Save(s.cfgPath, s.cfg)
 	}
 	s.cfgMu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "workspace_id": wid})
+	filesDeleted := false
+	if deleteFiles {
+		if fi, err := os.Lstat(targetPath); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+			if rmErr := os.RemoveAll(targetPath); rmErr != nil {
+				writeError(w, http.StatusInternalServerError, fmt.Sprintf("failed to delete workspace directory: %v", rmErr))
+				return
+			}
+			filesDeleted = true
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":       true,
+		"workspace_id":  wid,
+		"files_deleted": filesDeleted,
+	})
 }
 
 func (s *Server) handleWorkspaceGitStage(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -398,7 +421,7 @@ func (s *Server) handleWorkspaceGitHubPR(w http.ResponseWriter, r *http.Request,
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
 	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("User-Agent", "mewhubd/2.1.0")
+	httpReq.Header.Set("User-Agent", "mewhubd/"+s.packVersion)
 
 	resp, err := client.Do(httpReq)
 	if err != nil {

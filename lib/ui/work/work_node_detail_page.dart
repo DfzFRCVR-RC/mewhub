@@ -5,9 +5,11 @@ import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../../ai/provider_config.dart';
 import '../../core/i18n.dart';
+import '../../core/release_update.dart';
 import '../../core/util.dart';
 import '../../data/settings.dart';
 import '../../state/settings_store.dart';
@@ -17,6 +19,7 @@ import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
+import 'work_node_metrics_card.dart';
 import 'work_ssh_deploy_sheet.dart';
 
 /// Detailed configuration, E2EE sync controls, WorkPack live/offline updates,
@@ -37,6 +40,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   final TextEditingController _webhookUrlCtrl = TextEditingController();
   final TextEditingController _webhookTokenCtrl = TextEditingController();
   final TextEditingController _webhookChatIdCtrl = TextEditingController();
+  final TextEditingController _policyMirrorCtrl = TextEditingController();
 
   bool _hydrated = false;
   bool _obscureWebhookToken = true;
@@ -50,15 +54,109 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   bool _wiping = false;
   String? _lastSyncSummary;
 
+  WorkUpdatePolicy _updatePolicy = const WorkUpdatePolicy();
+  bool _policyLoading = false;
+  bool _policySaving = false;
+  bool _policyUnsupported = false;
+  Timer? _cooldownTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_loadUpdatePolicy());
+    });
+  }
+
   @override
   void dispose() {
+    _cooldownTimer?.cancel();
     _workspaceCtrl.dispose();
     _turnBudgetCtrl.dispose();
     _dailyBudgetCtrl.dispose();
     _webhookUrlCtrl.dispose();
     _webhookTokenCtrl.dispose();
     _webhookChatIdCtrl.dispose();
+    _policyMirrorCtrl.dispose();
     super.dispose();
+  }
+
+  void _ensureCooldownTicker(int rateLimitedUntilMs) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (rateLimitedUntilMs > now) {
+      _cooldownTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!mounted) {
+          _cooldownTimer?.cancel();
+          _cooldownTimer = null;
+          return;
+        }
+        final status = maybeReadWorkState(context)?.packStatusFor(widget.nodeId);
+        if (status == null || status.rateLimitedUntilMs <= DateTime.now().millisecondsSinceEpoch) {
+          _cooldownTimer?.cancel();
+          _cooldownTimer = null;
+        }
+        setState(() {});
+      });
+    } else {
+      _cooldownTimer?.cancel();
+      _cooldownTimer = null;
+    }
+  }
+
+  Future<void> _loadUpdatePolicy() async {
+    final work = maybeReadWorkState(context);
+    if (work == null || _policyLoading) return;
+    final cached = work.packStatusFor(widget.nodeId)?.policy;
+    if (cached != null) {
+      setState(() {
+        _updatePolicy = cached;
+        _policyMirrorCtrl.text = cached.mirrorPrefix;
+      });
+    }
+    setState(() {
+      _policyLoading = true;
+      _policyUnsupported = false;
+    });
+    try {
+      final res = await work.fetchUpdatePolicy(widget.nodeId);
+      if (!mounted) return;
+      setState(() {
+        _updatePolicy = res.policy;
+        _policyMirrorCtrl.text = res.policy.mirrorPrefix;
+        _policyUnsupported = false;
+      });
+      _ensureCooldownTicker(res.status.rateLimitedUntilMs);
+    } catch (e) {
+      if (!mounted) return;
+      if ('$e'.contains('404')) {
+        setState(() => _policyUnsupported = true);
+      }
+    } finally {
+      if (mounted) setState(() => _policyLoading = false);
+    }
+  }
+
+  Future<void> _saveUpdatePolicy(WorkAppState work, WorkUpdatePolicy next, {bool notify = false}) async {
+    if (_policySaving) return;
+    setState(() {
+      _updatePolicy = next;
+      _policySaving = true;
+    });
+    try {
+      final res = await work.saveUpdatePolicy(widget.nodeId, next);
+      if (!mounted) return;
+      setState(() {
+        _updatePolicy = res.policy;
+        _policyMirrorCtrl.text = res.policy.mirrorPrefix;
+        _policyUnsupported = false;
+      });
+      _ensureCooldownTicker(res.status.rateLimitedUntilMs);
+      if (notify) toast(context, t('自动更新策略已保存', 'Auto-update policy saved'));
+    } catch (e) {
+      if (mounted) toast(context, t('保存更新策略失败：$e', 'Failed to save policy: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _policySaving = false);
+    }
   }
 
   WorkNode? _findNode(WorkAppState? work) {
@@ -429,8 +527,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     if (_checkingUpdate) return;
     setState(() => _checkingUpdate = true);
     try {
-      final status = await work.checkNodePackUpdate(node.id);
+      final status = await work.checkNodeUpdate(node.id, force: true);
       if (!mounted) return;
+      _ensureCooldownTicker(status.rateLimitedUntilMs);
       if (status.hasUpdate) {
         toast(context, t('发现新版本拓展包：${status.availableVersion}', 'Update available: ${status.availableVersion}'));
       } else {
@@ -1000,7 +1099,21 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _selectClientProxy(work, node, settings),
               ),
+              ListTile(
+                key: const ValueKey('node-detail-storage-tile'),
+                leading: IconBadge(Icons.storage_rounded, color: mew.success),
+                title: Text(t('存储与缓存管理（工作区 / 无项目缓存 / 会话）', 'Storage & cache manager')),
+                subtitle: Text(t('查看项目占用、清理 scratch 缓存与批量管理会话', 'Inspect workspaces, scratch files & sessions')),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).pushNamed('/settings/storage'),
+              ),
             ],
+          ),
+
+          // Live Remote Node Telemetry Card
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+            child: WorkNodeMetricsCard(nodeId: node.id),
           ),
 
           // Section 2: Synced Config & Secrets
@@ -1108,295 +1221,497 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
           ),
 
           // Section 3: WorkPack & Live / Offline Updates
-          SettingsGroup(
-            index: 2,
-            title: t('拓展包与实时更新', 'WorkPack & live updates'),
-            trailing: availPackVer != null
-                ? MewPillBadge(
-                    label: t('可更新 $availPackVer', 'Update $availPackVer'),
-                    color: mew.warning,
-                    dot: true,
-                    compact: true,
-                  )
-                : null,
-            children: [
-              ListTile(
-                leading: const IconBadge(Icons.inventory_2_outlined),
-                title: Text(t('远端 WorkPack 版本', 'Remote WorkPack version')),
-                subtitle: Text('WorkPack: $currentPackVer · Codex CLI: $currentCodexVer'),
-              ),
-              if (updateProgress != null && updateProgress.stage != 'idle')
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _updateStageLabel(updateProgress),
-                              style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                          ),
-                          Text(
-                            '${(updateProgress.progress * 100).round()}%',
-                            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      ClipRRect(
-                        borderRadius: MewRadius.rPill,
-                        child: LinearProgressIndicator(
-                          value: updateProgress.progress > 0 ? updateProgress.progress : null,
-                          minHeight: 6,
-                        ),
-                      ),
-                      if (updateProgress.message.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(
-                          updateProgress.message,
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                      if (updateProgress.error.isNotEmpty) ...[
-                        const SizedBox(height: 4),
-                        Text(updateProgress.error, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
-                      ],
-                    ],
-                  ),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    OutlinedButton.icon(
-                      key: const ValueKey('node-detail-check-update-btn'),
-                      onPressed: _checkingUpdate ? null : () => _checkPackUpdate(work, node),
-                      icon: _checkingUpdate
-                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.manage_search_rounded, size: 17),
-                      label: Text(t('检查更新', 'Check update')),
-                    ),
-                    FilledButton.tonalIcon(
-                      key: const ValueKey('node-detail-remote-upgrade-btn'),
-                      onPressed: _upgrading ? null : () => _triggerRemoteUpgrade(work, node),
-                      icon: _upgrading
-                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.system_update_alt_rounded, size: 17),
-                      label: Text(t('一键远程热更', 'Remote hot-upgrade')),
-                    ),
-                    OutlinedButton.icon(
-                      key: const ValueKey('node-detail-offline-upload-btn'),
-                      onPressed: _uploadingPack ? null : () => _uploadOfflineWorkPack(work, node),
-                      icon: _uploadingPack
-                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.upload_file_rounded, size: 17),
-                      label: Text(t('手机离线推送 .tar.gz', 'Upload .tar.gz offline')),
-                    ),
-                    OutlinedButton.icon(
-                      key: const ValueKey('node-detail-rollback-btn'),
-                      onPressed: _rollingBack ? null : () => _rollbackPack(work, node),
-                      icon: _rollingBack
-                          ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                          : const Icon(Icons.history_rounded, size: 17),
-                      label: Text(t('回滚上一版', 'Roll back')),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
+          Builder(
+            builder: (context) {
+              final assessment = work.versionStatusFor(node.id);
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              final rateLimitedMs = packStatus?.rateLimitedUntilMs ?? 0;
+              final isRateLimited = rateLimitedMs > nowMs;
+              final effectivePolicy = _updatePolicy;
+              const intervalOptions = <int>[6, 12, 24, 72, 168];
+              final selectedInterval = intervalOptions.contains(effectivePolicy.checkIntervalHours)
+                  ? effectivePolicy.checkIntervalHours
+                  : 24;
+              final selectedChannel = effectivePolicy.channel == 'beta' ? 'beta' : 'stable';
 
-          // Section 4: Codex Built-in Policy, Tiers & Budget Caps
-          SettingsGroup(
-            index: 3,
-            title: t('Codex 内置策略与档位', 'Codex policy, tiers & budget'),
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: Focus(
-                  onFocusChange: (focused) {
-                    if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
-                  },
-                  child: TextField(
-                    key: const ValueKey('node-detail-workspace-field'),
-                    controller: _workspaceCtrl,
-                    autocorrect: false,
-                    decoration: InputDecoration(
-                      labelText: t('默认工作目录', 'Default working directory'),
-                      hintText: '/srv/workspace',
-                      prefixIcon: const Icon(Icons.folder_open_rounded),
-                    ),
-                    onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
-                  ),
-                ),
-              ),
-              ListTile(
-                key: const ValueKey('node-detail-model-tile'),
-                leading: const IconBadge(Icons.auto_awesome_outlined),
-                title: Text(t('节点默认模型', 'Default model')),
-                subtitle: Text(
-                  node.defaultModelRef.isEmpty
-                      ? t('跟随全局默认或任务指定', 'Inherit global / per-session')
-                      : node.defaultModelRef,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => _pickDefaultModel(work, node, settings),
-              ),
-              ListTile(
-                leading: const IconBadge(Icons.psychology_outlined),
-                title: Text(t('默认思考强度', 'Default reasoning effort')),
-                subtitle: Text(t('该节点新会话默认强度', 'Default for new sessions on this node')),
-                trailing: MewDropdownButton<WorkReasoningEffort>(
-                  key: const ValueKey('node-detail-reasoning-dropdown'),
-                  compact: true,
-                  title: t('默认思考强度', 'Default reasoning effort'),
-                  value: node.defaultReasoningEffort,
-                  options: [
-                    for (final effort in WorkReasoningEffort.values)
-                      MewDropdownOption<WorkReasoningEffort>(
-                        value: effort,
-                        label: I18n.isZh ? effort.labelZh : effort.labelEn,
-                        icon: Icons.bolt_outlined,
+              return SettingsGroup(
+                index: 2,
+                title: t('拓展包与实时更新', 'WorkPack & live updates'),
+                trailing: availPackVer != null
+                    ? MewPillBadge(
+                        label: t('可更新 $availPackVer', 'Update $availPackVer'),
+                        color: mew.warning,
+                        dot: true,
+                        compact: true,
+                      )
+                    : null,
+                children: [
+                  if (assessment.hasMismatch)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                      child: _VersionMismatchBanner(
+                        assessment: assessment,
+                        upgrading: _upgrading,
+                        onUpgrade: assessment.canUpgradeServer ? () => _triggerRemoteUpgrade(work, node) : null,
+                        onOpenRelease: assessment.kind == WorkVersionMismatchKind.clientOutdatedForServer
+                            ? () => unawaited(
+                                launchUrl(Uri.parse(latestReleaseWebUrl), mode: LaunchMode.externalApplication),
+                              )
+                            : null,
                       ),
-                  ],
-                  onChanged: (effort) => unawaited(_saveNode(work, node.copyWith(defaultReasoningEffort: effort))),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      t('默认协作档位', 'Default execution tier'),
-                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
                     ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<WorkExecutionTier>(
-                        key: const ValueKey('node-detail-tier-segment'),
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(
-                            value: WorkExecutionTier.standard,
-                            label: Text(t('Standard', 'Standard'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ListTile(
+                    leading: const IconBadge(Icons.inventory_2_outlined),
+                    title: Text(t('远端 WorkPack 版本', 'Remote WorkPack version')),
+                    subtitle: Text('WorkPack: $currentPackVer · Codex CLI: $currentCodexVer'),
+                  ),
+                  if (updateProgress != null && updateProgress.stage != 'idle')
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  _updateStageLabel(updateProgress),
+                                  style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              Text(
+                                '${(updateProgress.progress * 100).round()}%',
+                                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ],
                           ),
-                          ButtonSegment(
-                            value: WorkExecutionTier.ultra,
-                            label: Text(
-                              t('✦ Ultra 多智能体', '✦ Ultra Multi-Agent'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                          const SizedBox(height: 6),
+                          ClipRRect(
+                            borderRadius: MewRadius.rPill,
+                            child: LinearProgressIndicator(
+                              value: updateProgress.progress > 0 ? updateProgress.progress : null,
+                              minHeight: 6,
                             ),
                           ),
+                          if (updateProgress.message.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              updateProgress.message,
+                              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                          if (updateProgress.error.isNotEmpty) ...[
+                            const SizedBox(height: 4),
+                            Text(updateProgress.error, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
+                          ],
                         ],
-                        selected: {node.defaultExecutionTier},
-                        onSelectionChanged: (sel) =>
-                            unawaited(_saveNode(work, node.copyWith(defaultExecutionTier: sel.first))),
                       ),
                     ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      t('默认审批策略', 'Default approval policy'),
-                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 8),
-                    _NodeApprovalPolicyGrid(
-                      key: const ValueKey('node-detail-policy-segment'),
-                      selected: node.defaultApprovalPolicy,
-                      onSelected: (policy) => unawaited(_saveNode(work, node.copyWith(defaultApprovalPolicy: policy))),
-                    ),
-                    if (node.defaultApprovalPolicy == WorkApprovalPolicy.fullBypass) ...[
-                      const SizedBox(height: 8),
-                      Container(
-                        key: const ValueKey('node-detail-fullbypass-warning'),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                        decoration: BoxDecoration(
-                          color: mew.warning.withValues(alpha: 0.14),
-                          borderRadius: MewRadius.rSm,
-                          border: Border.all(color: mew.warning.withValues(alpha: 0.45)),
+                  if (_policyUnsupported)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                      child: Text(
+                        t(
+                          '当前远端节点暂不支持自动更新策略接口，升级至新版 WorkPack 后可开启定时检查与空闲自动热更。',
+                          'This node does not expose the auto-update policy API yet. Upgrade WorkPack to enable scheduled checks.',
                         ),
-                        child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Icon(Icons.warning_amber_rounded, size: 17, color: mew.warning),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                t(
-                                  '安全警告：完全放行下所有 L0–L3 操作都将自动执行且不再弹窗确认，请确保该云电脑已做好隔离备份。',
-                                  'Warning: Full Bypass executes all L0–L3 actions automatically without prompting. Use only on isolated servers.',
+                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    )
+                  else ...[
+                    SwitchListTile(
+                      key: const ValueKey('node-policy-auto-check-switch'),
+                      secondary: const IconBadge(Icons.schedule_rounded),
+                      title: Text(t('定时自动检查 GitHub 更新', 'Auto-check GitHub updates')),
+                      subtitle: Text(t('通过 ETag 304 保护避免触发 API 限流', 'Uses ETag 304 conditional requests')),
+                      value: effectivePolicy.autoCheckEnabled,
+                      onChanged: _policySaving
+                          ? null
+                          : (enabled) => unawaited(
+                              _saveUpdatePolicy(
+                                work,
+                                effectivePolicy.copyWith(
+                                  autoCheckEnabled: enabled,
+                                  autoApplyEnabled: enabled ? effectivePolicy.autoApplyEnabled : false,
                                 ),
-                                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurface, height: 1.38),
                               ),
                             ),
+                    ),
+                    SwitchListTile(
+                      key: const ValueKey('node-policy-auto-apply-switch'),
+                      secondary: const IconBadge(Icons.auto_mode_rounded),
+                      title: Text(t('空闲时自动应用热更', 'Auto-apply update when idle')),
+                      subtitle: Text(t('仅在活跃任务数为 0 时自动切换并重启', 'Waits until 0 active tasks before switching')),
+                      value: effectivePolicy.autoCheckEnabled && effectivePolicy.autoApplyEnabled,
+                      onChanged: (_policySaving || !effectivePolicy.autoCheckEnabled)
+                          ? null
+                          : (enabled) =>
+                                unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(autoApplyEnabled: enabled))),
+                    ),
+                    ListTile(
+                      leading: const IconBadge(Icons.timer_outlined),
+                      title: Text(t('检查周期', 'Check interval')),
+                      trailing: MewDropdownButton<int>(
+                        key: const ValueKey('node-policy-interval-dropdown'),
+                        compact: true,
+                        title: null,
+                        value: selectedInterval,
+                        enabled: !_policySaving,
+                        options: [
+                          MewDropdownOption<int>(value: 6, label: t('6 小时', '6 hours')),
+                          MewDropdownOption<int>(value: 12, label: t('12 小时', '12 hours')),
+                          MewDropdownOption<int>(value: 24, label: t('24 小时（推荐）', '24 hours (Rec.)')),
+                          MewDropdownOption<int>(value: 72, label: t('72 小时（3 天）', '72 hours (3 days)')),
+                          MewDropdownOption<int>(value: 168, label: t('168 小时（每周）', '168 hours (Weekly)')),
+                        ],
+                        onChanged: (hours) =>
+                            unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(checkIntervalHours: hours))),
+                      ),
+                    ),
+                    ListTile(
+                      leading: const IconBadge(Icons.alt_route_rounded),
+                      title: Text(t('更新通道', 'Update channel')),
+                      trailing: MewDropdownButton<String>(
+                        key: const ValueKey('node-policy-channel-dropdown'),
+                        compact: true,
+                        title: null,
+                        value: selectedChannel,
+                        enabled: !_policySaving,
+                        options: const [
+                          MewDropdownOption<String>(value: 'stable', label: 'stable'),
+                          MewDropdownOption<String>(value: 'beta', label: 'beta'),
+                        ],
+                        onChanged: (channel) =>
+                            unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(channel: channel))),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              key: const ValueKey('node-policy-mirror-field'),
+                              controller: _policyMirrorCtrl,
+                              autocorrect: false,
+                              keyboardType: TextInputType.url,
+                              decoration: InputDecoration(
+                                isDense: true,
+                                labelText: t('更新镜像前缀（可选）', 'Mirror prefix (optional)'),
+                                hintText: 'https://mirror.example.com/',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton.tonal(
+                            key: const ValueKey('node-policy-save-btn'),
+                            onPressed: _policySaving
+                                ? null
+                                : () => unawaited(
+                                    _saveUpdatePolicy(
+                                      work,
+                                      effectivePolicy.copyWith(mirrorPrefix: _policyMirrorCtrl.text.trim()),
+                                      notify: true,
+                                    ),
+                                  ),
+                            child: _policySaving
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(strokeWidth: 2),
+                                  )
+                                : Text(t('保存', 'Save')),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (packStatus != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            if (packStatus.lastCheckAtMs > 0)
+                              MewPillBadge(
+                                label: t(
+                                  '上次检查 ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.lastCheckAtMs))}',
+                                  'Checked ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.lastCheckAtMs))}',
+                                ),
+                                color: scheme.onSurfaceVariant,
+                                compact: true,
+                              ),
+                            if (packStatus.nextCheckAtMs > 0 && effectivePolicy.autoCheckEnabled)
+                              MewPillBadge(
+                                label: t(
+                                  '下次检查 ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.nextCheckAtMs))}',
+                                  'Next ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.nextCheckAtMs))}',
+                                ),
+                                color: scheme.primary,
+                                compact: true,
+                              ),
+                            if (packStatus.etag.isNotEmpty || packStatus.lastCheckStatus.toLowerCase().contains('304'))
+                              MewPillBadge(
+                                label: t('ETag 304 限流保护已启用', 'ETag 304 active'),
+                                icon: Icons.shield_outlined,
+                                color: mew.success,
+                                compact: true,
+                              ),
+                            if (isRateLimited)
+                              MewPillBadge(
+                                label: t(
+                                  '限流冷却 ${_formatCooldown(rateLimitedMs - nowMs)}',
+                                  'Cooldown ${_formatCooldown(rateLimitedMs - nowMs)}',
+                                ),
+                                icon: Icons.hourglass_bottom_rounded,
+                                color: mew.warning,
+                                compact: true,
+                              ),
                           ],
                         ),
                       ),
-                    ],
                   ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Focus(
-                        onFocusChange: (focused) {
-                          if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
-                        },
-                        child: TextField(
-                          key: const ValueKey('node-detail-turn-budget-field'),
-                          controller: _turnBudgetCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                          decoration: InputDecoration(
-                            isDense: true,
-                            labelText: t('单任务上限 (USD)', 'Per-turn cap (USD)'),
-                            prefixText: '\$ ',
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        OutlinedButton.icon(
+                          key: const ValueKey('node-detail-check-update-btn'),
+                          onPressed: _checkingUpdate ? null : () => _checkPackUpdate(work, node),
+                          icon: _checkingUpdate
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.manage_search_rounded, size: 17),
+                          label: Text(t('检查云端版本', 'Check cloud update')),
+                        ),
+                        FilledButton.tonalIcon(
+                          key: const ValueKey('node-detail-remote-upgrade-btn'),
+                          onPressed: _upgrading ? null : () => _triggerRemoteUpgrade(work, node),
+                          icon: _upgrading
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.system_update_alt_rounded, size: 17),
+                          label: Text(t('一键更新至云端最新版', 'Update to latest')),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('node-detail-offline-upload-btn'),
+                          onPressed: _uploadingPack ? null : () => _uploadOfflineWorkPack(work, node),
+                          icon: _uploadingPack
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.upload_file_rounded, size: 17),
+                          label: Text(t('离线推送 .tar.gz', 'Upload .tar.gz offline')),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('node-detail-rollback-btn'),
+                          onPressed: _rollingBack ? null : () => _rollbackPack(work, node),
+                          icon: _rollingBack
+                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.history_rounded, size: 17),
+                          label: Text(t('回滚上一版', 'Roll back')),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+
+          // Section 4: Codex Built-in Policy, Unified 6-Level Effort, Coding Engine & Budget Caps
+          Builder(
+            builder: (context) {
+              final effectiveEffort = WorkReasoningEffort.effective(
+                node.defaultReasoningEffort,
+                node.defaultExecutionTier,
+              );
+              return SettingsGroup(
+                index: 3,
+                title: t('Codex 内置策略与档位', 'Codex policy, levels & budget'),
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                    child: Focus(
+                      onFocusChange: (focused) {
+                        if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                      },
+                      child: TextField(
+                        key: const ValueKey('node-detail-workspace-field'),
+                        controller: _workspaceCtrl,
+                        autocorrect: false,
+                        decoration: InputDecoration(
+                          labelText: t('默认工作目录', 'Default working directory'),
+                          hintText: '/srv/workspace',
+                          prefixIcon: const Icon(Icons.folder_open_rounded),
+                        ),
+                        onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                      ),
+                    ),
+                  ),
+                  ListTile(
+                    key: const ValueKey('node-detail-model-tile'),
+                    leading: const IconBadge(Icons.auto_awesome_outlined),
+                    title: Text(t('节点默认模型', 'Default model')),
+                    subtitle: Text(
+                      node.defaultModelRef.isEmpty
+                          ? t('跟随全局默认或任务指定', 'Inherit global / per-session')
+                          : node.defaultModelRef,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => _pickDefaultModel(work, node, settings),
+                  ),
+                  ListTile(
+                    leading: IconBadge(
+                      effectiveEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                      color: effectiveEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                    ),
+                    title: Text(t('默认模式档位', 'Default level')),
+                    subtitle: Text(t(effectiveEffort.descZh, effectiveEffort.descEn)),
+                    trailing: MewDropdownButton<WorkReasoningEffort>(
+                      key: const ValueKey('node-detail-reasoning-dropdown'),
+                      compact: true,
+                      title: null,
+                      tint: effectiveEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                      value: effectiveEffort,
+                      options: [
+                        for (final effort in WorkReasoningEffort.values)
+                          MewDropdownOption<WorkReasoningEffort>(
+                            value: effort,
+                            label: effort.label,
+                            subtitle: t(effort.descZh, effort.descEn),
+                            accentColor: effort.isUltra ? const Color(0xFFB35F2C) : null,
+                            icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.bolt_outlined,
                           ),
-                          onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                      ],
+                      onChanged: (effort) => unawaited(
+                        _saveNode(
+                          work,
+                          node.copyWith(
+                            defaultReasoningEffort: effort,
+                            defaultExecutionTier: effort.impliedExecutionTier,
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Focus(
-                        onFocusChange: (focused) {
-                          if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
-                        },
-                        child: TextField(
-                          key: const ValueKey('node-detail-daily-budget-field'),
-                          controller: _dailyBudgetCtrl,
-                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                          decoration: InputDecoration(
-                            isDense: true,
-                            labelText: t('单日上限 (USD)', 'Daily cap (USD)'),
-                            prefixText: '\$ ',
-                          ),
-                          onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
-                        ),
+                  ),
+                  ListTile(
+                    key: const ValueKey('node-detail-coding-engines-tile'),
+                    leading: const IconBadge(Icons.memory_rounded),
+                    title: Text(t('内置编程引擎', 'Coding Engine')),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          for (final engine in kWorkBuiltInCodingEngines)
+                            MewPillBadge(
+                              label: engine.comingSoon
+                                  ? '${engine.shortName} · ${t('即将支持', 'Soon')}'
+                                  : engine.shortName,
+                              icon: engine.available ? Icons.check_circle_outline_rounded : Icons.schedule_rounded,
+                              color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
+                              compact: true,
+                            ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              ),
-            ],
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          t('默认审批策略', 'Default approval policy'),
+                          style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 8),
+                        _NodeApprovalPolicyGrid(
+                          key: const ValueKey('node-detail-policy-segment'),
+                          selected: node.defaultApprovalPolicy,
+                          onSelected: (policy) =>
+                              unawaited(_saveNode(work, node.copyWith(defaultApprovalPolicy: policy))),
+                        ),
+                        if (node.defaultApprovalPolicy == WorkApprovalPolicy.fullBypass) ...[
+                          const SizedBox(height: 8),
+                          Container(
+                            key: const ValueKey('node-detail-fullbypass-warning'),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: mew.warning.withValues(alpha: 0.14),
+                              borderRadius: MewRadius.rSm,
+                              border: Border.all(color: mew.warning.withValues(alpha: 0.45)),
+                            ),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(Icons.warning_amber_rounded, size: 17, color: mew.warning),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    t(
+                                      '安全警告：完全放行下所有 L0–L3 操作都将自动执行且不再弹窗确认，请确保该云电脑已做好隔离备份。',
+                                      'Warning: Full Bypass executes all L0–L3 actions automatically without prompting. Use only on isolated servers.',
+                                    ),
+                                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurface, height: 1.38),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 14),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Focus(
+                            onFocusChange: (focused) {
+                              if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                            },
+                            child: TextField(
+                              key: const ValueKey('node-detail-turn-budget-field'),
+                              controller: _turnBudgetCtrl,
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                labelText: t('单任务上限 (USD)', 'Per-turn cap (USD)'),
+                                prefixText: '\$ ',
+                              ),
+                              onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Focus(
+                            onFocusChange: (focused) {
+                              if (!focused) unawaited(_saveDefaultsAndBudgets(work, node));
+                            },
+                            child: TextField(
+                              key: const ValueKey('node-detail-daily-budget-field'),
+                              controller: _dailyBudgetCtrl,
+                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                labelText: t('单日上限 (USD)', 'Daily cap (USD)'),
+                                prefixText: '\$ ',
+                              ),
+                              onSubmitted: (_) => unawaited(_saveDefaultsAndBudgets(work, node)),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
 
           // Section 5: Background Notification Webhook Override
@@ -1765,4 +2080,116 @@ class _NodeApprovalPolicyGrid extends StatelessWidget {
       ],
     );
   }
+}
+
+class _VersionMismatchBanner extends StatelessWidget {
+  const _VersionMismatchBanner({required this.assessment, required this.upgrading, this.onUpgrade, this.onOpenRelease});
+
+  final WorkVersionAssessment assessment;
+  final bool upgrading;
+  final VoidCallback? onUpgrade;
+  final VoidCallback? onOpenRelease;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final isWarning = assessment.canUpgradeServer;
+    final accent = isWarning ? mew.warning : scheme.primary;
+    final dark = theme.brightness == Brightness.dark;
+
+    return Container(
+      key: const ValueKey('node-detail-version-mismatch-banner'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: dark ? 0.16 : 0.10),
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: accent.withValues(alpha: 0.42), width: 0.9),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(isWarning ? Icons.system_update_alt_rounded : Icons.info_outline_rounded, size: 18, color: accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t(assessment.summaryZh, assessment.summaryEn),
+                      style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: [
+                        MewPillBadge(
+                          label: t('客户端 ${assessment.clientVersion}', 'Client ${assessment.clientVersion}'),
+                          color: scheme.primary,
+                          compact: true,
+                        ),
+                        MewPillBadge(
+                          label: t(
+                            '服务端 ${assessment.serverVersion.isEmpty ? '—' : assessment.serverVersion}',
+                            'Server ${assessment.serverVersion.isEmpty ? '—' : assessment.serverVersion}',
+                          ),
+                          color: accent,
+                          compact: true,
+                        ),
+                        if (assessment.cloudVersion.isNotEmpty)
+                          MewPillBadge(
+                            label: t('云端 ${assessment.cloudVersion}', 'Cloud ${assessment.cloudVersion}'),
+                            color: mew.success,
+                            compact: true,
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (onUpgrade != null || onOpenRelease != null) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (onUpgrade != null)
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('node-mismatch-upgrade-btn'),
+                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: upgrading ? null : onUpgrade,
+                    icon: const Icon(Icons.upgrade_rounded, size: 16),
+                    label: Text(t('一键更新至云端最新版', 'Upgrade server')),
+                  ),
+                if (onOpenRelease != null)
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: onOpenRelease,
+                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                    label: Text(t('前往下载新版客户端', 'Download client update')),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+String _formatCooldown(int remainingMs) {
+  final totalSec = (remainingMs / 1000).ceil().clamp(0, 86400);
+  final hours = totalSec ~/ 3600;
+  final minutes = (totalSec % 3600) ~/ 60;
+  final seconds = totalSec % 60;
+  if (hours > 0) return '${hours}h ${minutes}m';
+  if (minutes > 0) return '${minutes}m ${seconds.toString().padLeft(2, '0')}s';
+  return '${seconds}s';
 }

@@ -1,0 +1,929 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mewhub/core/paths.dart';
+import 'package:mewhub/data/database.dart';
+import 'package:mewhub/data/settings.dart';
+import 'package:mewhub/state/settings_store.dart';
+import 'package:mewhub/work/work.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _DirectHttpOverrides extends HttpOverrides {}
+
+Future<void> _waitFor(bool Function() predicate, {Duration timeout = const Duration(seconds: 5)}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (DateTime.now().isBefore(deadline)) {
+    if (predicate()) return;
+    await Future<void>.delayed(const Duration(milliseconds: 15));
+  }
+  fail('Timed out waiting for condition');
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+
+  group('Metrics and storage models', () {
+    test('round-trips WorkNodeMetrics JSON cleanly', () {
+      final json = <String, dynamic>{
+        'ts_ms': 1735275600000,
+        'hostname': 'prod-node-1',
+        'os': 'linux',
+        'arch': 'amd64',
+        'kernel': '6.8.0-generic',
+        'uptime_sec': 86400,
+        'go_version': 'go1.24.0',
+        'pack_version': '2.2.0',
+        'codex_version': '0.45.0',
+        'active_sessions': 3,
+        'running_turns': 1,
+        'process_rss_bytes': 42000000,
+        'goroutines': 28,
+        'cpu': {
+          'usage_percent': 37.5,
+          'cores': 8,
+          'model': 'AMD EPYC 7B13',
+          'load_1': 1.2,
+          'load_5': 0.9,
+          'load_15': 0.7,
+        },
+        'memory': {
+          'total_bytes': 16000000000,
+          'used_bytes': 8000000000,
+          'available_bytes': 8000000000,
+          'free_bytes': 4000000000,
+          'used_percent': 50.0,
+          'swap_total_bytes': 2000000000,
+          'swap_used_bytes': 100000000,
+        },
+        'disk': {
+          'mount_path': '/',
+          'data_dir': '/var/lib/mewhub',
+          'total_bytes': 100000000000,
+          'used_bytes': 40000000000,
+          'free_bytes': 60000000000,
+          'used_percent': 40.0,
+          'data_dir_bytes': 500000000,
+        },
+        'history': [
+          {'ts_ms': 1735275595000, 'cpu_percent': 32.0, 'memory_percent': 49.5, 'disk_percent': 40.0},
+          {'ts_ms': 1735275600000, 'cpu_percent': 37.5, 'memory_percent': 50.0, 'disk_percent': 40.0},
+        ],
+      };
+
+      final metrics = WorkNodeMetrics.fromJson(json);
+      expect(metrics.hostname, 'prod-node-1');
+      expect(metrics.cpu.cores, 8);
+      expect(metrics.cpu.load1, 1.2);
+      expect(metrics.memory.usedPercent, 50.0);
+      expect(metrics.disk.dataDirBytes, 500000000);
+      expect(metrics.history, hasLength(2));
+      expect(WorkNodeMetrics.fromJson(metrics.toJson()).cpu.model, 'AMD EPYC 7B13');
+      expect(metrics.copyWith(goroutines: 42).goroutines, 42);
+    });
+
+    test('round-trips WorkStorageOverview, WorkCleanResult, and WorkPruneResult', () {
+      final overview = WorkStorageOverview.fromJson({
+        'data_dir_bytes': 1000,
+        'db_bytes': 400,
+        'blobs_bytes': 200,
+        'blobs_count': 2,
+        'runtimes_bytes': 100,
+        'releases_bytes': 150,
+        'staging_bytes': 50,
+        'scratch_dir': '/data/scratch',
+        'scratch_bytes': 100,
+        'scratch_file_count': 3,
+        'workspaces_total_bytes': 5000,
+        'disk_total_bytes': 100000,
+        'disk_free_bytes': 90000,
+        'workspaces': [
+          {
+            'id': 'ws_1',
+            'name': 'MewHub',
+            'path': '/srv/mewhub',
+            'exists': true,
+            'size_bytes': 5000,
+            'file_count': 120,
+            'cache_bytes': 3000,
+            'cache_dirs': ['node_modules', 'build'],
+            'is_git_repo': true,
+            'session_count': 4,
+            'last_modified_ms': 1700000000000,
+          },
+        ],
+        'scratch_files': [
+          {'name': 'notes.txt', 'rel_path': 'notes.txt', 'size_bytes': 42, 'is_dir': false, 'modified_ms': 1700},
+        ],
+        'sessions': [
+          {
+            'session_id': 's_1',
+            'title': 'Refactor',
+            'workspace_id': 'ws_1',
+            'workspace_name': 'MewHub',
+            'state': 'idle',
+            'archived': false,
+            'event_count': 18,
+            'approx_bytes': 4096,
+            'updated_at_ms': 1700000001000,
+          },
+        ],
+      });
+
+      expect(overview.workspaces.single.cacheDirs, ['node_modules', 'build']);
+      expect(overview.scratchFiles.single.relPath, 'notes.txt');
+      expect(overview.sessions.single.approxBytes, 4096);
+      expect(WorkStorageOverview.fromJson(overview.toJson()).scratchFileCount, 3);
+
+      final clean = WorkCleanResult.fromJson({
+        'freed_bytes': 2048,
+        'removed_paths': ['web/node_modules'],
+      });
+      expect(clean.freedBytes, 2048);
+      expect(clean.removedPaths, ['web/node_modules']);
+
+      final prune = WorkPruneResult.fromJson({
+        'freed_bytes': 8192,
+        'purged_sessions': 2,
+        'removed_blobs': 5,
+        'vacuumed': true,
+      });
+      expect(prune.purgedSessions, 2);
+      expect(prune.removedBlobs, 5);
+      expect(prune.vacuumed, isTrue);
+    });
+  });
+
+  group('Semver normalization, version status, and WorkUpdatePolicy', () {
+    test('compareWorkSemver normalizes v-prefix, +build, 3 vs 4 parts, and prerelease', () {
+      expect(compareWorkSemver('2.2.0', '2.2.0.0'), 0);
+      expect(compareWorkSemver('v2.2.0+build.12', 'V2.2.0.0+99'), 0);
+      expect(compareWorkSemver('2.2.0', '2.2.1'), lessThan(0));
+      expect(compareWorkSemver('2.2.1.0', '2.2.0'), greaterThan(0));
+      expect(compareWorkSemver('2.2.0-beta.1', '2.2.0'), lessThan(0));
+      expect(compareWorkSemver('2.2.0-beta.2', '2.2.0-beta.10'), lessThan(0));
+      expect(compareWorkSemver('2.2.0-alpha', '2.2.0-beta'), lessThan(0));
+      expect(compareWorkSemver('2.2.0-1', '2.2.0-alpha'), lessThan(0));
+      expect(compareWorkSemver('2.2.0', '2.2.0-rc.1'), greaterThan(0));
+    });
+
+    test('evaluateNodeVersionStatus covers every mismatch state', () {
+      final unknown = evaluateNodeVersionStatus(clientVersion: '2.2.0', serverVersion: '  ');
+      expect(unknown.kind, WorkVersionMismatchKind.unknown);
+      expect(unknown.hasMismatch, isFalse);
+      expect(unknown.canUpgradeServer, isFalse);
+
+      final upToDate = evaluateNodeVersionStatus(
+        clientVersion: '2.2.0',
+        serverVersion: '2.2.0.0',
+        cloudVersion: '2.2.0.0',
+      );
+      expect(upToDate.kind, WorkVersionMismatchKind.upToDate);
+      expect(upToDate.hasMismatch, isFalse);
+
+      final serverOld = evaluateNodeVersionStatus(clientVersion: '2.2.0', serverVersion: '2.1.0.0');
+      expect(serverOld.kind, WorkVersionMismatchKind.serverOutdatedForClient);
+      expect(serverOld.hasMismatch, isTrue);
+      expect(serverOld.canUpgradeServer, isTrue);
+
+      final cloudNew = evaluateNodeVersionStatus(
+        clientVersion: '2.2.0',
+        serverVersion: '2.2.0',
+        cloudVersion: '2.3.0.0',
+      );
+      expect(cloudNew.kind, WorkVersionMismatchKind.cloudUpdateAvailable);
+      expect(cloudNew.hasMismatch, isTrue);
+      expect(cloudNew.canUpgradeServer, isTrue);
+
+      final clientOldByServer = evaluateNodeVersionStatus(clientVersion: '2.1.0', serverVersion: '2.2.0');
+      expect(clientOldByServer.kind, WorkVersionMismatchKind.clientOutdatedForServer);
+      expect(clientOldByServer.hasMismatch, isTrue);
+      expect(clientOldByServer.canUpgradeServer, isFalse);
+
+      final clientOldByMin = evaluateNodeVersionStatus(
+        clientVersion: '2.0.0',
+        serverVersion: '2.0.0',
+        minAppVersion: '2.2.0',
+      );
+      expect(clientOldByMin.kind, WorkVersionMismatchKind.clientOutdatedForServer);
+      expect(clientOldByMin.summaryEn, contains('2.2.0'));
+      expect(clientOldByMin.summaryZh, contains('2.2.0'));
+    });
+
+    test('WorkUpdatePolicy clamps interval to [6, 720] and WorkPackStatus parses v2.2 fields', () {
+      expect(const WorkUpdatePolicy().checkIntervalHours, 24);
+      expect(const WorkUpdatePolicy(checkIntervalHours: 0).checkIntervalHours, 24);
+      expect(const WorkUpdatePolicy(checkIntervalHours: -5).checkIntervalHours, 24);
+      expect(const WorkUpdatePolicy(checkIntervalHours: 2).checkIntervalHours, 6);
+      expect(const WorkUpdatePolicy(checkIntervalHours: 1000).checkIntervalHours, 720);
+
+      final parsedPolicy = WorkUpdatePolicy.fromJson({
+        'auto_check_enabled': false,
+        'auto_apply_enabled': true,
+        'check_interval_hours': 3,
+        'channel': '',
+        'mirror_prefix': ' https://ghfast.top/ ',
+      });
+      expect(parsedPolicy.autoCheckEnabled, isFalse);
+      expect(parsedPolicy.autoApplyEnabled, isTrue);
+      expect(parsedPolicy.checkIntervalHours, 6);
+      expect(parsedPolicy.channel, 'stable');
+      expect(parsedPolicy.mirrorPrefix, 'https://ghfast.top/');
+
+      final sameVersion = WorkPackStatus.fromJson({'current_version': '2.2.0', 'available_version': '2.2.0.0'});
+      expect(sameVersion.updateAvailable, isFalse);
+      expect(sameVersion.hasUpdate, isFalse);
+
+      final status = WorkPackStatus.fromJson({
+        'current_version': '2.1.0',
+        'available_version': '2.2.0.0',
+        'update_available': true,
+        'min_app_version': '2.1.0',
+        'last_check_at': 1000,
+        'next_check_at': 2000,
+        'etag': '"abc"',
+        'rate_limited_until': 3000,
+        'last_check_status': 'not_modified',
+        'policy': parsedPolicy.toJson(),
+      });
+      expect(status.hasUpdate, isTrue);
+      expect(status.minAppVersion, '2.1.0');
+      expect(status.lastCheckAtMs, 1000);
+      expect(status.nextCheckAtMs, 2000);
+      expect(status.etag, '"abc"');
+      expect(status.rateLimitedUntilMs, 3000);
+      expect(status.lastCheckStatus, 'not_modified');
+      expect(status.policy?.autoApplyEnabled, isTrue);
+
+      final node = WorkNode(name: 'n', address: '127.0.0.1', packVersion: '2.2.0', availablePackVersion: '2.2.0.0');
+      expect(node.hasPackUpdate, isFalse);
+      expect(node.copyWith(availablePackVersion: '2.2.1.0').hasPackUpdate, isTrue);
+    });
+  });
+
+  group('Codex native slash commands registry', () {
+    test('excludes already-visualized controls from palette and search', () {
+      const excluded = {
+        'model',
+        'effort',
+        'reasoning',
+        'approvals',
+        'approval',
+        'permissions',
+        'sandbox',
+        'policy',
+        'ultra',
+        'tier',
+        'agents',
+        'skills',
+        'diff',
+      };
+
+      expect(kWorkNativeSlashCommands, hasLength(14));
+      for (final cmd in kWorkNativeSlashCommands) {
+        expect(excluded, isNot(contains(cmd.name)));
+        for (final alias in cmd.aliases) {
+          expect(excluded, isNot(contains(alias)));
+        }
+      }
+
+      for (final q in ['model', 'effort', 'approvals', 'skills', 'agents', 'diff']) {
+        final filtered = filterWorkSlashCommands(q);
+        expect(filtered.any((c) => c.name == q), isFalse);
+      }
+
+      expect(filterWorkSlashCommands('/cmp').first.id, WorkSlashCommandId.compact);
+      expect(filterWorkSlashCommands('rev').first.id, WorkSlashCommandId.review);
+      expect(filterWorkSlashCommands('监控').first.id, WorkSlashCommandId.metrics);
+    });
+
+    test('parseWorkSlashInput classifies native, visualCompat, and passthrough commands', () {
+      final effort = parseWorkSlashInput('/effort high');
+      expect(effort.kind, WorkSlashInvocationKind.visualCompat);
+      expect(effort.visualTarget, WorkVisualCompatTarget.reasoningEffort);
+      expect(effort.args, 'high');
+
+      final skills = parseWorkSlashInput('/skills');
+      expect(skills.kind, WorkSlashInvocationKind.visualCompat);
+      expect(skills.visualTarget, WorkVisualCompatTarget.skills);
+
+      final diff = parseWorkSlashInput('/diff src/main.dart');
+      expect(diff.kind, WorkSlashInvocationKind.visualCompat);
+      expect(diff.visualTarget, WorkVisualCompatTarget.diff);
+
+      final compact = parseWorkSlashInput('/compact');
+      expect(compact.kind, WorkSlashInvocationKind.nativeCommand);
+      expect(compact.command?.id, WorkSlashCommandId.compact);
+
+      final review = parseWorkSlashInput('/review focus on security');
+      expect(review.kind, WorkSlashInvocationKind.nativeCommand);
+      expect(review.command?.id, WorkSlashCommandId.review);
+      expect(review.args, 'focus on security');
+
+      final custom = parseWorkSlashInput('/my-custom-skill arg1 arg2');
+      expect(custom.kind, WorkSlashInvocationKind.skillOrPassthrough);
+      expect(custom.commandName, 'my-custom-skill');
+      expect(custom.args, 'arg1 arg2');
+    });
+  });
+
+  group('WorkTransportClient & WorkAppState v2.2 endpoints', () {
+    late Directory tempDir;
+    late SettingsStore store;
+    late AppDatabase db;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('mewhub_v22_core');
+      AppPaths.support = tempDir;
+      AppPaths.cache = tempDir;
+      FlutterSecureStorage.setMockInitialValues({});
+      store = await SettingsStore.load();
+      db = await AppDatabase.open(p.join(tempDir.path, 'mewhub.db'));
+    });
+
+    tearDown(() async {
+      await db.close();
+      store.dispose();
+      await store.flush();
+      await tempDir.delete(recursive: true);
+    });
+
+    test('dispatches v2.2 REST endpoints, handles fallback, and updates version status/events', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final requests = <String>[];
+        var return404ForUpgradeCheck = false;
+        WebSocket? serverWs;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          requests.add('${req.method} ${req.uri.path}${req.uri.hasQuery ? '?${req.uri.query}' : ''}');
+          if (req.uri.path == '/api/v1/ws') {
+            serverWs = await WebSocketTransformer.upgrade(req);
+            return;
+          }
+          final bodyText = await utf8.decoder.bind(req).join();
+          final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+          req.response.headers.contentType = ContentType.json;
+
+          switch ('${req.method} ${req.uri.path}') {
+            case 'GET /api/v1/node/capabilities':
+              req.response.write(
+                jsonEncode({
+                  'node_id': 'n1',
+                  'node_name': 'Node 1',
+                  'pack_version': '2.1.0',
+                  'protocol_version': 1,
+                  'pack_status': {
+                    'current_version': '2.1.0',
+                    'available_version': '2.2.0.0',
+                    'update_available': true,
+                    'min_app_version': '2.0.0',
+                  },
+                  'workspaces': const [],
+                }),
+              );
+            case 'GET /api/v1/node/metrics':
+              req.response.write(
+                jsonEncode({
+                  'hostname': 'lab-box',
+                  'cpu': {'usage_percent': 25.0, 'cores': 4},
+                  'memory': {'total_bytes': 1024, 'used_bytes': 512, 'used_percent': 50.0},
+                  'disk': {'total_bytes': 2048, 'used_bytes': 1024, 'used_percent': 50.0},
+                  'history': const [],
+                }),
+              );
+            case 'GET /api/v1/storage/overview':
+              req.response.write(jsonEncode({'db_bytes': 1234, 'scratch_file_count': 1}));
+            case 'GET /api/v1/storage/scratch':
+              req.response.write(
+                jsonEncode({
+                  'files': [
+                    {'name': 'a.log', 'rel_path': 'a.log', 'size_bytes': 10, 'is_dir': false, 'modified_ms': 1},
+                  ],
+                }),
+              );
+            case 'GET /api/v1/storage/scratch/file':
+              req.response.write(
+                jsonEncode({'path': req.uri.queryParameters['path'], 'content': 'hello', 'size_bytes': 5}),
+              );
+            case 'DELETE /api/v1/storage/scratch':
+              req.response.write(jsonEncode({'ok': true, 'freed_bytes': 10}));
+            case 'POST /api/v1/storage/workspaces/ws1/clean':
+              req.response.write(
+                jsonEncode({
+                  'freed_bytes': 999,
+                  'removed_paths': ['build'],
+                }),
+              );
+            case 'DELETE /api/v1/workspaces/ws1':
+              req.response.write(
+                jsonEncode({'deleted': true, 'files_deleted': req.uri.queryParameters['delete_files'] == '1'}),
+              );
+            case 'GET /api/v1/workspaces':
+              req.response.write(jsonEncode({'workspaces': const []}));
+            case 'GET /api/v1/skills':
+              req.response.write(jsonEncode({'skills': const []}));
+            case 'GET /api/v1/sessions':
+              req.response.write(jsonEncode({'sessions': const []}));
+            case 'POST /api/v1/storage/prune':
+              req.response.write(
+                jsonEncode({
+                  'freed_bytes': 555,
+                  'purged_sessions': 1,
+                  'removed_blobs': 2,
+                  'vacuumed': body['vacuum_db'],
+                }),
+              );
+            case 'POST /api/v1/sessions/bulk-delete':
+              req.response.write(
+                jsonEncode({'deleted_count': (body['session_ids'] as List).length, 'freed_events': 7}),
+              );
+            case 'POST /api/v1/sessions/s1/compact':
+              req.response.write(jsonEncode({'ok': true, 'mode': 'native'}));
+            case 'POST /api/v1/sessions/s1/review':
+              req.response.write(
+                jsonEncode({'ok': true, 'mode': 'native', 'turn_id': 'rev-1', 'echo': body['base_branch']}),
+              );
+            case 'GET /api/v1/admin/update-policy':
+              req.response.write(
+                jsonEncode({
+                  'policy': {
+                    'auto_check_enabled': true,
+                    'auto_apply_enabled': false,
+                    'check_interval_hours': 24,
+                    'channel': 'stable',
+                    'mirror_prefix': '',
+                  },
+                  'pack_status': {'current_version': '2.1.0', 'available_version': '2.2.0.0', 'update_available': true},
+                }),
+              );
+            case 'PUT /api/v1/admin/update-policy':
+              req.response.write(
+                jsonEncode({
+                  'ok': true,
+                  'policy': body,
+                  'pack_status': {
+                    'current_version': '2.1.0',
+                    'available_version': '2.2.0.0',
+                    'update_available': true,
+                    'policy': body,
+                  },
+                }),
+              );
+            case 'POST /api/v1/admin/upgrade/check':
+              if (return404ForUpgradeCheck) {
+                req.response.statusCode = 404;
+                req.response.write(jsonEncode({'error': 'not found'}));
+              } else {
+                req.response.write(
+                  jsonEncode({
+                    'current_version': '2.1.0',
+                    'available_version': '2.2.0.0',
+                    'update_available': true,
+                    'last_check_status': 'not_modified',
+                  }),
+                );
+              }
+            case 'GET /api/v1/admin/pack/status':
+              req.response.write(jsonEncode({'current_version': '2.1.0', 'available_version': '2.1.9'}));
+            case 'POST /api/v1/admin/upgrade':
+              req.response.write(
+                jsonEncode({
+                  'ok': true,
+                  'pack_status': {
+                    'current_version': body['target_version'] ?? '2.2.0.0',
+                    'available_version': '',
+                    'update_available': false,
+                  },
+                }),
+              );
+            default:
+              req.response.statusCode = 404;
+              req.response.write(jsonEncode({'error': 'unexpected route'}));
+          }
+          await req.response.close();
+        });
+
+        final node = WorkNode(
+          id: 'n1',
+          name: 'Node 1',
+          address: '127.0.0.1',
+          port: server.port,
+          useTls: false,
+          packVersion: '2.1.0',
+        );
+        final keys = await generateDeviceKeys(deviceId: 'dev-1');
+        final secrets = WorkNodeSecrets(
+          deviceId: keys.deviceId,
+          deviceEd25519PrivB64: keys.ed25519PrivB64,
+          deviceEd25519PubB64: keys.ed25519PubB64,
+          accessToken: 'tok-1',
+        );
+        final work = WorkAppState(store: store, db: db);
+        addTearDown(work.dispose);
+        await work.saveNode(node, secrets: secrets);
+        work.setClientAppVersionForTest('2.2.0');
+        await work.init(autoConnect: false);
+        await work.connectNode('n1');
+        await _waitFor(() => work.packStatusFor('n1') != null);
+
+        expect(work.versionStatusFor('n1').kind, WorkVersionMismatchKind.serverOutdatedForClient);
+        expect(work.isVersionNoticeDismissed('n1', 'v2.1.0'), isFalse);
+        work.dismissVersionNotice('n1', 'v2.1.0');
+        expect(work.isVersionNoticeDismissed('n1', 'v2.1.0'), isTrue);
+
+        final metrics = await work.fetchNodeMetrics('n1');
+        expect(metrics.hostname, 'lab-box');
+        expect(work.metricsFor('n1')?.cpu.cores, 4);
+
+        final overview = await work.fetchStorageOverview('n1');
+        expect(overview.dbBytes, 1234);
+        final scratch = await work.listScratchFiles('n1');
+        expect(scratch.single.name, 'a.log');
+        final file = await work.readScratchFile('n1', 'a.log');
+        expect(file.content, 'hello');
+        await work.deleteScratchFile('n1', 'a.log');
+        await work.clearAllScratchFiles('n1');
+
+        final clean = await work.cleanWorkspaceCache('n1', 'ws1', categories: ['build']);
+        expect(clean.freedBytes, 999);
+        await work.deleteProjectWorkspace('ws1', deleteFiles: true);
+        expect(requests, contains('DELETE /api/v1/workspaces/ws1?delete_files=1'));
+
+        final prune = await work.pruneNodeStorage('n1', blobs: true, vacuumDb: true);
+        expect(prune.vacuumed, isTrue);
+
+        // Save local sessions/events and test compact/review/bulkDelete/clearLocalWorkCache.
+        final s1 = WorkSession(id: 's1', nodeId: 'n1', workspacePath: 'ws1', title: 'S1');
+        final s2 = WorkSession(id: 's2', nodeId: 'n1', workspacePath: 'ws1', title: 'Pinned', pinned: true);
+        await db.saveWorkSession(s1);
+        await db.saveWorkSession(s2);
+        await db.insertWorkEvent(
+          WorkEvent(eventId: 'e1', nodeId: 'n1', sessionId: 's1', seq: 1, tsMs: 1, type: 'turn.started'),
+        );
+        final controller = await work.openSession('s1');
+        expect((await controller.compactContext())['mode'], 'native');
+        expect((await controller.startCodeReview(baseBranch: 'main'))['echo'], 'main');
+        expect((await work.compactSession('s1'))['mode'], 'native');
+        expect((await work.reviewSession('s1', instructions: 'bugs'))['turn_id'], 'rev-1');
+
+        final cleared = await work.clearLocalWorkCache();
+        expect(cleared.clearedEvents, 1);
+        expect(cleared.clearedSessions, 1);
+        expect(await db.listWorkNodes(), hasLength(1));
+        expect((await db.listWorkSessions()).map((s) => s.id), ['s2']);
+
+        final bulk = await work.bulkDeleteSessions('n1', ['s2'], hardDelete: true);
+        expect(bulk.deletedCount, 1);
+        expect(bulk.freedEvents, 7);
+
+        final policyRes = await work.fetchUpdatePolicy('n1');
+        expect(policyRes.policy.checkIntervalHours, 24);
+        final saved = await work.saveUpdatePolicy(
+          'n1',
+          policyRes.policy.copyWith(autoApplyEnabled: true, checkIntervalHours: 12),
+        );
+        expect(saved.policy.autoApplyEnabled, isTrue);
+        expect(saved.policy.checkIntervalHours, 12);
+
+        final checked = await work.checkNodeUpdate('n1', force: true);
+        expect(checked.lastCheckStatus, 'not_modified');
+
+        return404ForUpgradeCheck = true;
+        final fallback = await work.checkNodeUpdate('n1', force: false);
+        expect(fallback.availableVersion, '2.1.9');
+        expect(requests.any((r) => r.startsWith('GET /api/v1/admin/pack/status?check=1')), isTrue);
+
+        await work.triggerNodeUpgrade('n1', targetVersion: '2.2.0.0');
+        expect(work.packStatusFor('n1')?.currentVersion, '2.2.0.0');
+        expect(work.versionStatusFor('n1').kind, WorkVersionMismatchKind.upToDate);
+
+        // Broadcast pack.update_available updates cached packStatus and node.
+        serverWs!.add(
+          jsonEncode({
+            'type': 'pack.update_available',
+            'session_id': '_node',
+            'seq': 10,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'payload': {
+              'pack_status': {'current_version': '2.2.0.0', 'available_version': '2.3.0.0', 'update_available': true},
+            },
+          }),
+        );
+        await _waitFor(() => work.versionStatusFor('n1').kind == WorkVersionMismatchKind.cloudUpdateAvailable);
+        expect(work.packStatusFor('n1')?.availableVersion, '2.3.0.0');
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('Pillar 7: unified 6-level effort, coding engines & skills query', () {
+    test('WorkReasoningEffort exposes 6 ordered levels, concise labels, descriptions, and Ultra helpers', () {
+      expect(WorkReasoningEffort.values, [
+        WorkReasoningEffort.low,
+        WorkReasoningEffort.medium,
+        WorkReasoningEffort.high,
+        WorkReasoningEffort.xhigh,
+        WorkReasoningEffort.max,
+        WorkReasoningEffort.ultra,
+      ]);
+      expect(WorkReasoningEffort.values.map((e) => e.wire).toList(), [
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+        'ultra',
+      ]);
+      expect(WorkReasoningEffort.values.map((e) => e.label).toList(), [
+        'Low',
+        'Medium',
+        'High',
+        'xHigh',
+        'Max',
+        '✦ Ultra',
+      ]);
+      for (final effort in WorkReasoningEffort.values) {
+        expect(effort.labelZh, effort.label);
+        expect(effort.labelEn, effort.label);
+        expect(effort.descZh, isNotEmpty);
+        expect(effort.descEn, isNotEmpty);
+        expect(effort.isUltra, effort == WorkReasoningEffort.ultra);
+        expect(
+          effort.impliedExecutionTier,
+          effort == WorkReasoningEffort.ultra ? WorkExecutionTier.ultra : WorkExecutionTier.standard,
+        );
+      }
+      expect(
+        WorkReasoningEffort.effective(WorkReasoningEffort.medium, WorkExecutionTier.ultra),
+        WorkReasoningEffort.ultra,
+      );
+      expect(
+        WorkReasoningEffort.effective(WorkReasoningEffort.max, WorkExecutionTier.standard),
+        WorkReasoningEffort.max,
+      );
+    });
+
+    test('WorkReasoningEffort.fromWire handles legacy aliases and defaults to high', () {
+      for (final lowAlias in ['none', 'off', 'disabled', 'minimal', 'min', 'low', ' LOW ']) {
+        expect(WorkReasoningEffort.fromWire(lowAlias), WorkReasoningEffort.low, reason: lowAlias);
+      }
+      for (final medAlias in ['medium', 'med', 'middle', 'moddle', 'MODDLE']) {
+        expect(WorkReasoningEffort.fromWire(medAlias), WorkReasoningEffort.medium, reason: medAlias);
+      }
+      expect(WorkReasoningEffort.fromWire('high'), WorkReasoningEffort.high);
+      expect(WorkReasoningEffort.fromWire('xhigh'), WorkReasoningEffort.xhigh);
+      expect(WorkReasoningEffort.fromWire('x_high'), WorkReasoningEffort.xhigh);
+      expect(WorkReasoningEffort.fromWire('max'), WorkReasoningEffort.max);
+      expect(WorkReasoningEffort.fromWire('ultra'), WorkReasoningEffort.ultra);
+      expect(WorkReasoningEffort.fromWire(null), WorkReasoningEffort.high);
+      expect(WorkReasoningEffort.fromWire(''), WorkReasoningEffort.high);
+      expect(WorkReasoningEffort.fromWire('unknown-level'), WorkReasoningEffort.high);
+    });
+
+    test('defaults to high across WorkNode, WorkSession, and WorkPreferences', () {
+      expect(WorkNode(name: 'n', address: '127.0.0.1').defaultReasoningEffort, WorkReasoningEffort.high);
+      expect(WorkSession(nodeId: 'n1', workspacePath: 'ws1').reasoningEffort, WorkReasoningEffort.high);
+      expect(const WorkPreferences().defaultReasoningEffort, 'high');
+      expect(WorkPreferences.fromJson(const {}).defaultReasoningEffort, 'high');
+      expect(WorkPreferences.fromJson(const {'defaultReasoningEffort': '   '}).defaultReasoningEffort, 'high');
+    });
+
+    test('WorkCodingEngine registry resolves built-in and custom engine IDs', () {
+      expect(kWorkBuiltInCodingEngines, [WorkCodingEngine.codex, WorkCodingEngine.claudeCode]);
+      expect(WorkCodingEngine.codex.available, isTrue);
+      expect(WorkCodingEngine.codex.comingSoon, isFalse);
+      expect(WorkCodingEngine.claudeCode.available, isFalse);
+      expect(WorkCodingEngine.claudeCode.comingSoon, isTrue);
+
+      expect(WorkCodingEngine.resolve(null).id, 'codex-appserver');
+      expect(WorkCodingEngine.resolve('').id, 'codex-appserver');
+      expect(WorkCodingEngine.resolve('codex-appserver').shortName, 'Codex');
+      expect(WorkCodingEngine.resolve('codex-exec').id, 'codex-appserver');
+      expect(WorkCodingEngine.resolve('claude-code').shortName, 'Claude Code');
+
+      final custom = WorkCodingEngine.resolve('  my-agent  ');
+      expect(custom.id, 'my-agent');
+      expect(custom.shortName, 'my-agent');
+      expect(custom.displayName, 'my-agent');
+      expect(custom.available, isTrue);
+      expect(custom.comingSoon, isFalse);
+    });
+
+    test('WorkNode.defaultEngineId parses aliases and round-trips through JSON and SQLite', () async {
+      final tempDir = await Directory.systemTemp.createTemp('mewhub_v22_node');
+      final db = await AppDatabase.open(p.join(tempDir.path, 'mewhub.db'));
+      addTearDown(() async {
+        await db.close();
+        await tempDir.delete(recursive: true);
+      });
+
+      expect(WorkNode(name: 'n', address: '127.0.0.1').defaultEngineId, 'codex-appserver');
+      expect(
+        WorkNode.fromJson(const {'name': 'n', 'address': '127.0.0.1', 'default_engine_id': 'claude-code'})
+            .defaultEngineId,
+        'claude-code',
+      );
+      expect(
+        WorkNode.fromJson(const {'name': 'n', 'address': '127.0.0.1', 'engine_id': 'custom-engine'}).defaultEngineId,
+        'custom-engine',
+      );
+
+      final node = WorkNode(id: 'n-eng', name: 'Engine Node', address: '127.0.0.1', defaultEngineId: 'claude-code');
+      expect(WorkNode.fromJson(node.toJson()).defaultEngineId, 'claude-code');
+      expect(node.copyWith(defaultEngineId: 'custom-cli').defaultEngineId, 'custom-cli');
+
+      await db.saveWorkNode(node);
+      final loaded = await db.getWorkNode('n-eng');
+      expect(loaded, isNotNull);
+      expect(loaded!.defaultEngineId, 'claude-code');
+      expect(loaded.defaultReasoningEffort, WorkReasoningEffort.high);
+    });
+
+    test('syncs Ultra effort/tier in WorkAppState & WorkSessionController and filters listSkills query', () async {
+      final tempDir = await Directory.systemTemp.createTemp('mewhub_v22_p7');
+      AppPaths.support = tempDir;
+      AppPaths.cache = tempDir;
+      FlutterSecureStorage.setMockInitialValues({});
+      final store = await SettingsStore.load();
+      final db = await AppDatabase.open(p.join(tempDir.path, 'mewhub.db'));
+      addTearDown(() async {
+        await db.close();
+        store.dispose();
+        await store.flush();
+        await tempDir.delete(recursive: true);
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final requests = <String>[];
+        final patches = <Map<String, dynamic>>[];
+        final createdSessions = <Map<String, dynamic>>[];
+        WebSocket? serverWs;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          final rawUri = '${req.method} ${req.uri.path}${req.uri.hasQuery ? '?${req.uri.query}' : ''}';
+          requests.add(rawUri);
+          if (req.uri.path == '/api/v1/ws') {
+            serverWs = await WebSocketTransformer.upgrade(req);
+            serverWs!.listen((raw) {
+              if (raw is! String || serverWs?.closeCode != null || serverWs?.readyState != WebSocket.open) return;
+              final frame = jsonDecode(raw) as Map<String, dynamic>;
+              final id = frame['id'];
+              if (id != null && serverWs?.closeCode == null && serverWs?.readyState == WebSocket.open) {
+                try {
+                  serverWs?.add(jsonEncode({'type': 'rpc.result', 'id': id, 'ok': true, 'result': const {}}));
+                } on StateError {
+                  // Ignore late RPC acks when the test disposes the client socket.
+                }
+              }
+            });
+            return;
+          }
+          final bodyText = await utf8.decoder.bind(req).join();
+          final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+          req.response.headers.contentType = ContentType.json;
+
+          if (req.method == 'GET' && req.uri.path == '/api/v1/skills') {
+            req.response.write(jsonEncode({'skills': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/node/capabilities') {
+            req.response.write(jsonEncode({'node_id': 'n1', 'node_name': 'Node 1', 'protocol_version': 1}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/workspaces') {
+            req.response.write(jsonEncode({'workspaces': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/sessions') {
+            req.response.write(jsonEncode({'sessions': const []}));
+          } else if (req.method == 'POST' && req.uri.path == '/api/v1/sessions') {
+            createdSessions.add(body);
+            req.response.write(
+              jsonEncode({
+                'session_id': 'ses-ultra',
+                'node_id': 'n1',
+                'workspace_id': body['workspace_id'],
+                'reasoning_effort': body['reasoning_effort'],
+                'execution_tier': body['execution_tier'],
+                'engine_id': body['engine_id'],
+              }),
+            );
+          } else if (req.method == 'PATCH' && req.uri.path.startsWith('/api/v1/sessions/')) {
+            patches.add(body);
+            req.response.write(
+              jsonEncode({
+                'session': {'session_id': 'ses-ultra', ...body},
+              }),
+            );
+          } else {
+            req.response.statusCode = 404;
+            req.response.write(jsonEncode({'error': 'not found'}));
+          }
+          await req.response.close();
+        });
+
+        final keys = await generateDeviceKeys(deviceId: 'dev-p7');
+        final secrets = WorkNodeSecrets(
+          deviceId: keys.deviceId,
+          deviceEd25519PrivB64: keys.ed25519PrivB64,
+          deviceEd25519PubB64: keys.ed25519PubB64,
+          accessToken: 'tok-p7',
+        );
+        final node = WorkNode(
+          id: 'n1',
+          name: 'Node P7',
+          address: '127.0.0.1',
+          port: server.port,
+          useTls: false,
+          defaultReasoningEffort: WorkReasoningEffort.ultra,
+          defaultExecutionTier: WorkExecutionTier.standard,
+          defaultEngineId: 'claude-code',
+        );
+
+        final work = WorkAppState(store: store, db: db);
+        addTearDown(work.dispose);
+        await work.saveNode(node, secrets: secrets);
+        expect(work.nodes.single.defaultExecutionTier, WorkExecutionTier.ultra);
+        expect((await db.getWorkNode('n1'))!.defaultExecutionTier, WorkExecutionTier.ultra);
+
+        await work.init(autoConnect: false);
+        await work.connectNode('n1');
+        final transport = work.transportForNode('n1')!;
+        await _waitFor(() => transport.isConnected && requests.contains('GET /api/v1/sessions'));
+
+        // listSkills omits empty, _none, and . workspace_id values.
+        requests.clear();
+        await transport.listSkills();
+        await transport.listSkills(workspaceId: '');
+        await transport.listSkills(workspaceId: '   ');
+        await transport.listSkills(workspaceId: '_none');
+        await transport.listSkills(workspaceId: '.');
+        await transport.listSkills(workspaceId: 'ws-real');
+        final skillRequests = requests.where((r) => r.startsWith('GET /api/v1/skills')).toList();
+        expect(skillRequests, [
+          'GET /api/v1/skills',
+          'GET /api/v1/skills',
+          'GET /api/v1/skills',
+          'GET /api/v1/skills',
+          'GET /api/v1/skills',
+          'GET /api/v1/skills?workspace_id=ws-real',
+        ]);
+
+        // createSession propagates Ultra executionTier and node defaultEngineId.
+        final ctrl = await work.createSession(nodeId: 'n1', workspacePath: 'ws-real');
+        expect(createdSessions.single['reasoning_effort'], 'ultra');
+        expect(createdSessions.single['execution_tier'], 'ultra');
+        expect(createdSessions.single['engine_id'], 'claude-code');
+        expect(ctrl.activeReasoningEffort, 'ultra');
+
+        // Switching reasoning effort to max disables ultra tier locally and on server.
+        await ctrl.updateReasoningEffort(WorkReasoningEffort.max);
+        await _waitFor(() => patches.length == 1);
+        expect(ctrl.session.reasoningEffort, WorkReasoningEffort.max);
+        expect(ctrl.session.executionTier, WorkExecutionTier.standard);
+        expect(ctrl.activeReasoningEffort, 'max');
+        expect(patches.last['reasoning_effort'], 'max');
+        expect(patches.last['execution_tier'], 'standard');
+
+        // Switching execution tier to ultra syncs reasoningEffort to ultra.
+        await ctrl.updateExecutionTier(WorkExecutionTier.ultra);
+        await _waitFor(() => patches.length == 2);
+        expect(ctrl.session.executionTier, WorkExecutionTier.ultra);
+        expect(ctrl.session.reasoningEffort, WorkReasoningEffort.ultra);
+        expect(ctrl.activeReasoningEffort, 'ultra');
+        expect(patches.last['execution_tier'], 'ultra');
+        expect(patches.last['reasoning_effort'], 'ultra');
+
+        // Switching execution tier back to standard resets ultra reasoningEffort to high.
+        await ctrl.updateExecutionTier(WorkExecutionTier.standard);
+        await _waitFor(() => patches.length == 3);
+        expect(ctrl.session.executionTier, WorkExecutionTier.standard);
+        expect(ctrl.session.reasoningEffort, WorkReasoningEffort.high);
+        expect(ctrl.activeReasoningEffort, 'high');
+        expect(patches.last['execution_tier'], 'standard');
+        expect(patches.last['reasoning_effort'], 'high');
+
+        // Incoming turn.started event clears local override and updates activeReasoningEffort.
+        await ctrl.applyIncomingEvent(
+          const WorkEvent(
+            eventId: 'ev-turn-xhigh',
+            nodeId: 'n1',
+            sessionId: 'ses-ultra',
+            seq: 1,
+            tsMs: 1000,
+            type: 'turn.started',
+            payload: {'reasoning_effort': 'xhigh'},
+          ),
+        );
+        expect(ctrl.activeReasoningEffort, 'xhigh');
+      }, _DirectHttpOverrides());
+    });
+  });
+}

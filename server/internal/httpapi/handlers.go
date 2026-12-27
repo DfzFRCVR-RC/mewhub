@@ -20,6 +20,7 @@ import (
 	"github.com/mizaawa/mewhub/server/internal/notify"
 	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/sandbox"
+	"github.com/mizaawa/mewhub/server/internal/updater"
 	"github.com/mizaawa/mewhub/server/internal/vault"
 	"github.com/mizaawa/mewhub/server/internal/workspace"
 )
@@ -317,6 +318,44 @@ func (s *Server) handleForkREST(w http.ResponseWriter, r *http.Request, _ *auth.
 		return
 	}
 	writeJSON(w, http.StatusCreated, forked)
+}
+
+func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	res, err := s.compactSession(r.Context(), sid)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleReviewSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	var req struct {
+		Instructions string `json:"instructions"`
+		BaseBranch   string `json:"base_branch"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+	res, err := s.reviewSession(r.Context(), sid, req.Instructions, req.BaseBranch)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleKillSessionREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -1052,25 +1091,192 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request, _ *aut
 
 // --- Admin, WorkPack Updates, Drain, Wipe, Kill Switch ---
 
+func (s *Server) fallbackUpdatePolicy() updater.UpdatePolicy {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	return updater.UpdatePolicy{
+		AutoCheckEnabled:   s.cfg.AutoUpdateCheck,
+		AutoApplyEnabled:   s.cfg.AutoUpdateApply,
+		CheckIntervalHours: config.ClampUpdateIntervalHours(s.cfg.AutoUpdateIntervalHours),
+		Channel:            s.cfg.UpdateChannel,
+		MirrorPrefix:       s.cfg.MirrorPrefix,
+	}
+}
+
 func (s *Server) handlePackStatus(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	if s.updater == nil {
+		policy := s.fallbackUpdatePolicy()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"current_version":  s.packVersion,
 			"codex_version":    s.codexVersion,
-			"channel":          s.cfg.UpdateChannel,
+			"channel":          policy.Channel,
 			"protocol_version": protocol.ProtocolVersion,
 			"state":            "confirmed",
+			"update_available": false,
+			"policy":           policy,
 		})
 		return
 	}
 	if r.URL.Query().Get("check") == "1" {
 		mirror := r.URL.Query().Get("mirror")
 		if mirror == "" {
+			s.cfgMu.Lock()
 			mirror = s.cfg.MirrorPrefix
+			s.cfgMu.Unlock()
 		}
-		_, _ = s.updater.CheckUpdate(r.Context(), mirror)
+		_, _ = s.updater.CheckUpdateWithOptions(r.Context(), mirror, false)
 	}
 	writeJSON(w, http.StatusOK, s.updater.Status())
+}
+
+func (s *Server) handleGetUpdatePolicy(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
+	if s.updater == nil {
+		policy := s.fallbackUpdatePolicy()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"policy": policy,
+			"pack_status": updater.PackStatus{
+				CurrentVersion:  s.packVersion,
+				CodexVersion:    s.codexVersion,
+				Channel:         policy.Channel,
+				ProtocolVersion: protocol.ProtocolVersion,
+				State:           "confirmed",
+				Policy:          policy,
+			},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"policy":      s.updater.Policy(),
+		"pack_status": s.updater.Status(),
+	})
+}
+
+func (s *Server) handlePutUpdatePolicy(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	var req struct {
+		AutoCheckEnabled   *bool   `json:"auto_check_enabled"`
+		AutoApplyEnabled   *bool   `json:"auto_apply_enabled"`
+		CheckIntervalHours *int    `json:"check_interval_hours"`
+		Channel            *string `json:"channel"`
+		MirrorPrefix       *string `json:"mirror_prefix"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+
+	if req.Channel != nil {
+		ch := strings.ToLower(strings.TrimSpace(*req.Channel))
+		if ch == "" {
+			ch = config.DefaultUpdateChannel
+		}
+		if ch != "stable" && ch != "beta" {
+			writeError(w, http.StatusBadRequest, "channel must be stable or beta")
+			return
+		}
+		req.Channel = &ch
+	}
+
+	s.cfgMu.Lock()
+	policy := updater.UpdatePolicy{
+		AutoCheckEnabled:   s.cfg.AutoUpdateCheck,
+		AutoApplyEnabled:   s.cfg.AutoUpdateApply,
+		CheckIntervalHours: config.ClampUpdateIntervalHours(s.cfg.AutoUpdateIntervalHours),
+		Channel:            s.cfg.UpdateChannel,
+		MirrorPrefix:       s.cfg.MirrorPrefix,
+	}
+	if req.AutoCheckEnabled != nil {
+		policy.AutoCheckEnabled = *req.AutoCheckEnabled
+	}
+	if req.AutoApplyEnabled != nil {
+		policy.AutoApplyEnabled = *req.AutoApplyEnabled
+	}
+	if req.CheckIntervalHours != nil {
+		policy.CheckIntervalHours = config.ClampUpdateIntervalHours(*req.CheckIntervalHours)
+	}
+	if req.Channel != nil {
+		policy.Channel = *req.Channel
+	}
+	if req.MirrorPrefix != nil {
+		policy.MirrorPrefix = strings.TrimSpace(*req.MirrorPrefix)
+	}
+
+	s.cfg.AutoUpdateCheck = policy.AutoCheckEnabled
+	s.cfg.AutoUpdateApply = policy.AutoApplyEnabled
+	s.cfg.AutoUpdateIntervalHours = policy.CheckIntervalHours
+	s.cfg.UpdateChannel = policy.Channel
+	s.cfg.MirrorPrefix = policy.MirrorPrefix
+	if s.cfgPath != "" {
+		if err := config.Save(s.cfgPath, s.cfg); err != nil {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save config: %v", err))
+			return
+		}
+	}
+	s.cfgMu.Unlock()
+
+	var packStatus updater.PackStatus
+	if s.updater != nil {
+		policy = s.updater.SetPolicy(policy)
+		packStatus = s.updater.Status()
+	} else {
+		packStatus = updater.PackStatus{
+			CurrentVersion:  s.packVersion,
+			CodexVersion:    s.codexVersion,
+			Channel:         policy.Channel,
+			ProtocolVersion: protocol.ProtocolVersion,
+			State:           "confirmed",
+			Policy:          policy,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"policy":      policy,
+		"pack_status": packStatus,
+	})
+}
+
+func (s *Server) handleAdminUpgradeCheck(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	if s.updater == nil {
+		writeError(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	var req struct {
+		Force  bool   `json:"force"`
+		Mirror string `json:"mirror"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+	mirror := strings.TrimSpace(req.Mirror)
+	if mirror == "" {
+		s.cfgMu.Lock()
+		mirror = s.cfg.MirrorPrefix
+		s.cfgMu.Unlock()
+	}
+
+	_, err := s.updater.CheckUpdateWithOptions(r.Context(), mirror, req.Force)
+	st := s.updater.Status()
+	if err != nil {
+		if errors.Is(err, updater.ErrRateLimited) ||
+			st.LastCheckStatus == "rate_limited" ||
+			st.LastCheckStatus == "cached" ||
+			st.LastCheckStatus == "not_modified" {
+			writeJSON(w, http.StatusOK, st)
+			return
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":       err.Error(),
+			"pack_status": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -1078,23 +1284,60 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 		writeError(w, http.StatusServiceUnavailable, "updater not initialized")
 		return
 	}
+	if s.updater.IsUpgrading() {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":       updater.ErrUpgradeInProgress.Error(),
+			"pack_status": s.updater.Status(),
+		})
+		return
+	}
 	var req struct {
-		Channel string `json:"channel"`
-		Mirror  string `json:"mirror"`
-		Force   bool   `json:"force"`
+		Channel       string `json:"channel"`
+		Mirror        string `json:"mirror"`
+		Force         bool   `json:"force"`
+		TargetVersion string `json:"target_version"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req)
-	mirror := req.Mirror
+	if r.Body != nil {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "invalid json body")
+			return
+		}
+	}
+	mirror := strings.TrimSpace(req.Mirror)
 	if mirror == "" {
+		s.cfgMu.Lock()
 		mirror = s.cfg.MirrorPrefix
+		s.cfgMu.Unlock()
 	}
-	manifest, err := s.updater.CheckUpdate(r.Context(), mirror)
+
+	var manifest *updater.PackManifest
+	var err error
+	targetVersion := strings.TrimSpace(req.TargetVersion)
+	if targetVersion != "" {
+		manifest, err = s.updater.CheckUpdateForVersion(r.Context(), targetVersion, mirror)
+		if errors.Is(err, updater.ErrInvalidTargetVersion) {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else {
+		manifest, err = s.updater.CheckUpdateWithOptions(r.Context(), mirror, req.Force)
+	}
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":       err.Error(),
+			"pack_status": s.updater.Status(),
+		})
 		return
 	}
 	if err := s.updater.ApplyFromManifest(r.Context(), *manifest, "", mirror); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, updater.ErrUpgradeInProgress) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{
+			"error":       err.Error(),
+			"pack_status": s.updater.Status(),
+		})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

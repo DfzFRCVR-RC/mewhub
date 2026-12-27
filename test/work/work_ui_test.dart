@@ -222,7 +222,11 @@ void main() {
     await tester.pump();
     await tester.runAsync(() async {
       for (var i = 0; i < 40; i++) {
-        if (work.isWorkMode && work.sessions.isNotEmpty) break;
+        if (work.isWorkMode &&
+            work.activeSessionId != null &&
+            work.controllerForSession(work.activeSessionId!)?.isLoaded == true) {
+          break;
+        }
         await Future<void>.delayed(const Duration(milliseconds: 25));
       }
       await db.listWorkSessions();

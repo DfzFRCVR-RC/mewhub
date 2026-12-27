@@ -8,13 +8,16 @@ import '../../core/util.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'work_slash_palette.dart';
 
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
-/// anchored [MewDropdownButton] approval policy & reasoning effort selectors,
-/// Ultra multi-agent toggle, skills picker, live diff stats chip, mid-turn
-/// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
+/// Codex native slash command palette (`Actions`), anchored [MewDropdownButton]
+/// approval policy & unified 6-level reasoning effort (`Low`..`✦ Ultra`),
+/// skills picker, live diff stats chip, mid-turn Steer, red Kill Switch,
+/// and dashed offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
   const WorkComposer({
     super.key,
@@ -27,13 +30,14 @@ class WorkComposer extends StatefulWidget {
     required this.onKillSwitch,
     required this.onPolicyChanged,
     required this.onPickModel,
+    this.engineLabel = 'Codex',
     this.pendingOutbox = const [],
     this.onFlushOutbox,
     this.onCancelOutbox,
     this.diffCount = 0,
     this.onOpenInspector,
     this.sendOnEnter = false,
-    this.reasoningEffort = WorkReasoningEffort.medium,
+    this.reasoningEffort = WorkReasoningEffort.high,
     this.onReasoningChanged,
     this.executionTier = WorkExecutionTier.standard,
     this.onExecutionTierChanged,
@@ -47,6 +51,7 @@ class WorkComposer extends StatefulWidget {
   final bool isOnline;
   final WorkApprovalPolicy approvalPolicy;
   final String modelLabel;
+  final String engineLabel;
   final Future<void> Function(String text) onSend;
   final Future<void> Function(String instruction) onSteer;
   final VoidCallback onKillSwitch;
@@ -73,26 +78,43 @@ class WorkComposer extends StatefulWidget {
 
 class WorkComposerState extends State<WorkComposer> {
   final _text = TextEditingController();
-  final _focus = FocusNode();
+  late final FocusNode _focus = FocusNode(onKeyEvent: _handleKeyEvent);
   bool _sending = false;
+  bool _paletteDismissed = false;
+  bool _paletteManualOpen = false;
+  int _activeSlashIndex = 0;
+  String _lastText = '';
 
   @override
   void initState() {
     super.initState();
     _text.addListener(_onChanged);
-    _focus.addListener(_onChanged);
+    _focus.addListener(_onFocusChanged);
   }
 
   @override
   void dispose() {
     _text.removeListener(_onChanged);
-    _focus.removeListener(_onChanged);
+    _focus.removeListener(_onFocusChanged);
     _text.dispose();
     _focus.dispose();
     super.dispose();
   }
 
+  void _onFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _onChanged() {
+    final next = _text.text;
+    if (next != _lastText) {
+      _lastText = next;
+      _paletteDismissed = false;
+      _activeSlashIndex = 0;
+      if (_paletteManualOpen && next.isNotEmpty) {
+        _paletteManualOpen = false;
+      }
+    }
     if (mounted) setState(() {});
   }
 
@@ -123,14 +145,119 @@ class WorkComposerState extends State<WorkComposer> {
 
   bool get _hasText => _text.text.trim().isNotEmpty;
 
+  String? get _activeSlashQuery {
+    if (_paletteDismissed) return null;
+    final raw = _text.text;
+    if (raw.startsWith('/') && !raw.contains('\n') && !RegExp(r'\s').hasMatch(raw)) {
+      return raw.substring(1);
+    }
+    if (_paletteManualOpen) {
+      return '';
+    }
+    return null;
+  }
+
+  List<WorkSlashCommand> get _slashCommands {
+    final query = _activeSlashQuery;
+    if (query == null) return const [];
+    return filterWorkSlashCommands(query);
+  }
+
+  void _toggleSlashPalette() {
+    final visible = _slashCommands.isNotEmpty;
+    setState(() {
+      if (visible) {
+        _paletteManualOpen = false;
+        _paletteDismissed = true;
+      } else {
+        _paletteManualOpen = true;
+        _paletteDismissed = false;
+        _activeSlashIndex = 0;
+      }
+    });
+  }
+
+  void _acceptSlashCommand(WorkSlashCommand cmd, {required bool allowImmediateExecute}) {
+    setState(() {
+      _paletteManualOpen = false;
+      _paletteDismissed = true;
+      _activeSlashIndex = 0;
+    });
+    if (allowImmediateExecute && cmd.immediate && cmd.argHint.isEmpty && !_sending) {
+      _text.clear();
+      unawaited(HapticFeedback.lightImpact());
+      unawaited(_dispatchSlashDirect('/${cmd.name}'));
+      return;
+    }
+    setText('/${cmd.name} ');
+  }
+
+  Future<void> _dispatchSlashDirect(String command) async {
+    setState(() => _sending = true);
+    try {
+      await widget.onSend(command);
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+
+    final cmds = _slashCommands;
+    final key = event.logicalKey;
+    if (cmds.isNotEmpty) {
+      if (key == LogicalKeyboardKey.arrowDown) {
+        setState(() => _activeSlashIndex = (_activeSlashIndex + 1) % cmds.length);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        setState(() => _activeSlashIndex = (_activeSlashIndex - 1 + cmds.length) % cmds.length);
+        return KeyEventResult.handled;
+      }
+      if (event is KeyDownEvent && key == LogicalKeyboardKey.escape) {
+        setState(() {
+          _paletteManualOpen = false;
+          _paletteDismissed = true;
+        });
+        return KeyEventResult.handled;
+      }
+      if (event is KeyDownEvent && key == LogicalKeyboardKey.tab) {
+        _acceptSlashCommand(cmds[_activeSlashIndex.clamp(0, cmds.length - 1)], allowImmediateExecute: false);
+        return KeyEventResult.handled;
+      }
+      if (event is KeyDownEvent && (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter)) {
+        final composing = _text.value.composing;
+        final isComposing = composing.isValid && !composing.isCollapsed;
+        final kb = HardwareKeyboard.instance;
+        final hasMod = kb.isShiftPressed || kb.isAltPressed || kb.isControlPressed || kb.isMetaPressed;
+        if (!isComposing && !hasMod) {
+          _acceptSlashCommand(cmds[_activeSlashIndex.clamp(0, cmds.length - 1)], allowImmediateExecute: true);
+          return KeyEventResult.handled;
+        }
+      }
+    }
+
+    if (MewDesktop.isDesktop || widget.sendOnEnter) {
+      return handleDesktopComposerKeyEvent(_text, event, () => unawaited(_submit()));
+    }
+    return KeyEventResult.ignored;
+  }
+
   Future<void> _submit() async {
     final trimmed = _text.text.trim();
     if (trimmed.isEmpty || _sending) return;
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _paletteManualOpen = false;
+      _paletteDismissed = false;
+    });
     try {
       _text.clear();
       unawaited(HapticFeedback.lightImpact());
-      if (widget.isRunning) {
+      if (widget.isRunning && !trimmed.startsWith('/')) {
         await widget.onSteer(trimmed);
       } else {
         await widget.onSend(trimmed);
@@ -196,8 +323,10 @@ class WorkComposerState extends State<WorkComposer> {
     for (final effort in WorkReasoningEffort.values)
       MewDropdownOption(
         value: effort,
-        label: effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn),
-        icon: Icons.psychology_outlined,
+        label: effort.label,
+        subtitle: t(effort.descZh, effort.descEn),
+        icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+        accentColor: effort.isUltra ? _kUltraAccent : null,
       ),
   ];
 
@@ -208,7 +337,10 @@ class WorkComposerState extends State<WorkComposer> {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final focused = _focus.hasFocus;
-    final isUltra = widget.executionTier == WorkExecutionTier.ultra;
+    final effectiveEffort = WorkReasoningEffort.effective(widget.reasoningEffort, widget.executionTier);
+    final isUltra = effectiveEffort.isUltra;
+    final slashCommands = _slashCommands;
+    final paletteOpen = slashCommands.isNotEmpty;
     final policyTint = switch (widget.approvalPolicy) {
       WorkApprovalPolicy.plan => scheme.tertiary,
       WorkApprovalPolicy.ask => scheme.primary,
@@ -224,6 +356,16 @@ class WorkComposerState extends State<WorkComposer> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (paletteOpen)
+              WorkSlashPalette(
+                commands: slashCommands,
+                activeIndex: _activeSlashIndex,
+                engineLabel: widget.engineLabel,
+                onHoverIndex: (idx) {
+                  if (_activeSlashIndex != idx) setState(() => _activeSlashIndex = idx);
+                },
+                onSelect: (cmd) => _acceptSlashCommand(cmd, allowImmediateExecute: true),
+              ),
             if (widget.pendingOutbox.isNotEmpty)
               _OutboxQueueStrip(
                 items: widget.pendingOutbox,
@@ -260,14 +402,16 @@ class WorkComposerState extends State<WorkComposer> {
                       autofocus: false,
                       minLines: 1,
                       maxLines: 6,
-                      textInputAction: widget.sendOnEnter ? TextInputAction.send : TextInputAction.newline,
-                      onSubmitted: widget.sendOnEnter ? (_) => _submit() : null,
+                      textInputAction: (widget.sendOnEnter && !MewDesktop.isDesktop)
+                          ? TextInputAction.send
+                          : TextInputAction.newline,
+                      onSubmitted: (widget.sendOnEnter && !MewDesktop.isDesktop) ? (_) => _submit() : null,
                       style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.45),
                       decoration: InputDecoration(
                         hintText: widget.isRunning
-                            ? t('输入纠偏指令，实时引导当前任务…', 'Send a steering instruction mid-turn…')
+                            ? t('输入纠偏指令，或 / 调用命令…', 'Steer mid-turn, or type / for actions…')
                             : (widget.isOnline
-                                  ? t('布置一个远端工作任务…', 'Assign a remote work task…')
+                                  ? t('布置任务，或输入 / 查看命令…', 'Assign a task, or type / for actions…')
                                   : t('离线中：发送后将自动加入待发队列…', 'Offline: messages queue automatically…')),
                         border: InputBorder.none,
                         enabledBorder: InputBorder.none,
@@ -287,6 +431,12 @@ class WorkComposerState extends State<WorkComposer> {
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
+                                _SlashToggleButton(
+                                  key: const ValueKey('work-composer-slash'),
+                                  active: paletteOpen,
+                                  onTap: _toggleSlashPalette,
+                                ),
+                                const SizedBox(width: 6),
                                 MewDropdownButton<WorkApprovalPolicy>(
                                   key: const ValueKey('work-composer-policy'),
                                   value: widget.approvalPolicy,
@@ -298,28 +448,22 @@ class WorkComposerState extends State<WorkComposer> {
                                   onChanged: (policy) => unawaited(_handlePolicySelected(policy)),
                                 ),
                                 const SizedBox(width: 6),
-                                _UltraToggleChip(
-                                  key: const ValueKey('work-composer-ultra'),
-                                  isUltra: isUltra,
-                                  onTap: () {
-                                    unfocus();
-                                    widget.onExecutionTierChanged?.call(
-                                      isUltra ? WorkExecutionTier.standard : WorkExecutionTier.ultra,
-                                    );
-                                  },
-                                ),
-                                const SizedBox(width: 6),
                                 MewDropdownButton<WorkReasoningEffort>(
                                   key: const ValueKey('work-composer-reasoning'),
-                                  value: widget.reasoningEffort,
+                                  value: effectiveEffort,
                                   options: _reasoningOptions(),
                                   compact: true,
-                                  leadingIcon: Icons.psychology_outlined,
-                                  tint: scheme.tertiary,
-                                  title: t('思考强度', 'Reasoning effort'),
-                                  onChanged: widget.onReasoningChanged == null
+                                  leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                                  tint: isUltra ? _kUltraAccent : scheme.tertiary,
+                                  title: null,
+                                  maxPopoverWidth: 268,
+                                  onChanged:
+                                      (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
                                       ? null
-                                      : (effort) => widget.onReasoningChanged!(effort),
+                                      : (effort) {
+                                          widget.onReasoningChanged?.call(effort);
+                                          widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
+                                        },
                                 ),
                                 const SizedBox(width: 6),
                                 ConstrainedBox(
@@ -567,10 +711,12 @@ class _DashedBorderPainter extends CustomPainter {
   bool shouldRepaint(_DashedBorderPainter oldDelegate) => oldDelegate.color != color || oldDelegate.radius != radius;
 }
 
-class _UltraToggleChip extends StatelessWidget {
-  const _UltraToggleChip({super.key, required this.isUltra, required this.onTap});
+const Color _kUltraAccent = Color(0xFFB35F2C);
 
-  final bool isUltra;
+class _SlashToggleButton extends StatelessWidget {
+  const _SlashToggleButton({super.key, required this.active, required this.onTap});
+
+  final bool active;
   final VoidCallback onTap;
 
   @override
@@ -579,27 +725,33 @@ class _UltraToggleChip extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    const ultraAccent = Color(0xFFB35F2C);
 
-    return Material(
-      color: isUltra ? ultraAccent.withValues(alpha: dark ? 0.24 : 0.14) : mew.cardSurface,
-      shape: StadiumBorder(
-        side: BorderSide(
-          color: isUltra ? ultraAccent.withValues(alpha: 0.62) : mew.cardBorder,
-          width: isUltra ? 1.0 : 0.8,
+    return Tooltip(
+      message: t('命令面板 (/)', 'Actions palette (/)'),
+      child: Material(
+        color: active ? scheme.primary.withValues(alpha: dark ? 0.24 : 0.14) : mew.cardSurface,
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: active ? scheme.primary.withValues(alpha: 0.56) : mew.cardBorder,
+            width: active ? 1.0 : 0.8,
+          ),
         ),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6.5),
-          child: Text(
-            isUltra ? '✦ Ultra' : t('标准', 'Standard'),
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: isUltra ? (dark ? const Color(0xFFF0AD7A) : ultraAccent) : scheme.onSurfaceVariant,
-              fontWeight: FontWeight.w700,
-              fontSize: 12,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            width: 30,
+            height: 29,
+            child: Center(
+              child: Text(
+                '/',
+                style: theme.textTheme.labelLarge?.copyWith(
+                  color: active ? scheme.primary : scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13.5,
+                  height: 1.0,
+                ),
+              ),
             ),
           ),
         ),

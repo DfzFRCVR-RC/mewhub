@@ -76,9 +76,11 @@ class SettingsPage extends StatelessWidget {
         ? t('已授权同步 ${syncedProviderIds.length} 个供应商', '${syncedProviderIds.length} provider(s) authorized')
         : t('按节点加密同步供应商与 MCP', 'E2EE sync for providers & MCP');
     final activeTier = WorkExecutionTier.fromWire(s.work.defaultExecutionTier);
-    final workPrefSubtitle =
-        '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · '
-        '${activeTier == WorkExecutionTier.ultra ? '✦ Ultra' : 'Standard'}';
+    final activeEffort = WorkReasoningEffort.effective(
+      WorkReasoningEffort.fromWire(s.work.defaultReasoningEffort),
+      activeTier,
+    );
+    final workPrefSubtitle = '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · ${activeEffort.label}';
 
     final ghUsername = s.work.githubUsername.trim();
     final ghSubtitle = ghUsername.isNotEmpty
@@ -409,6 +411,13 @@ class SettingsPage extends StatelessWidget {
                             '直连 · 超时 ${s.network.responseTimeoutSeconds}s',
                             'Direct · ${s.network.responseTimeoutSeconds}s timeout',
                           ),
+                  ),
+                  nav(
+                    Icons.storage_rounded,
+                    t('存储与数据管理', 'Storage & data'),
+                    '/settings/storage',
+                    color: cEmerald,
+                    subtitle: t('工作区、无项目缓存与聊天记录清理', 'Workspaces, scratch cache & chat cleanup'),
                   ),
                   nav(
                     Icons.cloud_sync_outlined,

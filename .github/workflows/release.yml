@@ -209,6 +209,132 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  windows:
+    name: Windows x64 ZIP
+    needs: [meta, test]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          flutter build windows --release --build-name="$env:VERSION" --build-number="$env:BUILD"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/MewHub-$($env:VERSION)-windows-x64.zip" -Force
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          (cd dist && sha256sum ./*.zip > SHA256SUMS-windows.txt)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    name: Linux x64 tar.gz
+    needs: [meta, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libjsoncpp-dev libsqlite3-dev
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          flutter build linux --release --build-name="$VERSION" --build-number="$BUILD"
+          mkdir -p dist linux-stage/bundle
+          cp -a build/linux/x64/release/bundle/. linux-stage/bundle/
+          cp linux/packaging/mewhub.desktop linux-stage/mewhub.desktop
+          cp linux/packaging/mewhub.png linux-stage/mewhub.png
+          tar -czf "dist/MewHub-$VERSION-linux-x64.tar.gz" -C linux-stage .
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS-linux.txt)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    name: macOS ZIP (unsigned)
+    needs: [meta, test]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          flutter build macos --release --build-name="$VERSION" --build-number="$BUILD"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/macos/Build/Products/Release/MewHub.app "dist/MewHub-$VERSION-macos.zip"
+          (cd dist && shasum -a 256 ./*.zip > SHA256SUMS-macos.txt)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
   workpack:
     name: WorkPack (Linux & macOS)
     needs: [meta, test]
@@ -452,8 +578,8 @@ jobs:
           retention-days: 14
 
   publish:
-    name: Publish Android, iOS and WorkPack together
-    needs: [meta, android, ios, workpack]
+    name: Publish Android, iOS, Desktop and WorkPack together
+    needs: [meta, android, ios, windows, linux, macos, workpack]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -472,6 +598,21 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: ios-dist
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-dist
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-dist
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-dist
           path: dist
 
       - uses: actions/download-artifact@v8
@@ -497,13 +638,18 @@ jobs:
             echo "| Android, any device | \`MewHub-$VERSION-android-universal.apk\` |"
             echo "| Android, Google Play upload | \`MewHub-$VERSION-android.aab\` |"
             echo "| iOS, unsigned (sign before installing) | \`MewHub-$VERSION-ios-unsigned.ipa\` |"
+            echo "| Windows x64 (portable ZIP) | \`MewHub-$VERSION-windows-x64.zip\` |"
+            echo "| Linux x64 (bundle + .desktop + icon) | \`MewHub-$VERSION-linux-x64.tar.gz\` |"
+            echo "| macOS, unsigned (\`MewHub.app\`) | \`MewHub-$VERSION-macos.zip\` |"
             echo "| WorkPack, Linux x86_64 (VPS/Server) | \`MewHub-WorkPack-$VERSION-linux-x86_64.tar.gz\` |"
             echo "| WorkPack, Linux ARM64 (VPS/NAS/Pi) | \`MewHub-WorkPack-$VERSION-linux-arm64.tar.gz\` |"
             echo "| WorkPack, macOS Apple Silicon | \`MewHub-WorkPack-$VERSION-darwin-arm64.tar.gz\` |"
             echo "| WorkPack, macOS Intel | \`MewHub-WorkPack-$VERSION-darwin-x86_64.tar.gz\` |"
             echo "| WorkPack one-click installer & manifest | \`install-work.sh\` & \`workpack-manifest.json\` |"
             echo
-            echo "SHA-256 checksums: \`SHA256SUMS-android.txt\`, \`SHA256SUMS-ios.txt\`, and \`SHA256SUMS-workpack.txt\`."
+            echo "> **macOS note:** \`MewHub-$VERSION-macos.zip\` is currently unsigned. On first launch, right-click \`MewHub.app\` → **Open**, or run \`xattr -cr MewHub.app\`."
+            echo
+            echo "SHA-256 checksums: \`SHA256SUMS.txt\` (combined) and per-platform \`SHA256SUMS-{android,ios,windows,linux,macos,workpack}.txt\`."
           } > notes.md
 
       - name: Verify packages and publish the complete draft
@@ -517,6 +663,9 @@ jobs:
           prefix="./MewHub-$VERSION"
           android=("$prefix"-android-{arm64-v8a,armeabi-v7a,universal,x86_64}.apk "$prefix-android.aab")
           ios="$prefix-ios-unsigned.ipa"
+          windows="$prefix-windows-x64.zip"
+          linux="$prefix-linux-x64.tar.gz"
+          macos="$prefix-macos.zip"
           workpack=(
             "./MewHub-WorkPack-$VERSION-linux-x86_64.tar.gz"
             "./MewHub-WorkPack-$VERSION-linux-arm64.tar.gz"
@@ -528,14 +677,19 @@ jobs:
           if [[ -s ./workpack-manifest.json.sig ]]; then
             workpack+=("./workpack-manifest.json.sig")
           fi
-          assets=("${android[@]}" "$ios" "${workpack[@]}" ./SHA256SUMS-{android,ios,workpack}.txt)
-          for file in "${assets[@]}"; do
+          per_platform_sums=(./SHA256SUMS-{android,ios,windows,linux,macos,workpack}.txt)
+          for file in "${android[@]}" "$ios" "$windows" "$linux" "$macos" "${workpack[@]}" "${per_platform_sums[@]}"; do
             if [[ ! -s "$file" ]]; then echo "::error::Missing or empty: $file"; exit 1; fi
           done
           # Check the manifests cover exactly the required packages, not just what happened to build.
           sha256sum "${android[@]}" | sort | diff -u <(sort SHA256SUMS-android.txt) -
           sha256sum "$ios" | diff -u SHA256SUMS-ios.txt -
+          sha256sum "$windows" | diff -u SHA256SUMS-windows.txt -
+          sha256sum "$linux" | diff -u SHA256SUMS-linux.txt -
+          sha256sum "$macos" | diff -u SHA256SUMS-macos.txt -
           sha256sum "${workpack[@]}" | sort | diff -u <(sort SHA256SUMS-workpack.txt) -
+          cat "${per_platform_sums[@]}" | sort > SHA256SUMS.txt
+          assets=("${android[@]}" "$ios" "$windows" "$linux" "$macos" "${workpack[@]}" "${per_platform_sums[@]}" ./SHA256SUMS.txt)
 
           # A null release is different from a failed lookup. Never overwrite a public release on retry.
           state=$(gh api graphql -F owner='{owner}' -F repo='{repo}' -f tag="$TAG" \
@@ -551,7 +705,7 @@ jobs:
           gh release upload "$TAG" "${assets[@]}" --clobber
 
           # Compare GitHub's digest for every uploaded asset (including the checksum files) before going public.
-          { cat SHA256SUMS-{android,ios,workpack}.txt; sha256sum ./SHA256SUMS-{android,ios,workpack}.txt; } | sort > "$RUNNER_TEMP/expected.sha256"
+          { cat SHA256SUMS.txt; sha256sum "${per_platform_sums[@]}" ./SHA256SUMS.txt; } | sort > "$RUNNER_TEMP/expected.sha256"
           gh release view "$TAG" --json assets --jq '.assets[] | select(.state == "uploaded") | "\(.digest | ltrimstr("sha256:"))  ./\(.name)"' \
             | sort | diff -u "$RUNNER_TEMP/expected.sha256" -
           gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE"

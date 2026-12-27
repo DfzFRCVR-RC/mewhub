@@ -40,6 +40,7 @@ class WorkSessionController extends ChangeNotifier {
   WorkDiffSummary? _remoteDiffSummary;
   bool _hasRemoteDiffs = false;
   WorkReducedState _state = const WorkReducedState();
+  WorkReasoningEffort? _reasoningEffortOverride;
   String? _lastError;
   bool _loaded = false;
   bool _hydratingState = false;
@@ -108,8 +109,13 @@ class WorkSessionController extends ChangeNotifier {
     return _session.deletions;
   }
 
-  String get activeReasoningEffort =>
-      _state.activeReasoningEffort.isNotEmpty ? _state.activeReasoningEffort : _session.reasoningEffort.wire;
+  String get activeReasoningEffort {
+    final override = _reasoningEffortOverride;
+    if (override != null) return override.wire;
+    final raw = _state.activeReasoningEffort.trim();
+    if (raw.isNotEmpty) return WorkReasoningEffort.fromWire(raw, _session.reasoningEffort).wire;
+    return _session.reasoningEffort.wire;
+  }
 
   WorkSessionState get sessionState => _state.sessionState;
   int get totalInputTokens => _state.totalInputTokens;
@@ -132,6 +138,8 @@ class WorkSessionController extends ChangeNotifier {
   /// discarding locally reduced timeline state or advancing `lastAckedSeq`.
   void mergeRemoteMetadata(WorkSession remote) {
     if (_disposed || remote.id != _session.id) return;
+    final effortOrTierChanged =
+        _session.reasoningEffort != remote.reasoningEffort || _session.executionTier != remote.executionTier;
     final changed =
         _session.title != remote.title ||
         _session.workspacePath != remote.workspacePath ||
@@ -139,8 +147,7 @@ class WorkSessionController extends ChangeNotifier {
         _session.gitBranch != remote.gitBranch ||
         _session.modelRef != remote.modelRef ||
         _session.approvalPolicy != remote.approvalPolicy ||
-        _session.reasoningEffort != remote.reasoningEffort ||
-        _session.executionTier != remote.executionTier ||
+        effortOrTierChanged ||
         _session.engineId != remote.engineId ||
         _session.pinned != remote.pinned ||
         _session.lastPreview != remote.lastPreview ||
@@ -149,6 +156,9 @@ class WorkSessionController extends ChangeNotifier {
         _session.additions != remote.additions ||
         _session.deletions != remote.deletions ||
         (_events.isEmpty && _session.state != remote.state);
+    if (effortOrTierChanged) {
+      _reasoningEffortOverride = null;
+    }
     _session = _session.copyWith(
       workspacePath: remote.workspacePath,
       workspaceName: remote.workspaceName.isNotEmpty ? remote.workspaceName : _session.workspaceName,
@@ -273,6 +283,12 @@ class WorkSessionController extends ChangeNotifier {
     for (final event in newEvents) {
       if (event.type == 'file.diff_updated' || event.type == 'file.diff' || event.type == 'session.snapshot_reset') {
         _hasRemoteDiffs = false;
+      }
+      if (event.type == 'turn.started' || event.type == 'session.snapshot_reset') {
+        final evEffort = asStr(event.payload['reasoning_effort'] ?? event.payload['reasoningEffort']).trim();
+        if (evEffort.isNotEmpty) {
+          _reasoningEffortOverride = null;
+        }
       }
       if ((event.type == 'usage.metrics' || event.type == 'cost.metrics') &&
           _recordedUsageEventIds.add(event.eventId)) {
@@ -408,7 +424,8 @@ class WorkSessionController extends ChangeNotifier {
     final effectiveEffort = (reasoningEffort != null && reasoningEffort.trim().isNotEmpty)
         ? reasoningEffort.trim()
         : _session.reasoningEffort.wire;
-    final effectiveTier = executionTier ?? _session.executionTier;
+    final resolvedEffort = WorkReasoningEffort.fromWire(effectiveEffort, _session.reasoningEffort);
+    final effectiveTier = executionTier ?? (resolvedEffort.isUltra ? WorkExecutionTier.ultra : _session.executionTier);
     final params = <String, dynamic>{
       'session_id': _session.id,
       'client_msg_id': clientMsgId,
@@ -523,27 +540,45 @@ class WorkSessionController extends ChangeNotifier {
     }
   }
 
-  /// Updates the session's reasoning effort and syncs it to the remote node.
+  /// Updates the session's reasoning effort (and implied execution tier) and syncs it to the remote node.
   Future<void> updateReasoningEffort(WorkReasoningEffort effort) async {
-    _session = _session.copyWith(reasoningEffort: effort, updatedAt: DateTime.now());
+    final impliedTier = effort.impliedExecutionTier;
+    _reasoningEffortOverride = effort;
+    _session = _session.copyWith(reasoningEffort: effort, executionTier: impliedTier, updatedAt: DateTime.now());
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
     if (transport != null && transport.isConnected) {
-      unawaited(transport.updateRemoteSession(_session.id, reasoningEffort: effort).catchError((Object _) => null));
+      unawaited(
+        transport
+            .updateRemoteSession(_session.id, reasoningEffort: effort, executionTier: impliedTier)
+            .catchError((Object _) => null),
+      );
     }
   }
 
   /// Updates the session's execution tier (`standard` / `ultra`) and syncs it to the remote node.
   Future<void> updateExecutionTier(WorkExecutionTier tier) async {
-    _session = _session.copyWith(executionTier: tier, updatedAt: DateTime.now());
+    final previousEffort = _session.reasoningEffort;
+    final nextEffort = tier == WorkExecutionTier.ultra
+        ? WorkReasoningEffort.ultra
+        : (previousEffort.isUltra ? WorkReasoningEffort.high : previousEffort);
+    if (tier == WorkExecutionTier.ultra || nextEffort != previousEffort) {
+      _reasoningEffortOverride = nextEffort;
+    }
+    _session = _session.copyWith(executionTier: tier, reasoningEffort: nextEffort, updatedAt: DateTime.now());
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
     if (transport != null && transport.isConnected) {
-      unawaited(transport.updateRemoteSession(_session.id, executionTier: tier).catchError((Object _) => null));
+      final syncEffort = tier == WorkExecutionTier.ultra || nextEffort != previousEffort ? nextEffort : null;
+      unawaited(
+        transport
+            .updateRemoteSession(_session.id, executionTier: tier, reasoningEffort: syncEffort)
+            .catchError((Object _) => null),
+      );
     }
   }
 
@@ -662,6 +697,38 @@ class WorkSessionController extends ChangeNotifier {
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
+  }
+
+  /// Requests context compaction on the active remote session.
+  Future<Map<String, dynamic>> compactContext() async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.compactSession(_session.id);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
+  /// Launches a structured code review on the active remote session.
+  Future<Map<String, dynamic>> startCodeReview({String instructions = '', String baseBranch = ''}) async {
+    final transport = _transportProvider();
+    if (transport == null || !transport.isConnected) {
+      throw StateError('Not connected to remote Work node');
+    }
+    _lastError = null;
+    try {
+      return await transport.reviewSession(_session.id, instructions: instructions, baseBranch: baseBranch);
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
   }
 
   /// Replays all queued offline commands in strict FIFO order once online.

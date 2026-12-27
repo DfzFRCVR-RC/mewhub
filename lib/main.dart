@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'app.dart';
 import 'core/attachments.dart';
@@ -16,14 +19,24 @@ import 'work/work.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  configureAndroidImagePicker();
-  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  SystemChrome.setSystemUIOverlayStyle(
-    mewSystemUiOverlayStyle(WidgetsBinding.instance.platformDispatcher.platformBrightness),
-  );
+  if (!kIsWeb && (Platform.isWindows || Platform.isLinux)) {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+  }
+  if (!kIsWeb && Platform.isAndroid) {
+    configureAndroidImagePicker();
+  }
+  if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    SystemChrome.setSystemUIOverlayStyle(
+      mewSystemUiOverlayStyle(WidgetsBinding.instance.platformDispatcher.platformBrightness),
+    );
+  }
 
   await AppPaths.init();
-  await Attachments.recoverLostChatPhotos();
+  if (!kIsWeb && Platform.isAndroid) {
+    await Attachments.recoverLostChatPhotos();
+  }
   final store = await SettingsStore.load();
   final db = await AppDatabase.open();
   await db.recordAppLaunch();

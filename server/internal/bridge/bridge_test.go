@@ -1509,3 +1509,62 @@ func TestNormalizeReasoningEffortUnknownAndMidStreamErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestOutboundReasoningEffortUltraMaxAndAliases(t *testing.T) {
+	proxy := NewProxy(nil, nil, "", nil)
+	ctx := context.Background()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"ultra", "xhigh"},
+		{"ULTRA", "xhigh"},
+		{"max", "max"},
+		{"middle", "medium"},
+		{"moddle", "medium"},
+		{"bogus", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			reqNested := map[string]any{
+				"model":     "gpt-5",
+				"input":     "hi",
+				"reasoning": map[string]any{"effort": tc.in},
+			}
+			reqFlat := map[string]any{
+				"model":            "gpt-5",
+				"input":            "hi",
+				"reasoning_effort": tc.in,
+			}
+
+			for name, req := range map[string]map[string]any{"nested": reqNested, "flat": reqFlat} {
+				upReq, _, err := proxy.buildUpstreamRequest(ctx, "openai_responses", vault.ProviderEntry{
+					BaseURL: "https://example.com/v1",
+				}, nil, req, "sk-test", "kd", false)
+				if err != nil {
+					t.Fatalf("%s buildUpstreamRequest error: %v", name, err)
+				}
+				var oaiResp map[string]any
+				_ = json.NewDecoder(upReq.Body).Decode(&oaiResp)
+				rm, _ := oaiResp["reasoning"].(map[string]any)
+				if tc.want == "" {
+					if name == "flat" && rm != nil {
+						t.Fatalf("%s expected empty reasoning for %q, got %+v", name, tc.in, rm)
+					}
+				} else if rm["effort"] != tc.want {
+					t.Fatalf("%s openai_responses effort for %q = %v, want %q", name, tc.in, rm["effort"], tc.want)
+				}
+
+				chatPayload, _ := buildChatCompletionsRequest(req, vault.ProviderEntry{}, nil)
+				if tc.want == "" {
+					if _, exists := chatPayload["reasoning_effort"]; exists {
+						t.Fatalf("%s expected reasoning_effort omitted for %q, got %v", name, tc.in, chatPayload["reasoning_effort"])
+					}
+				} else if chatPayload["reasoning_effort"] != tc.want {
+					t.Fatalf("%s openai_chat reasoning_effort for %q = %v, want %q", name, tc.in, chatPayload["reasoning_effort"], tc.want)
+				}
+			}
+		})
+	}
+}

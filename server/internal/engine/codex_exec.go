@@ -122,12 +122,12 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 		args = append(args, "--full-auto")
 	}
 
-	effRaw := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
-	if effRaw == "" {
-		effRaw = strings.ToLower(strings.TrimSpace(w.cfg.ReasoningEffort))
+	effRaw := req.ReasoningEffort
+	if strings.TrimSpace(effRaw) == "" {
+		effRaw = w.cfg.ReasoningEffort
 	}
-	if effRaw != "" && effRaw != "none" {
-		args = append(args, "-c", "model_reasoning_effort="+effRaw)
+	if eff := MapCodexReasoningEffort(effRaw); eff != "" {
+		args = append(args, "-c", "model_reasoning_effort="+eff)
 	}
 
 	if req.ModelID != "" {

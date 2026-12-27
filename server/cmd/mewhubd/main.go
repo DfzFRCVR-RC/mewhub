@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version            = "2.1.0"
+	version            = "2.2.0"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
@@ -324,6 +324,8 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		PackVersion:  version,
 		CodexVersion: codexVersion,
 	})
+	updMgr.StartAutoUpdater(ctx, apiSrv.HasActiveTurns)
+	defer updMgr.Close()
 
 	listenAddr := cfg.ListenAddress()
 	httpServer := &http.Server{

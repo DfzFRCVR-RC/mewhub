@@ -6,7 +6,7 @@
 
 ## 中文指南
 
-**MewHub 远端工作模式（Work Mode）** 允许你在手机（Android / iOS）上随时指挥部署在自己服务器（VPS、家用 NAS、Linux 主机、macOS 或 Docker 容器）上的 AI 编程代理（内置 **OpenAI Codex CLI**），实现代码检索、多文件重构、终端执行、L0–L3 风险审批与 `full_bypass` 完全放行、`Ultra` 多智能体协作、Agents/Skills 管理、Git/GitHub PR 闭环、Diff 审阅、Shadow Git 一键回滚、端口反代预览以及零密钥泄漏的多入站协议桥接。
+**MewHub 远端工作模式（Work Mode）** 允许你在手机（Android / iOS）或桌面端（Windows / Linux / macOS）随时指挥部署在自己服务器（VPS、家用 NAS、Linux 主机、macOS 或 Docker 容器）上的 AI 编程代理（内置 **OpenAI Codex CLI**），实现代码检索、多文件重构、终端执行、L0–L3 风险审批与 `full_bypass` 完全放行、`Ultra` 多智能体协作、Agents/Skills 管理、Codex 原生斜杠命令面板、Git/GitHub PR 闭环、Diff 审阅、Shadow Git 一键回滚、端口反代预览、节点系统监控、存储与缓存清理、智能自动更新以及零密钥泄漏的多入站协议桥接。
 
 - **你的代码与算力留在你自己的服务器**；
 - **你的 API Key 与 GitHub Token 通过端到端加密（X25519 + HKDF-SHA256 + AES-256-GCM + Ed25519）同步到远端零泄漏金库**，沙箱内的 Agent 与工具子进程只能持有短期会话伪令牌（`mht_v1.*`），永远接触不到真实上游 Key；
@@ -144,7 +144,7 @@ Codex 策略映射：
 
 ---
 
-### 6. v2.1.0 服务端 API 与协议桥接端点
+### 6. 服务端 API 与协议桥接端点（v2.1.0 / v2.2.0）
 
 #### 6.1 Agents、Skills、会话增强、Git 与 GitHub 端点
 
@@ -161,14 +161,37 @@ Codex 策略映射：
 | **会话增强** | `PATCH /api/v1/sessions/{sid}` / `session.update` | 同步标题、审批策略、`reasoning_effort`、`execution_tier`、`pinned` |
 | **会话增强** | `POST /api/v1/sessions/{sid}/fork` / `session.fork` | 分叉会话 |
 | **会话增强** | `POST /api/v1/sessions/{sid}/budget/topup` | 追加单轮预算额度 |
-| **工作区** | `POST /api/v1/workspaces` / `DELETE /api/v1/workspaces/{wid}` | 创建（`clone` / `create` / `existing`）或移除工作区 |
+| **会话批量** | `POST /api/v1/sessions/bulk-delete` | body `{session_ids, hard_delete}`，停止活跃进程后批量归档或硬删除并发布 `session.archived`，返回 `{deleted_count, freed_events}` |
+| **工作区** | `POST /api/v1/workspaces` / `DELETE /api/v1/workspaces/{wid}` | 创建（`clone` / `create` / `existing`）或移除工作区；`DELETE` 支持可选 `?delete_files=1` 安全删除磁盘目录（严格拒绝空路径、`/`、`$HOME`、`$MEWHUB_HOME`、`$DATA_DIR`、临时目录根、受保护目录祖先及符号链接），返回 `{deleted, workspace_id, files_deleted}` |
 | **Git** | `GET /api/v1/workspaces/{wid}/git/status` / `git/log` | 仓库状态与提交日志 |
 | **Git** | `GET /api/v1/workspaces/{wid}/git/diff` | 含未跟踪非忽略文件（≤200 KB/文件）及 `files_changed`、`total_additions`、`total_deletions` |
 | **Git** | `POST .../git/stage`、`commit`、`push`、`pull`、`checkout`、`sync` | 暂存、提交、推送、拉取、切换/新建分支、一键提交并推送 |
 | **Git** | `GET /api/v1/workspaces/{wid}/git/branches` | 列出本地与远程分支 |
 | **GitHub PR** | `POST /api/v1/workspaces/{wid}/github/pr` | 使用金库 GitHub Token 创建 Pull Request（走配置的 `UpstreamProxy`） |
 
-#### 6.2 多入站协议桥接与代理协议
+#### 6.2 v2.2.0 系统监控、存储管理、Codex 斜杠命令与自动更新端点
+
+所有端点均需认证（Bearer + `X-MewHub-DPoP`），并在 `GET /api/v1/node/capabilities` 的 `features` 中通过 `node_metrics_v1`、`storage_mgmt_v1`、`codex_slash_v1`、`auto_update_v1` 声明能力：
+
+| 分类 | 方法与路径 / RPC | 说明 |
+|---|---|---|
+| **系统监控** | `GET /api/v1/node/metrics` / RPC `node.metrics` | 返回 `NodeMetricsSnapshot`（`hostname`、`os`、`arch`、`kernel`、`uptime_sec`、`go_version`、`pack_version`、`codex_version`、`active_sessions`、`running_turns`、`process_rss_bytes`、`goroutines`、`cpu`、`memory`、`disk` 与 60 点 `history` 环形缓冲，每 5s 采样） |
+| **存储总览** | `GET /api/v1/storage/overview` | 汇总 `data_dir_bytes`、`db_bytes`、`blobs_bytes`、`blobs_count`、`runtimes_bytes`、`releases_bytes`、`staging_bytes`、`scratch_dir` / `scratch_bytes` / `scratch_file_count`、`workspaces_total_bytes`、`disk_total_bytes` / `disk_free_bytes`，以及 `workspaces`、`scratch_files`、`sessions` 明细 |
+| **临时缓存** | `GET /api/v1/storage/scratch` | 列出 `$DATA_DIR/scratch`（`_none` 工作区）文件与子目录（最多 500 项，跳过符号链接） |
+| **临时缓存** | `GET /api/v1/storage/scratch/file?path=<rel>` | 预览最多 128 KiB 文本内容（返回 `{path, content, size_bytes, truncated, is_binary}`）；严格拦截 `..`、绝对路径与符号链接逃逸（403） |
+| **临时缓存** | `DELETE /api/v1/storage/scratch`（`?path=<rel>` 或 `?all=1`） | 删除单个临时文件/子目录或清空目录内容（永不删除 `scratch` 根目录本身），返回 `{ok, freed_bytes, removed_count}` |
+| **项目清理** | `POST /api/v1/storage/workspaces/{wid}/clean` | body `{categories?: [...]}`，仅清理已登记项目的可再生缓存目录：`node_modules`、`build`、`dart_tool`（`.dart_tool`）、`target`、`pycache`（`__pycache__`）、`dist`、`gradle`（`.gradle`），返回 `{freed_bytes, removed_paths}` |
+| **存储维护** | `POST /api/v1/storage/prune` | body `{blobs, staging, archived_sessions, scratch, vacuum_db}`（按先清归档会话再清无引用 Blobs 顺序执行），返回 `{freed_bytes, purged_sessions, removed_blobs, vacuumed}` |
+| **斜杠命令** | `POST /api/v1/sessions/{sid}/compact` / RPC `session.compact` | 优先调用 Codex `thread/compact`（成功发 `system.notice` `context_compacted`），不支持时自动回退结构化压缩回合；返回 `{ok, mode: "native"|"turn_fallback", turn_id?}` |
+| **斜杠命令** | `POST /api/v1/sessions/{sid}/review` / RPC `session.review` | body `{instructions?, base_branch?}`，优先调用 Codex `review/start`（inline），不支持时回退结构化代码审查回合；返回 `{ok, mode, turn_id?}` |
+| **自动更新** | `GET /api/v1/admin/update-policy` | 返回当前持久化更新策略 `{policy, pack_status}` |
+| **自动更新** | `PUT /api/v1/admin/update-policy` | 局部更新 `{auto_check_enabled, auto_apply_enabled, check_interval_hours, channel, mirror_prefix}`（间隔自动钳制到 `[6, 720]` 小时，默认 `24`）并写入配置 |
+| **更新检查** | `POST /api/v1/admin/upgrade/check` | body `{force?, mirror?}`，通过 CDN + `ETag` 检查最新版本（支持冷却与退避复用缓存），返回最新 `PackStatus` |
+| **热更新** | `POST /api/v1/admin/upgrade` | body `{channel?, mirror?, force?, target_version?}`，支持升级到最新或指定 `target_version`（严格校验防注入，并发升级返回 `409 Conflict`） |
+
+> **Work 输入框原生斜杠命令面板（`Actions`）**：内置悬浮圆角命令卡（模糊搜索、`↑↓ / Enter / Tab / Esc`），包含 14 条命令：`/compact`、`/review`、`/plan`、`/init`、`/status`、`/new`、`/fork`、`/checkpoint`、`/rollback`、`/mcp`、`/metrics`、`/storage`、`/export`、`/stop`。已有可视化按钮的命令（如 `/model`、`/effort`、`/approvals`、`/ultra`、`/agents`、`/skills`、`/diff`）不会重复出现在面板中，但手动输入时仍兼容识别并跳转。
+
+#### 6.3 多入站协议桥接与代理协议
 
 所有桥接路由均支持 `Authorization: Bearer <token>`、`x-api-key` 或 `x-goog-api-key`，共享 `AllowedProviders` 校验、预算熔断与响应脱敏：
 
@@ -185,11 +208,13 @@ Codex 策略映射：
 
 ---
 
-### 7. 统一拓展包实时更新与自动回滚
+### 7. 统一拓展包实时更新、抗限流调度与自动回滚
 
 MewHub 服务端（`mewhubd`、`mewhubctl`、`mewhub-watchdog`）与固定版本 `codex` CLI 打包为统一的 **`MewHub-WorkPack`** 发布在 GitHub Releases：
 
-- **一键在线热更新**：服务端按 `下载 → SHA-256 / Ed25519 验签 → 解压 → 排空活跃会话 → 原子切换 current/previous 软链` 完成无损升级；
+- **智能自动检查与空闲应用（v2.2.0）**：支持按 `[6h–720h]`（默认 `24h`，附 5%–15% 随机抖动）定期检查，发现新版本广播 `pack.update_available` 事件并在客户端展示版本兼容横幅；开启 `auto_apply_enabled` 后仅在无活跃回合时自动应用（若节点忙碌则每 5 分钟复检空闲状态，不重复请求 GitHub）。
+- **抗 GitHub 限流设计**：默认直连 GitHub Release CDN 静态资产 `workpack-manifest.json`（不消耗 `api.github.com` 60 次/小时配额），配合 `ETag` / `If-None-Match`（`304 Not Modified` 复用本地缓存）、5 分钟检查冷却以及 `403` / `429` / 低配额时的 `Retry-After` 与 `X-RateLimit-Reset` 持久化退避。
+- **一键在线热更新与指定版本回装**：服务端按 `下载 → SHA-256 / Ed25519 验签 → 解压 → 排空活跃会话 → 原子切换 current/previous 软链` 完成无损升级，支持 `target_version` 指定版本；
 - **手机离线中转升级**：服务器无法直连 GitHub 时，可由手机通过分片上传接口中转推送并自动验签安装；
 - **两阶段试用期（`TENTATIVE`）自动回滚**：试用期内连续崩溃 2 次自动切回 `previous` 并拉黑故障版本（`bad-versions.json`）。
 
@@ -221,7 +246,7 @@ mewhubctl rollback               # 立即回滚到上一可用 WorkPack 版本
 
 ## English Guide
 
-**MewHub Remote Work Mode** lets you drive an AI coding agent (**OpenAI Codex CLI** bundled inside `MewHub-WorkPack`) on your own Linux/macOS server, VPS, NAS, or Docker host right from MewHub on Android and iOS—with one-click SSH deployment, a strict single-active-node model, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Agents/Skills managers, Git/GitHub PR workflows, diff stats, Shadow Git checkpoints, loopback previews, and a zero-leak multi-inbound vault proxy.
+**MewHub Remote Work Mode** lets you drive an AI coding agent (**OpenAI Codex CLI** bundled inside `MewHub-WorkPack`) on your own Linux/macOS server, VPS, NAS, or Docker host right from MewHub on Android, iOS, Windows, Linux, and macOS—with one-click SSH deployment, a strict single-active-node model, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Agents/Skills managers, Codex native slash commands (`Actions`), Git/GitHub PR workflows, diff stats, Shadow Git checkpoints, loopback previews, live node telemetry, storage & cache management, smart rate-limit-proof auto-updates, and a zero-leak multi-inbound vault proxy.
 
 ### 1. Server Deployment
 
@@ -269,11 +294,27 @@ Optional flags: `--port <PORT>`, `--domain <DOMAIN>`, `--mirror <PREFIX>`, `--wi
     - Anthropic Messages: `budget_tokens` = `1024` / `2048` / `6144` / `16384` / `28672` / `32768` (bumps `max_tokens = budget + 4096` if `<= budget`, deletes `temperature`)
     - Google Gemini: `gemini-3` maps to `thinkingLevel` (`MINIMAL` / `LOW` / `MEDIUM` / `HIGH`, with `xhigh`/`max` → `HIGH`); other models map to `thinkingBudget`.
 
-### 5. v2.1.0 REST, RPC & Multi-Inbound Bridge Endpoints
+### 5. REST, RPC & Multi-Inbound Bridge Endpoints (v2.1.0 / v2.2.0)
 
 - **Agents**: `GET /api/v1/agents`, `GET /api/v1/sessions/{sid}/agents`, `GET /api/v1/sessions/{sid}/agents/{aid}`, `POST /api/v1/sessions/{sid}/agents`, `POST /api/v1/sessions/{sid}/agents/{aid}/cancel`; RPC: `agent.list`, `agent.spawn`, `agent.cancel`.
 - **Skills**: `GET /api/v1/skills` (`?workspace_id=...`), `POST /api/v1/skills`, `PUT /api/v1/skills/{slug}`, `DELETE /api/v1/skills/{slug}` (scans custom/vault, workspace `.agents/skills`, `.codex/skills`, `skills`, and `~/.codex/skills` for `SKILL.md`; disabled state saved in `.disabled.json`).
-- **Sessions & Workspaces**: `PATCH /api/v1/sessions/{sid}` (`session.update`), `POST /api/v1/sessions/{sid}/fork` (`session.fork`), `POST /api/v1/sessions/{sid}/budget/topup`, `POST /api/v1/workspaces`, `DELETE /api/v1/workspaces/{wid}`.
+- **Sessions & Workspaces**: `PATCH /api/v1/sessions/{sid}` (`session.update`), `POST /api/v1/sessions/{sid}/fork` (`session.fork`), `POST /api/v1/sessions/{sid}/budget/topup`, `POST /api/v1/sessions/bulk-delete` (`{session_ids, hard_delete}` → `{deleted_count, freed_events}`), `POST /api/v1/workspaces`, `DELETE /api/v1/workspaces/{wid}` (optional `?delete_files=1` safely refuses empty paths, `/`, `$HOME`, `$MEWHUB_HOME`, `$DATA_DIR`, temp roots, protected ancestors, and symlinks; returns `{deleted, workspace_id, files_deleted}`).
+- **Node Telemetry (v2.2.0 · `node_metrics_v1`)**: `GET /api/v1/node/metrics` (RPC `node.metrics`) returning `NodeMetricsSnapshot` (`hostname`, `os`, `arch`, `kernel`, `uptime_sec`, `go_version`, `pack_version`, `codex_version`, `active_sessions`, `running_turns`, `process_rss_bytes`, `goroutines`, `cpu`, `memory`, `disk`, and 60-point `history` ring buffer sampled every 5s).
+- **Storage & Scratch Cache (v2.2.0 · `storage_mgmt_v1`)**:
+  - `GET /api/v1/storage/overview` (returns DB, Blobs, Runtimes, Releases, Staging, Scratch, Disk, `workspaces`, `scratch_files`, and `sessions` sizes).
+  - `GET /api/v1/storage/scratch` (lists `$DATA_DIR/scratch`, max 500 entries, skips symlinks).
+  - `GET /api/v1/storage/scratch/file?path=<rel>` (previews up to 128 KiB text with binary detection; strictly rejects path traversal and symlink escape with `403`).
+  - `DELETE /api/v1/storage/scratch` (`?path=<rel>` or `?all=1`; preserves the scratch root directory itself).
+  - `POST /api/v1/storage/workspaces/{wid}/clean` (`{categories?: ["node_modules","build","dart_tool","target","pycache","dist","gradle"]}` → `{freed_bytes, removed_paths}`).
+  - `POST /api/v1/storage/prune` (`{blobs, staging, archived_sessions, scratch, vacuum_db}` → `{freed_bytes, purged_sessions, removed_blobs, vacuumed}`).
+- **Codex Native Slash Commands (v2.2.0 · `codex_slash_v1`)**:
+  - `POST /api/v1/sessions/{sid}/compact` (RPC `session.compact`) and `POST /api/v1/sessions/{sid}/review` (RPC `session.review`, body `{instructions?, base_branch?}`). Tries native Codex `thread/compact` / `review/start` (inline), falling back transparently to a structured turn; returns `{ok, mode: "native"|"turn_fallback", turn_id?}`.
+  - The Work Composer **Actions** palette provides live fuzzy search and `↑↓ / Enter / Tab / Esc` navigation for 14 native commands (`/compact`, `/review`, `/plan`, `/init`, `/status`, `/new`, `/fork`, `/checkpoint`, `/rollback`, `/mcp`, `/metrics`, `/storage`, `/export`, `/stop`), intentionally omitting controls that already have dedicated UI buttons (`/model`, `/effort`, `/approvals`, `/ultra`, `/agents`, `/skills`, `/diff`) while keeping manual typing compatible.
+- **Smart Auto-Update Policy & Checks (v2.2.0 · `auto_update_v1`)**:
+  - `GET /api/v1/admin/update-policy` → `{policy, pack_status}`.
+  - `PUT /api/v1/admin/update-policy` (partial `{auto_check_enabled, auto_apply_enabled, check_interval_hours, channel, mirror_prefix}`; clamps interval to `[6, 720]` hours, default `24`).
+  - `POST /api/v1/admin/upgrade/check` (`{force?, mirror?}`) → CDN + `ETag` check returning updated `PackStatus`.
+  - `POST /api/v1/admin/upgrade` (`{channel?, mirror?, force?, target_version?}`) → upgrades to latest or validated `target_version` (`409 Conflict` if already upgrading).
 - **Git & GitHub**: `GET .../git/status`, `GET .../git/diff` (includes untracked non-ignored files up to 200 KB/file + `files_changed` / `total_additions` / `total_deletions`), `GET .../git/log`, `GET .../git/branches`, `POST .../git/stage`, `commit`, `push`, `pull`, `checkout`, `sync`, and `POST /api/v1/workspaces/{wid}/github/pr`.
 - **Multi-Inbound Protocol Bridge** (accepts Bearer, `x-api-key`, or `x-goog-api-key`):
   - `GET /p/{provider_id}/v1/models`
@@ -283,9 +324,11 @@ Optional flags: `--port <PORT>`, `--domain <DOMAIN>`, `--mirror <PREFIX>`, `--wi
   - `POST /p/{provider_id}/v1beta/models/{model_action}` (`:generateContent` / `:streamGenerateContent`)
 - **Proxy Protocols**: Server bridge (`SetDefaultUpstreamProxy`) supports `http://`, `https://`, `socks5://`, and `socks5h://` (with auth). Flutter client (`ProxyConfig` / `Net`) supports `http://`, `https://` (TLS-to-proxy `CONNECT` keeping pinned SPKI for target TLS), `socks5://`, `socks5h://`, `socks4://`, and `socks4a://`.
 
-### 6. Live WorkPack Updates & `mewhubctl`
+### 6. Live WorkPack Updates, Rate-Limit Protection & `mewhubctl`
 
 Both initial install and OTA updates use **`MewHub-WorkPack`** with atomic `current`/`previous` symlink swaps, mobile-relayed chunked upload for firewalled hosts, and two-stage **`TENTATIVE`** trial rollback (`bad-versions.json`).
+
+In v2.2.0, the updater adds **rate-limit-proof CDN checks** (fetches static `workpack-manifest.json` instead of the 60 req/hr REST API, sends `If-None-Match` for `304 Not Modified` reuse, enforces a 5-minute cooldown and 5%–15% jitter, and backs off persistently on `403`/`429` or low remaining quota using `Retry-After`/`X-RateLimit-Reset`), **idle-only auto-apply** (defers every 5 minutes when turns are running without re-polling GitHub), `pack.update_available` broadcast events, and `target_version` installs.
 
 ```bash
 mewhubctl status                 # Service health, WorkPack/Codex version, security tier

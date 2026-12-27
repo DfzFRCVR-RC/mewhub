@@ -20,6 +20,7 @@ import (
 	"github.com/mizaawa/mewhub/server/internal/bridge"
 	"github.com/mizaawa/mewhub/server/internal/config"
 	"github.com/mizaawa/mewhub/server/internal/engine"
+	"github.com/mizaawa/mewhub/server/internal/metrics"
 	"github.com/mizaawa/mewhub/server/internal/notify"
 	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/sandbox"
@@ -77,6 +78,7 @@ type Server struct {
 	engines      *engine.Registry
 	notifier     *notify.Dispatcher
 	previews     *workspace.PreviewManager
+	metrics      *metrics.Collector
 	sandboxProbe sandbox.ProbeResult
 	loopBreaker  *sandbox.LoopBreaker
 	killSwitch   *sandbox.KillSwitch
@@ -123,8 +125,14 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.1.0"
+		opts.PackVersion = "2.2.0"
 	}
+
+	collector := metrics.NewCollector(metrics.Options{
+		DataDir:      opts.Paths.DataDir,
+		PackVersion:  opts.PackVersion,
+		CodexVersion: opts.CodexVersion,
+	})
 
 	s := &Server{
 		cfg:          opts.Config,
@@ -141,6 +149,7 @@ func NewServer(opts Options) *Server {
 		engines:      opts.Engines,
 		notifier:     opts.Notifier,
 		previews:     opts.Previews,
+		metrics:      collector,
 		sandboxProbe: opts.SandboxProbe,
 		loopBreaker:  sandbox.NewLoopBreaker(4, 60*time.Second),
 		packVersion:  opts.PackVersion,
@@ -179,8 +188,31 @@ func NewServer(opts Options) *Server {
 	})
 
 	s.transport = protocol.NewTransport(s.hub, s.dispatchRPC)
+	if s.updater != nil {
+		s.updater.SetPolicy(updater.UpdatePolicy{
+			AutoCheckEnabled:   s.cfg.AutoUpdateCheck,
+			AutoApplyEnabled:   s.cfg.AutoUpdateApply,
+			CheckIntervalHours: config.ClampUpdateIntervalHours(s.cfg.AutoUpdateIntervalHours),
+			Channel:            s.cfg.UpdateChannel,
+			MirrorPrefix:       s.cfg.MirrorPrefix,
+		})
+		s.updater.SetOnUpdateAvailable(func(st updater.PackStatus) {
+			if s.hub != nil {
+				_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", "pack.update_available", map[string]any{
+					"pack_status": st,
+				})
+			}
+		})
+	}
 	s.registerRoutes()
 	return s
+}
+
+// HasActiveTurns reports whether any session currently has an active turn running.
+func (s *Server) HasActiveTurns() bool {
+	s.workMu.Lock()
+	defer s.workMu.Unlock()
+	return len(s.activeTurns) > 0
 }
 
 // Handler returns the root http.Handler.
@@ -188,8 +220,11 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
-// Shutdown cleanly closes all running engine workers and flushes the Hub.
+// Shutdown cleanly closes all running engine workers, stops metrics collection, and flushes the Hub.
 func (s *Server) Shutdown(ctx context.Context) {
+	if s.metrics != nil {
+		s.metrics.Close()
+	}
 	_ = s.hardKillAll(ctx)
 	s.hub.Close()
 }
@@ -275,6 +310,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 			Channel:         s.cfg.UpdateChannel,
 			ProtocolVersion: protocol.ProtocolVersion,
 			State:           "confirmed",
+			Policy:          s.fallbackUpdatePolicy(),
 		}
 	}
 
@@ -311,6 +347,10 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 			"full_bypass_policy",
 			"skills_crud_v1",
 			"github_git_ops_v1",
+			"node_metrics_v1",
+			"storage_mgmt_v1",
+			"codex_slash_v1",
+			"auto_update_v1",
 		},
 	}
 }
@@ -325,9 +365,18 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated routes (Bearer + X-MewHub-DPoP).
 	s.mux.HandleFunc("GET /api/v1/node/capabilities", s.requireAuth(s.handleCapabilities))
+	s.mux.HandleFunc("GET /api/v1/node/metrics", s.requireAuth(s.handleNodeMetrics))
 	s.mux.HandleFunc("GET /api/v1/capabilities", s.requireAuth(s.handleCapabilities))
 	s.mux.HandleFunc("GET /api/v1/devices", s.requireAuth(s.handleListDevices))
 	s.mux.HandleFunc("DELETE /api/v1/devices/{device_id}", s.requireAuth(s.handleRevokeDevice))
+
+	// Storage overview, scratch cache browser, workspace cleaning, and pruning.
+	s.mux.HandleFunc("GET /api/v1/storage/overview", s.requireAuth(s.handleStorageOverview))
+	s.mux.HandleFunc("GET /api/v1/storage/scratch", s.requireAuth(s.handleListScratch))
+	s.mux.HandleFunc("GET /api/v1/storage/scratch/file", s.requireAuth(s.handleReadScratchFile))
+	s.mux.HandleFunc("DELETE /api/v1/storage/scratch", s.requireAuth(s.handleDeleteScratch))
+	s.mux.HandleFunc("POST /api/v1/storage/workspaces/{wid}/clean", s.requireAuth(s.handleCleanWorkspace))
+	s.mux.HandleFunc("POST /api/v1/storage/prune", s.requireAuth(s.handleStoragePrune))
 
 	// Realtime channels.
 	s.mux.HandleFunc("GET /api/v1/ws", s.requireAuth(s.handleWS))
@@ -338,6 +387,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/agents", s.requireAuth(s.handleListAllAgents))
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/v1/sessions", s.requireAuth(s.handleCreateSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/bulk-delete", s.requireAuth(s.handleBulkDeleteSessions))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}", s.requireAuth(s.handleGetSession))
 	s.mux.HandleFunc("PATCH /api/v1/sessions/{sid}", s.requireAuth(s.handleUpdateSession))
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{sid}", s.requireAuth(s.handleArchiveSession))
@@ -350,6 +400,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/steer", s.requireAuth(s.handleSteerREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/interrupt", s.requireAuth(s.handleInterruptREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/fork", s.requireAuth(s.handleForkREST))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/compact", s.requireAuth(s.handleCompactSession))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/review", s.requireAuth(s.handleReviewSession))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/kill", s.requireAuth(s.handleKillSessionREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/budget/topup", s.requireAuth(s.handleBudgetTopUp))
 	s.mux.HandleFunc("POST /api/v1/approvals/{aid}/respond", s.requireAuth(s.handleApprovalRespondREST))
@@ -357,6 +409,7 @@ func (s *Server) registerRoutes() {
 
 	// Skills discovery & CRUD.
 	s.mux.HandleFunc("GET /api/v1/skills", s.requireAuth(s.handleListSkills))
+	s.mux.HandleFunc("GET /api/v1/skills/{$}", s.requireAuth(s.handleListSkills))
 	s.mux.HandleFunc("POST /api/v1/skills", s.requireAuth(s.handleCreateSkill))
 	s.mux.HandleFunc("PUT /api/v1/skills/{slug}", s.requireAuth(s.handleUpdateSkill))
 	s.mux.HandleFunc("DELETE /api/v1/skills/{slug}", s.requireAuth(s.handleDeleteSkill))
@@ -404,6 +457,9 @@ func (s *Server) registerRoutes() {
 	// WorkPack updates, drain, wipe, kill switch.
 	s.mux.HandleFunc("GET /api/v1/pack/status", s.requireAuth(s.handlePackStatus))
 	s.mux.HandleFunc("GET /api/v1/admin/pack/status", s.requireAuth(s.handlePackStatus))
+	s.mux.HandleFunc("GET /api/v1/admin/update-policy", s.requireAuth(s.handleGetUpdatePolicy))
+	s.mux.HandleFunc("PUT /api/v1/admin/update-policy", s.requireAuth(s.handlePutUpdatePolicy))
+	s.mux.HandleFunc("POST /api/v1/admin/upgrade/check", s.requireAuth(s.handleAdminUpgradeCheck))
 	s.mux.HandleFunc("POST /api/v1/admin/upgrade", s.requireAuth(s.handleAdminUpgrade))
 	s.mux.HandleFunc("PUT /api/v1/admin/upgrade/upload", s.requireAuth(s.handleAdminUpgradeUpload))
 	s.mux.HandleFunc("POST /api/v1/admin/upgrade/upload", s.requireAuth(s.handleAdminUpgradeUpload))
@@ -635,6 +691,29 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 		}
 		return map[string]any{"ok": true, "level": level}, s.killSwitch.Trigger(ctx, level, p.SessionID)
 
+	case "node.metrics":
+		return s.nodeMetricsSnapshot(), nil
+
+	case "session.compact":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		return s.compactSession(ctx, p.SessionID)
+
+	case "session.review":
+		var p struct {
+			SessionID    string `json:"session_id"`
+			Instructions string `json:"instructions"`
+			BaseBranch   string `json:"base_branch"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		return s.reviewSession(ctx, p.SessionID, p.Instructions, p.BaseBranch)
+
 	default:
 		return nil, fmt.Errorf("unknown rpc method: %s", frame.Method)
 	}
@@ -665,12 +744,15 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	if approvalPolicy == "" {
 		approvalPolicy = s.cfg.DefaultApprovalPolicy
 	}
-	if strings.TrimSpace(reasoningEffort) == "" {
-		reasoningEffort = "medium"
-	} else {
-		reasoningEffort = strings.ToLower(strings.TrimSpace(reasoningEffort))
-	}
+	rawEffortExplicit := strings.TrimSpace(reasoningEffort) != ""
+	tierExplicitUltra := strings.EqualFold(strings.TrimSpace(executionTier), "ultra")
+	reasoningEffort = normalizeSessionEffort(reasoningEffort)
 	executionTier = engine.NormalizeExecutionTier(executionTier)
+	if engine.IsUltraEffort(reasoningEffort) {
+		executionTier = "ultra"
+	} else if rawEffortExplicit && isStandardEffortLevel(reasoningEffort) && !tierExplicitUltra {
+		executionTier = "standard"
+	}
 	if title == "" {
 		title = "Work session in " + ws.Name
 	}
@@ -724,16 +806,21 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 			opts.ModelRef = &normalized
 		}
 	}
-	if opts.ReasoningEffort != nil {
-		e := strings.ToLower(strings.TrimSpace(*opts.ReasoningEffort))
-		if e == "" {
-			e = "medium"
-		}
-		opts.ReasoningEffort = &e
-	}
+	tierExplicitUltra := opts.ExecutionTier != nil && strings.EqualFold(strings.TrimSpace(*opts.ExecutionTier), "ultra")
 	if opts.ExecutionTier != nil {
 		t := engine.NormalizeExecutionTier(*opts.ExecutionTier)
 		opts.ExecutionTier = &t
+	}
+	if opts.ReasoningEffort != nil {
+		e := normalizeSessionEffort(*opts.ReasoningEffort)
+		opts.ReasoningEffort = &e
+		if engine.IsUltraEffort(e) {
+			t := "ultra"
+			opts.ExecutionTier = &t
+		} else if isStandardEffortLevel(e) && !tierExplicitUltra {
+			t := "standard"
+			opts.ExecutionTier = &t
+		}
 	}
 	updated, err := s.store.UpdateSessionFields(sessionID, opts)
 	if err != nil {
@@ -769,7 +856,10 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	if rawEffort == "" {
 		rawEffort = strings.ToLower(strings.TrimSpace(sess.ReasoningEffort))
 	}
-	normalizedEffort := engine.NormalizeReasoningEffort(rawEffort)
+	if engine.IsUltraEffort(rawEffort) {
+		effectiveTier = "ultra"
+	}
+	normalizedEffort := engine.MapCodexReasoningEffort(rawEffort)
 	sandboxClass := engine.NormalizeCodexSandboxMode(effectivePolicy, "")
 
 	wantSig := workerLaunchSig{
@@ -940,14 +1030,23 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 	if effectivePolicy == "" {
 		effectivePolicy = sess.ApprovalPolicy
 	}
-	effectiveEffort := strings.ToLower(strings.TrimSpace(reasoningEffort))
-	if effectiveEffort == "" {
-		effectiveEffort = strings.ToLower(strings.TrimSpace(sess.ReasoningEffort))
-	}
-	if effectiveEffort == "" {
-		effectiveEffort = "medium"
+	effortExplicit := strings.TrimSpace(reasoningEffort) != ""
+	tierExplicit := strings.TrimSpace(executionTier) != ""
+	tierExplicitUltra := strings.EqualFold(strings.TrimSpace(executionTier), "ultra")
+	effectiveEffort := normalizeSessionEffort(reasoningEffort)
+	if !effortExplicit {
+		effectiveEffort = normalizeSessionEffort(sess.ReasoningEffort)
 	}
 	effectiveTier := engine.NormalizeExecutionTier(firstNonEmpty(executionTier, sess.ExecutionTier))
+	if effortExplicit {
+		if engine.IsUltraEffort(effectiveEffort) {
+			effectiveTier = "ultra"
+		} else if isStandardEffortLevel(effectiveEffort) && !tierExplicitUltra {
+			effectiveTier = "standard"
+		}
+	} else if engine.IsUltraEffort(effectiveEffort) && !tierExplicit {
+		effectiveTier = "ultra"
+	}
 
 	var upd protocol.SessionUpdate
 	metaChanged := false
@@ -965,11 +1064,11 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 		upd.ApprovalPolicy = &effectivePolicy
 		metaChanged = true
 	}
-	if strings.TrimSpace(reasoningEffort) != "" && effectiveEffort != sess.ReasoningEffort {
+	if effortExplicit && effectiveEffort != sess.ReasoningEffort {
 		upd.ReasoningEffort = &effectiveEffort
 		metaChanged = true
 	}
-	if strings.TrimSpace(executionTier) != "" && effectiveTier != sess.ExecutionTier {
+	if effectiveTier != sess.ExecutionTier {
 		upd.ExecutionTier = &effectiveTier
 		metaChanged = true
 	}
@@ -1227,6 +1326,90 @@ func (s *Server) forkSession(ctx context.Context, sourceSessionID, title string,
 		"session": forked,
 	})
 	return forked, nil
+}
+
+func (s *Server) compactSession(ctx context.Context, sessionID string) (map[string]any, error) {
+	if _, err := s.store.GetSession(sessionID); err != nil {
+		return nil, err
+	}
+	s.workMu.Lock()
+	w := s.workers[sessionID]
+	s.workMu.Unlock()
+
+	if cw, ok := w.(engine.CompactableWorker); ok {
+		if err := cw.CompactThread(ctx); err == nil {
+			_, _ = s.hub.Publish(sessionID, "", "", protocol.EventSystemNotice, map[string]any{
+				"severity": "info",
+				"code":     "context_compacted",
+				"message":  "Context compacted natively via Codex app-server.",
+			})
+			return map[string]any{"ok": true, "mode": "native"}, nil
+		}
+	}
+
+	const compactPrompt = "Summarize the conversation so far concisely into a compact handoff context: goals, decisions made, files modified, current status, and open next steps."
+	res, err := s.startTurnWithTier(ctx, sessionID, compactPrompt, nil, "", "", "", "", "")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":      true,
+		"mode":    "turn_fallback",
+		"turn_id": res["turn_id"],
+	}, nil
+}
+
+func (s *Server) reviewSession(ctx context.Context, sessionID, instructions, baseBranch string) (map[string]any, error) {
+	if _, err := s.store.GetSession(sessionID); err != nil {
+		return nil, err
+	}
+	instructions = strings.TrimSpace(instructions)
+	baseBranch = strings.TrimSpace(baseBranch)
+
+	s.workMu.Lock()
+	w := s.workers[sessionID]
+	s.workMu.Unlock()
+
+	if rw, ok := w.(engine.ReviewableWorker); ok {
+		if turnID, err := rw.StartReview(ctx, instructions, baseBranch); err == nil {
+			s.workMu.Lock()
+			s.activeTurns[sessionID] = turnID
+			s.workMu.Unlock()
+			_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
+			_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventSessionStateChanged, map[string]any{
+				"state":   protocol.SessionStateRunning,
+				"turn_id": turnID,
+				"mode":    "review",
+			})
+			s.publishSessionUpdated(sessionID)
+			return map[string]any{
+				"ok":      true,
+				"mode":    "native",
+				"turn_id": turnID,
+			}, nil
+		}
+	}
+
+	var prompt strings.Builder
+	if baseBranch != "" {
+		fmt.Fprintf(&prompt, "Perform a focused code review comparing the current working tree and commits against base branch `%s` (`git diff %s...HEAD` and `git status`).", baseBranch, baseBranch)
+	} else {
+		prompt.WriteString("Perform a focused code review of the current uncommitted working tree changes (`git status` and `git diff`).")
+	}
+	prompt.WriteString(" Identify bugs, security issues, edge cases, and test gaps with concise file/line references. Do not modify files.")
+	if instructions != "" {
+		fmt.Fprintf(&prompt, "\n\nAdditional focus instructions:\n%s", instructions)
+	}
+
+	res, err := s.startTurnWithTier(ctx, sessionID, prompt.String(), nil, "", "", "", "", "")
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":      true,
+		"mode":    "turn_fallback",
+		"turn_id": res["turn_id"],
+	}, nil
 }
 
 func (s *Server) respondApproval(ctx context.Context, approvalID, sessionID, decision, steerText, deviceID string) error {
@@ -1557,6 +1740,31 @@ func splitModelRef(ref string) (providerID, modelID string) {
 		return p, m
 	}
 	return "", ref
+}
+
+func normalizeSessionEffort(raw string) string {
+	e := strings.ToLower(strings.TrimSpace(raw))
+	switch e {
+	case "":
+		return "high"
+	case "min":
+		return "minimal"
+	case "med", "middle", "moddle":
+		return "medium"
+	case "x_high":
+		return "xhigh"
+	default:
+		return e
+	}
+}
+
+func isStandardEffortLevel(effort string) bool {
+	switch effort {
+	case "low", "medium", "high", "xhigh", "max":
+		return true
+	default:
+		return false
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

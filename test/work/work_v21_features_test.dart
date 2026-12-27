@@ -585,19 +585,24 @@ void main() {
         await _frames(tester, 10);
         expect(policy, WorkApprovalPolicy.fullBypass);
 
-        // Open reasoning effort dropdown and verify all 6 levels, then pick xHigh.
+        // Open reasoning effort dropdown and verify all 6 unified levels, then pick xHigh.
+        expect(find.byKey(const ValueKey('work-composer-ultra')), findsNothing);
         await tester.tap(find.byKey(const ValueKey('work-composer-reasoning')));
         await _frames(tester, 10);
-        for (final label in ['关闭', '极低', '低', '中', '高', '超高']) {
+        for (final label in ['Low', 'Medium', 'High', 'xHigh', 'Max', '✦ Ultra']) {
           expect(find.text(label), findsWidgets);
         }
-        await tester.tap(find.text('超高').last);
+        await tester.tap(find.text('xHigh').last);
         await _frames(tester, 10);
         expect(effort, WorkReasoningEffort.xhigh);
+        expect(tier, WorkExecutionTier.standard);
 
-        // Toggle Ultra multi-agent chip.
-        await tester.tap(find.byKey(const ValueKey('work-composer-ultra')));
-        await _frames(tester, 5);
+        // Select ✦ Ultra from the unified dropdown to enable Ultra multi-agent tier.
+        await tester.tap(find.byKey(const ValueKey('work-composer-reasoning')));
+        await _frames(tester, 10);
+        await tester.tap(find.text('✦ Ultra').last);
+        await _frames(tester, 10);
+        expect(effort, WorkReasoningEffort.ultra);
         expect(tier, WorkExecutionTier.ultra);
 
         // Scroll horizontal row to tap Skills pill.
@@ -674,7 +679,7 @@ void main() {
         expect(find.byKey(const ValueKey('work-skills-pill')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-diff-stats-pill')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-git-pill')), findsOneWidget);
-        expect(find.textContaining('✦ Ultra · 1 智能体'), findsOneWidget);
+        expect(find.textContaining('✦ 1 智能体'), findsOneWidget);
         expect(find.text('+18'), findsWidgets);
         expect(find.text('-5'), findsWidgets);
         expect(find.byType(WorkAgentActivityCard), findsOneWidget);

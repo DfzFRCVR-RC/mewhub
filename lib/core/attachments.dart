@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:image_picker_android/image_picker_android.dart';
 import 'package:image_picker_platform_interface/image_picker_platform_interface.dart';
@@ -19,6 +19,7 @@ import 'util.dart';
 /// AndroidX falls back to ACTION_OPEN_DOCUMENT when a photo-picker activity
 /// is not available, including older Android devices.
 void configureAndroidImagePicker() {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
   final platform = ImagePickerPlatform.instance;
   if (platform is ImagePickerAndroid) platform.useAndroidPhotoPicker = true;
 }
@@ -38,6 +39,7 @@ class Attachments {
   /// made in profile, assistant-avatar, and background-image screens with
   /// unsent chat attachments.
   static Future<int> recoverLostChatPhotos() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return 0;
     final marker = _pendingChatImagePick;
     if (!await marker.exists()) return 0;
 
@@ -98,6 +100,9 @@ class Attachments {
   }
 
   static Future<ImagePart?> takePhoto() async {
+    if (kIsWeb || (defaultTargetPlatform != TargetPlatform.android && defaultTargetPlatform != TargetPlatform.iOS)) {
+      return null;
+    }
     return _pickChatPhotos(() async {
       final f = await _picker.pickImage(source: ImageSource.camera, maxWidth: 2048, maxHeight: 2048, imageQuality: 88);
       if (f == null) return null;

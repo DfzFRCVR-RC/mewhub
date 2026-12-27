@@ -36,13 +36,13 @@ func buildChatCompletionsRequest(
 		out["max_tokens"] = v
 	}
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
-		effort := normalizeReasoningEffort(asString(reasoning["effort"]))
+		effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
 		if effort == "none" {
 			delete(out, "reasoning_effort")
 		} else if effort != "" {
 			out["reasoning_effort"] = effort
 		}
-	} else if effort := normalizeReasoningEffort(asString(req["reasoning_effort"])); effort != "" {
+	} else if effort := normalizeOutboundReasoningEffort(asString(req["reasoning_effort"])); effort != "" {
 		if effort == "none" {
 			delete(out, "reasoning_effort")
 		} else {

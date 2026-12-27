@@ -1,5 +1,7 @@
+import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 
 /// Local "reply finished" notifications. Permission is requested lazily,
@@ -10,25 +12,48 @@ class Notifier {
 
   static Future<void> init() async {
     if (_ready) return;
-    const settings = InitializationSettings(
-      android: AndroidInitializationSettings('@drawable/ic_stat_mewhub'),
-      iOS: DarwinInitializationSettings(
-        requestAlertPermission: false,
-        requestBadgePermission: false,
-        requestSoundPermission: false,
-      ),
-    );
-    await _plugin.initialize(settings: settings);
-    _ready = true;
+    try {
+      const settings = InitializationSettings(
+        android: AndroidInitializationSettings('@drawable/ic_stat_mewhub'),
+        iOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+        ),
+        macOS: DarwinInitializationSettings(
+          requestAlertPermission: false,
+          requestBadgePermission: false,
+          requestSoundPermission: false,
+        ),
+        linux: LinuxInitializationSettings(defaultActionName: 'Open MewHub'),
+        windows: WindowsInitializationSettings(
+          appName: 'MewHub',
+          appUserModelId: 'Mizaawa.MewHub.Desktop.1',
+          guid: 'd49b0314-ee7a-4626-bf79-97cdb8a991bb',
+        ),
+      );
+      await _plugin.initialize(settings: settings);
+      _ready = true;
+    } catch (_) {
+      // Headless or unsupported desktop notification daemons must not crash the app.
+    }
   }
 
   static Future<bool> requestPermission() async {
-    await init();
-    final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-    if (android != null) return await android.requestNotificationsPermission() ?? false;
-    final ios = _plugin.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>();
-    if (ios != null) return await ios.requestPermissions(alert: true, sound: true) ?? false;
-    return false;
+    try {
+      await init();
+      if (!_ready) return false;
+      final android = _plugin.resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
+      if (android != null) return await android.requestNotificationsPermission() ?? false;
+      final ios = _plugin.resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>();
+      if (ios != null) return await ios.requestPermissions(alert: true, sound: true) ?? false;
+      final macOS = _plugin.resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>();
+      if (macOS != null) return await macOS.requestPermissions(alert: true, sound: true) ?? false;
+      if (!kIsWeb && (Platform.isLinux || Platform.isWindows)) return true;
+      return false;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// [accent] tints the small icon and app name, matching the chosen theme colour.
@@ -40,6 +65,7 @@ class Notifier {
   }) async {
     try {
       await init();
+      if (!_ready) return;
       await _plugin.show(
         id: _notificationId(conversationId),
         title: title,
@@ -54,6 +80,9 @@ class Notifier {
             color: accent,
           ),
           iOS: const DarwinNotificationDetails(presentAlert: false, presentBanner: false),
+          macOS: const DarwinNotificationDetails(presentAlert: true, presentBanner: true, presentSound: true),
+          linux: const LinuxNotificationDetails(),
+          windows: const WindowsNotificationDetails(),
         ),
       );
     } catch (_) {}

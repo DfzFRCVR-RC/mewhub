@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/images/icon.png" width="112" alt="MewHub icon" />
   <h1>MewHub</h1>
-  <p>A warm, milk-white AI chat client for Android and iOS, built with Flutter.</p>
+  <p>A warm, milk-white AI chat &amp; remote work client for Android, iOS, Windows, Linux, and macOS, built with Flutter.</p>
   <p>
     <a href="https://github.com/mizaawa/mewhub/actions/workflows/ci.yml"><img src="https://github.com/mizaawa/mewhub/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <a href="https://github.com/mizaawa/mewhub/releases/latest"><img src="https://img.shields.io/github/v/release/mizaawa/mewhub?include_prereleases" alt="Release" /></a>
@@ -13,7 +13,7 @@
 
 ## 中文
 
-MewHub 是一个多供应商 AI 聊天客户端，功能参考 [RikkaHub](https://github.com/rikkahub/rikkahub)，用 Flutter 重写以同时支持 Android 与 iOS。界面是奶白色系，动画贯穿全程。
+MewHub 是一个多供应商 AI 聊天客户端与远端代理式编程工作区，功能参考 [RikkaHub](https://github.com/rikkahub/rikkahub)，用 Flutter 重写以同时支持 **Android、iOS、Windows、Linux 与 macOS**。界面是奶白色系，动画贯穿全程。
 
 > **推广 · [Zako AI](https://zakoapi.ai)**：在「设置 → 供应商」中选择 Zako AI，填写 API Key 即可使用。内置 API 地址为 `https://api.zakoapi.ai`，无需添加 `/v1`。
 
@@ -21,7 +21,7 @@ MewHub 是一个多供应商 AI 聊天客户端，功能参考 [RikkaHub](https:
 
 - **四种协议原生实现**：OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini，全部流式输出
 - **任意第三方 API**：自定义 Base URL / 路径 / 请求头 / 请求体，多 Key 轮询，余额查询；内置 DeepSeek、OpenRouter、硅基流动、月之暗面、百炼、火山、智谱、xAI、Ollama 等模板
-- **导入配置**：扫码 / 剪贴板导入，兼容 RikkaHub 的 `ai-provider:v1:` 分享码与通用 JSON
+- **导入配置**：扫码 / 剪贴板导入（Windows/Linux 提供文本粘贴与多帧 `MEWCFG1` / JSON 导入回退），兼容 RikkaHub 的 `ai-provider:v1:` 分享码与通用 JSON
 - **深度思考**：思考强度滑动条六档（Auto / Low / Medium / High / XHigh / Max），模型不支持的档位自动降级，新对话沿用上次的模型与强度；输入框可一键展开全屏编辑；按厂商自动转换参数（Claude adaptive thinking、OpenAI reasoning effort、Gemini thinkingConfig、DeepSeek/Qwen/GLM/Kimi 开关），思考过程可折叠；签名与加密推理内容会正确回传，多轮工具调用不丢上下文
 - **工具调用（Agent 循环）**：联网搜索（Bing 免 Key、Tavily、Exa、Brave、Serper、Jina、智谱、博查、Perplexity、SearXNG、LinkUp）、网页读取、长期记忆、计算器、时间、剪贴板、设备信息；运行前可要求确认
 - **坐标系显示**：在助手设置的本地工具中一键开启二维平面与三维空间绘图；助手可以在聊天里绘制函数、圆与圆锥曲线、渐近线、线段、三维曲面和坐标点。三维图表使用设备本地投影与深度排序渲染，无需外部生图服务；预览与全屏均支持单指旋转、双指平移和捏合缩放，全屏可编辑曲面、三维点位和坐标范围
@@ -31,14 +31,23 @@ MewHub 是一个多供应商 AI 聊天客户端，功能参考 [RikkaHub](https:
 - **原地选字**：长按消息拖动选区。「复制」只复制选中的可见文字，「复制全部」保留整条原始 Markdown，「全选」选中当前消息。翻译、分叉、分享、删除等操作保留在消息下方的「…」。
 - **阅读与导出**：悬浮顶栏显示对话标题及「助手 / 模型（供应商）」，点第二行切换模型。滚动后用右侧圆形按钮逐条跳转。在聊天正文左滑，整个聊天页向右移出，打开全屏对话地图。每次打开都定位到正在阅读的问答轮次。可搜索消息、点卡片跳转，右滑或按返回键回到聊天，输入草稿保留。屏幕最左缘右滑仍打开对话侧栏。通过顶栏「⋮ → 导出对话」勾选消息，预览、保存或分享 Markdown / PNG，思考过程默认不导出。
 - **聊天界面**：消息一直延伸到输入框后面，追问建议浮在消息上，输入区只在底部渐隐；模型和思考强度收进输入框的操作行，阅读区域更大；助手参数里的 Temperature / Top P 附带用途说明
-- **对话管理**：历史页支持置顶、侧滑删除与撤销、保留置顶并清理其余记录；消息搜索可按当前 / 所有助手筛选，按相关度或时间排序并高亮命中；另有分支、分叉、收藏、上下文压缩、本对话用量面板
+- **桌面端体验与快捷键（v2.2.0）**：Windows / Linux / macOS 采用 **PC 三栏可折叠布局**与居中可读列宽，配备桌面滚动条、右键上下文菜单与 IME 安全的 `Enter` 发送 / `Shift+Enter` 换行。常用快捷键：
+  - `Ctrl/Cmd + Shift + W`：切换聊天模式与远端工作模式
+  - `Ctrl/Cmd + N`：新建对话或工作任务
+  - `Ctrl/Cmd + ,`：打开设置
+- **对话与存储管理（v2.2.0）**：历史页支持置顶、侧滑删除与撤销、保留置顶并清理其余记录；消息搜索可按当前 / 所有助手筛选，按相关度或时间排序并高亮命中；另有分支、分叉、收藏、上下文压缩、本对话用量面板。全新存储管理套件支持本地聊天/工作会话批量删除、孤立附件清理、导出目录清理、工作事件缓存重置与 SQLite `VACUUM`
 - **流式书写**：回复逐字落屏而不是整段跳出，落后的文字会自动追赶，结束时光标收束；中途停止会留下已经到达的内容并标记为「已停止生成」，可一键继续，下一轮对话仍把它当作上下文
 - **后台会话**：发送后立即进入侧栏，可切换到新对话而不打断旧回复；生成中的标题旁显示进度，Android 后台持续流式生成并在完成时按通知设置提醒；相册多选图片会逐张进入裁剪器，Android 回收进程后可以恢复尚未发送的相册和拍照附件。iOS 后台运行时间由系统限制。
 - **助手**：系统提示词变量、开场白、预设消息、消息模板、正则替换、世界书与模式注入、独立参数与背景图；导入 SillyTavern 角色卡（PNG / JSON，V1-V3）与世界书
 - **扩展抽屉**：在聊天里直接插入快捷短语、开关模式与世界书、查看和删除记忆
-- **扫码传输配置**：备份与恢复页把供应商、模型、助手、MCP、世界书等配置分成多张循环播放的二维码，另一台设备扫码即可导入，可选是否包含密钥
-- **远端工作模式（Work Mode · v2.0）**：内置代理式编程工作区，顶栏一键在聊天与工作模式间切换；支持在自有 VPS / NAS / Linux / macOS / Docker 服务器一键部署内置 **OpenAI Codex CLI** 的远端拓展包（`MewHub-WorkPack`），通过端到端加密（X25519 + AES-256-GCM + Ed25519）选择性同步本地供应商、MCP 与技能至零泄漏金库；内置四路协议桥接（OpenAI Responses / Chat / Anthropic / Gemini）、L0–L3 四级风险审批、Shadow Git 一键回滚、端口反代预览以及两阶段试用期自动回滚热更新。详见 [**远端工作模式部署与使用指南**](docs/work-mode.md)
-- **其它**：翻译、绘图、朗读、标题与追问建议自动生成、用量统计、WebDAV 备份中心（一个对话框完成设置、实时传输进度、本地与云端备份合并浏览与恢复）与本地备份、浅色 / 深色 / 六种主题色（背景、文字、卡片、渐变与通知都随主题色变化）、中英双语、平板双栏布局
+- **扫码传输配置**：备份与恢复页把供应商、模型、助手、MCP、世界书等配置分成多张循环播放的二维码，另一台设备扫码即可导入，可选是否包含密钥；Windows / Linux 支持粘贴二维码文本或导入 JSON
+- **远端工作模式（Work Mode · v2.2.0）**：内置代理式编程工作区，顶栏一键（或 `Ctrl/Cmd+Shift+W`）在聊天与工作模式间切换；支持 SSH 一键自动部署内置 **OpenAI Codex CLI** 的统一拓展包（`MewHub-WorkPack`），通过端到端加密（X25519 + AES-256-GCM + Ed25519）同步供应商、MCP、技能与 GitHub Token 至零泄漏金库；内置四路协议桥接、L0–L3 审批与 `full_bypass`、`Ultra` 多智能体协作、Shadow Git 一键回滚、端口反代预览，并在 v2.2.0 新增：
+  - **节点系统监控**：径向仪表盘 + `fl_chart` CPU/内存趋势折线图 + 核心规格（负载、RAM/Swap、磁盘、Uptime、进程 RSS 与 goroutines）
+  - **远端存储与缓存清理**：工作区项目缓存一键清理（`node_modules`/`build`/`.dart_tool`/`target`/`__pycache__`/`dist`/`.gradle`）、`_none` 临时文件预览与清理、Blobs/Staging/归档会话与 SQLite `VACUUM` 维护
+  - **Codex 原生斜杠命令面板（`Actions`）**：悬浮圆角命令卡 + 模糊搜索 + `↑↓/Enter/Tab/Esc` 导航，收录 14 条原生命令（`/compact`、`/review`、`/plan`、`/init`、`/status`、`/new`、`/fork`、`/checkpoint`、`/rollback`、`/mcp`、`/metrics`、`/storage`、`/export`、`/stop`）
+  - **智能远端自动更新与版本兼容提示**：客户端检测版本差异并弹出可操作横幅；服务端支持 `[6h–720h]` 自动检查、仅空闲时自动应用、CDN 静态清单 + `ETag` `304` 抗 GitHub 限流与 `403`/`429` 退避，以及指定 `target_version` 一键升级
+  详见 [**远端工作模式部署与使用指南**](docs/work-mode.md)
+- **其它**：翻译、绘图、朗读（Linux 自动禁用）、标题与追问建议自动生成、用量统计、WebDAV 备份中心与本地备份、浅色 / 深色 / 六种主题色、中英双语、平板双栏布局
 
 ### 安全与隐私
 
@@ -53,7 +62,10 @@ MewHub 是一个多供应商 AI 聊天客户端，功能参考 [RikkaHub](https:
 
 - **Android**：大多数手机选 `arm64-v8a.apk`，不确定就选 `universal.apk`
 - **iOS**：`ios-unsigned.ipa` 未签名，用 AltStore / SideStore / Sideloadly / TrollStore 安装（会用你自己的 Apple ID 重新签名）
-- **远端工作模式服务端（Linux / macOS）**：在服务器执行一键安装脚本，详见 [docs/work-mode.md](docs/work-mode.md)：
+- **Windows x64**：`MewHub-2.2.0-windows-x64.zip` 便携版，解压后直接运行
+- **Linux x64**：`MewHub-2.2.0-linux-x64.tar.gz`，内含 `bundle/`、`mewhub.desktop` 与应用图标 `icon.png`
+- **macOS**：`MewHub-2.2.0-macos.zip` 为未签名 `MewHub.app`；首次打开请右键 → **打开（Open）**，或在终端执行 `xattr -cr MewHub.app`
+- **远端工作模式服务端（Linux / macOS）**：推荐在 App 内使用 **SSH 一键自动部署**，或在服务器执行一键安装脚本，详见 [docs/work-mode.md](docs/work-mode.md)：
 
 ```bash
 curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
@@ -68,13 +80,13 @@ flutter test
 flutter run
 ```
 
-需要 Flutter 3.47+ / Dart 3.13+。Android 最低 7.0（API 24），iOS 最低 15.0。
+需要 Flutter 3.47+ / Dart 3.13+。Android 最低 7.0（API 24），iOS 最低 15.0；桌面端支持 Windows x64、Linux x64 与 macOS（Windows / Linux 本地数据库使用 `sqflite_common_ffi`）。
 
 ### 发布新版本
 
 1. 修改 `pubspec.yaml` 的 `version`
-2. 打标签并推送：`git tag v2.0.0 && git push origin v2.0.0`
-3. `Release` 工作流等待 Android、iOS 和四架构 `MewHub-WorkPack`（Linux/macOS）全部构建通过后，将全部产物与三份 SHA-256 校验文件上传到草稿并逐一核验服务端 Digest，通过后才公开版本。如需单独发布服务端拓展包热修，可推送 `work-v2.0.0.1` 标签（自动以 `--latest=false` 发布，不影响旧版 App 更新检查）。
+2. 打标签并推送：`git tag v2.2.0 && git push origin v2.2.0`
+3. `Release` 工作流等待 Android、iOS、Windows、Linux、macOS 与四架构 `MewHub-WorkPack`（Linux/macOS）全部构建通过后，将全部产物与合并后的 `SHA256SUMS.txt`（及各平台校验文件）上传到草稿并逐一核验服务端 Digest，通过后才公开版本。如需单独发布服务端拓展包热修，可推送 `work-v2.2.0.1` 标签（自动以 `--latest=false` 发布，不影响旧版 App 更新检查）。
 
 若有一端失败，在 Actions 中重跑失败的任务即可；不要在 Releases 页面提前公开草稿。已公开版本的附件不会被工作流覆盖。
 
@@ -96,21 +108,23 @@ flutter run
 
 ## English
 
-MewHub is a multi-provider AI chat client and remote agentic coding workspace inspired by [RikkaHub](https://github.com/rikkahub/rikkahub), rebuilt in Flutter for Android and iOS, with a milk-white theme and motion throughout.
+MewHub is a multi-provider AI chat client and remote agentic coding workspace inspired by [RikkaHub](https://github.com/rikkahub/rikkahub), rebuilt in Flutter for **Android, iOS, Windows, Linux, and macOS**, with a milk-white theme and motion throughout.
 
 > **Ad · [Zako AI](https://zakoapi.ai)**: Select Zako AI under Settings → Providers and enter your API key. The preset uses `https://api.zakoapi.ai` without a `/v1` suffix.
 
-**Highlights:** native OpenAI Chat / OpenAI Responses / Anthropic / Gemini streaming; any compatible gateway with custom URLs, headers, bodies and key rotation; reasoning controls mapped per vendor; agent tool loop with web search, page reading, memory and MCP, with in-chat drawers to toggle MCP servers, modes, lorebooks and quick messages; an opt-in local coordinate plotting tool with 2D curves, interactive 3D surfaces (one-finger orbit, two-finger pan/zoom), points, segments, on-device rendering and full-screen editing; vision and document attachments; a RikkaHub-style cropper for camera and gallery photos (drag the corners, pinch to zoom, rotate, preset ratios); Android gallery selection with compatibility support for older devices; a chat list that runs behind a compact composer with model and reasoning controls inside the input; parallel background chats with Android streaming and completion notifications; a conversation history page with pinning, swipe-to-delete and undo, plus message search scoped by assistant with relevance/time sorting and highlighted matches; message branches, forks, favorites and context compression; replies that write themselves in character by character; editing a sent message always applies and regenerates, and a stopped reply keeps the text that arrived as context; assistants with lorebooks, regexes and SillyTavern card import; translation, image generation, TTS, usage stats, a WebDAV backup center with one-dialog setup, live transfer progress and a merged local/cloud browser, and multi-code QR transfer of the whole configuration; light/dark themes with six accents that tint the whole interface, Chinese and English.
+**Highlights:** native OpenAI Chat / OpenAI Responses / Anthropic / Gemini streaming; any compatible gateway with custom URLs, headers, bodies and key rotation; reasoning controls mapped per vendor; agent tool loop with web search, page reading, memory and MCP, with in-chat drawers to toggle MCP servers, modes, lorebooks and quick messages; opt-in local 2D/3D coordinate plotting; vision and document attachments with a RikkaHub-style cropper; parallel background chats with Android streaming and completion notifications; history pinning, swipe-to-delete/undo, scoped search, branches, forks, favorites, context compression, and usage stats; SillyTavern card/lorebook import; translation, image generation, TTS (guarded on Linux), WebDAV backup center, multi-code QR transfer (with Windows/Linux paste & JSON import fallback); light/dark themes with six accents, Chinese and English.
 
-**Remote Work Mode (v2.0):** Drive an AI coding workspace (bundled **OpenAI Codex CLI**) on your own Linux/macOS VPS, NAS, or Docker host straight from your phone. One-click `install-work.sh` deploys the unified `MewHub-WorkPack` (`mewhubd`, `mewhubctl`, `mewhub-watchdog`, and pinned `codex`), syncs local providers/MCP/skills via E2EE (`X25519 + AES-256-GCM + Ed25519`) into a zero-leak vault with a four-protocol bridge (OpenAI Responses/Chat, Anthropic, Gemini), enforces L0–L3 risk approvals and Shadow Git checkpoints, and supports live OTA WorkPack updates with automatic tentative-crash rollback. See the full setup guide in [**docs/work-mode.md**](docs/work-mode.md).
+**Desktop Support & Shortcuts (v2.2.0):** Native **Windows x64** (`.zip`), **Linux x64** (`.tar.gz` with `bundle/`, `mewhub.desktop`, and `icon.png`), and **macOS** (unsigned `MewHub.app` `.zip`) builds featuring a collapsible 3-pane PC layout, centered readable columns, desktop scrollbars, right-click context menus, IME-safe `Enter` send / `Shift+Enter` newline, and `sqflite_common_ffi` on Windows/Linux. Shortcuts: `Ctrl/Cmd+Shift+W` (toggle Chat/Work), `Ctrl/Cmd+N` (new chat/task), `Ctrl/Cmd+,` (Settings).
+
+**Remote Work Mode (v2.2.0):** Drive an AI coding workspace (bundled **OpenAI Codex CLI**) on your own Linux/macOS VPS, NAS, or Docker host from mobile or desktop. Features one-click SSH deployment of `MewHub-WorkPack`, E2EE vault sync (`X25519 + AES-256-GCM + Ed25519`), four-protocol bridge, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Shadow Git checkpoints, live **Node System Telemetry** (radial gauges + `fl_chart` CPU/Memory sparklines + numerical specs), **Storage & Data Management Suite** (workspace cache cleaner, `_none` scratch browser, Blobs/Staging/SQLite `VACUUM`, local bulk session & orphan attachment cleanup), **Codex Native Slash Commands Palette (`Actions`)** (14 native commands with fuzzy search and keyboard navigation), and **Smart Remote Auto-Update** (version mismatch banners, `[6h–720h]` interval, idle-only auto-apply, CDN `ETag`/`304` checks, and `403`/`429` backoff). See [**docs/work-mode.md**](docs/work-mode.md).
 
 **Reading and export:** Long-press to copy selected visible text, copy the full Markdown source, or select the message. Tap the subtitle to switch models. Swipe left in chat for a full-screen, searchable map anchored to the current turn. Swipe right to return to your draft. Swipe right from the left edge of chat for conversation history. Use the top menu to export selected messages as Markdown or PNG. Reasoning is opt-in.
 
-**Privacy:** keys live in the iOS Keychain / Android Keystore; data stays in the app sandbox; no analytics; requests go only to endpoints you configure.
+**Privacy:** keys live in the OS Keychain / Android Keystore (non-data-protection keychain on unsigned macOS builds); data stays in the app sandbox; no analytics; requests go only to endpoints you configure.
 
-**Install:** grab an APK (Android) or the unsigned IPA (iOS, sideload with AltStore/SideStore) from [Releases](https://github.com/mizaawa/mewhub/releases), or deploy the Remote Work Mode server via `curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (see [docs/work-mode.md](docs/work-mode.md)).
+**Install:** download packages for Android (`.apk` / `.aab`), iOS (`ios-unsigned.ipa`), Windows (`windows-x64.zip`), Linux (`linux-x64.tar.gz`), and macOS (unsigned `macos.zip` — right-click → **Open** or `xattr -cr MewHub.app`) from [Releases](https://github.com/mizaawa/mewhub/releases), or deploy the Remote Work Mode server via SSH Auto-Deploy or `curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (see [docs/work-mode.md](docs/work-mode.md)).
 
-**Build:** `flutter pub get && flutter test && flutter run` (Flutter 3.47+). Go server tests: `cd server && go test -race ./...`. Push a `vX.Y.Z` tag to release Android, iOS, and `MewHub-WorkPack` together (or `work-vX.Y.Z.N` for a standalone WorkPack hotfix with `--latest=false`).
+**Build:** `flutter pub get && flutter test && flutter run` (Flutter 3.47+). Go server tests: `cd server && go test -race ./...`. Push a `vX.Y.Z` tag to release Android, iOS, Windows, Linux, macOS, and `MewHub-WorkPack` together (or `work-vX.Y.Z.N` for a standalone WorkPack hotfix with `--latest=false`).
 
 ## License
 

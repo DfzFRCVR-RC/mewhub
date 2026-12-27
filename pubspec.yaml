@@ -1,8 +1,8 @@
 name: mewhub
-description: "MewHub - an elegant multi-provider AI chat client for Android & iOS."
+description: "MewHub - an elegant multi-provider AI chat & remote work client for Android, iOS, Windows, Linux & macOS."
 publish_to: 'none'
 
-version: 2.1.0+20100
+version: 2.2.0+20200
 
 environment:
   sdk: ^3.13.0
@@ -17,6 +17,7 @@ dependencies:
   # state & storage
   provider: ^6.1.5+1
   sqflite: ^2.4.5
+  sqflite_common_ffi: ^2.3.6
   path_provider: ^2.1.6
   path: ^1.9.1
   flutter_secure_storage: ^11.2.0
@@ -59,7 +60,6 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^6.0.0
   flutter_launcher_icons: ^0.14.4
-  sqflite_common_ffi: ^2.3.6
 
 flutter:
   uses-material-design: true

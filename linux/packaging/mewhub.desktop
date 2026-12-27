@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=MewHub
+Comment=MewHub AI Chat & Remote Work Client
+Exec=mewhub
+Icon=mewhub
+Terminal=false
+Categories=Utility;Development;Network;
+StartupWMClass=com.mizaawa.mewhub

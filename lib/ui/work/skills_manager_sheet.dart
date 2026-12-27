@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../core/i18n.dart';
+import '../../core/net.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/markdown_view.dart';
+import 'work_node_detail_page.dart';
 
 /// Opens the remote Skills Manager sheet allowing search, source filtering,
 /// enable/disable toggles, SKILL.md preview, composer insertion, and custom skill CRUD.
@@ -17,6 +19,29 @@ Future<void> showSkillsManagerSheet(
   ValueChanged<String>? onInsertSkill,
 }) {
   FocusManager.instance.primaryFocus?.unfocus();
+  final width = MediaQuery.sizeOf(context).width;
+  if (width >= 900) {
+    return showDialog<void>(
+      context: context,
+      builder: (dialogCtx) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+        clipBehavior: Clip.antiAlias,
+        shape: const RoundedRectangleBorder(borderRadius: MewRadius.rXl),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: 660, maxHeight: MediaQuery.sizeOf(dialogCtx).height * 0.85),
+          child: Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: _SkillsManagerSheet(
+              work: work,
+              workspaceId: workspaceId,
+              onInsertSkill: onInsertSkill,
+              isDialog: true,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
   return showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -27,11 +52,12 @@ Future<void> showSkillsManagerSheet(
 }
 
 class _SkillsManagerSheet extends StatefulWidget {
-  const _SkillsManagerSheet({required this.work, this.workspaceId, this.onInsertSkill});
+  const _SkillsManagerSheet({required this.work, this.workspaceId, this.onInsertSkill, this.isDialog = false});
 
   final WorkAppState work;
   final String? workspaceId;
   final ValueChanged<String>? onInsertSkill;
+  final bool isDialog;
 
   @override
   State<_SkillsManagerSheet> createState() => _SkillsManagerSheetState();
@@ -42,6 +68,8 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
   List<WorkSkillInfo> _skills = const [];
   String _sourceFilter = 'all';
   bool _loading = false;
+  bool _upgradeRequired = false;
+  bool _upgrading = false;
   String? _error;
   final Set<String> _busySlugs = <String>{};
 
@@ -75,12 +103,14 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
     if (transport == null) {
       setState(() {
         _skills = List<WorkSkillInfo>.of(widget.work.activeSkills);
+        _upgradeRequired = false;
         _error = null;
       });
       return;
     }
     setState(() {
       _loading = true;
+      _upgradeRequired = false;
       _error = null;
     });
     try {
@@ -89,10 +119,41 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
       setState(() => _skills = fetched);
       unawaited(widget.work.refreshActiveSkills(workspaceId: widget.workspaceId));
     } catch (e) {
-      if (mounted) setState(() => _error = '$e');
+      if (!mounted) return;
+      if (_isSkillsNotFoundError(e)) {
+        setState(() {
+          _upgradeRequired = true;
+          _error = null;
+        });
+      } else {
+        setState(() => _error = '$e');
+      }
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  Future<void> _triggerUpgrade() async {
+    final node = widget.work.activeNode;
+    if (node == null || _upgrading) return;
+    setState(() => _upgrading = true);
+    try {
+      await widget.work.triggerNodeUpgrade(node.id);
+      if (!mounted) return;
+      toast(context, t('已下发远端热更任务，更新完成后点击重试', 'Remote upgrade started — retry once finished'));
+    } catch (e) {
+      if (mounted) toast(context, t('触发更新失败：$e', 'Upgrade failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _upgrading = false);
+    }
+  }
+
+  void _openNodeSettings() {
+    final node = widget.work.activeNode;
+    if (node == null) return;
+    final navigator = Navigator.of(context);
+    navigator.pop();
+    unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: node.id))));
   }
 
   Future<void> _toggleEnabled(WorkSkillInfo skill, bool enabled) async {
@@ -230,7 +291,9 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
     final mew = MewThemeColors.of(context);
     final filtered = _filteredSkills;
     final isOnline = _transport != null;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.88;
+    final maxHeight = widget.isDialog
+        ? MediaQuery.sizeOf(context).height * 0.80
+        : MediaQuery.sizeOf(context).height * 0.88;
 
     return SizedBox(
       height: maxHeight,
@@ -307,7 +370,7 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
                     shape: const StadiumBorder(),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   ),
-                  onPressed: isOnline ? () => unawaited(_createOrEditSkill()) : null,
+                  onPressed: (isOnline && !_upgradeRequired) ? () => unawaited(_createOrEditSkill()) : null,
                   icon: const Icon(Icons.add_rounded, size: 16),
                   label: Text(
                     t('新建 Skill', 'New'),
@@ -352,7 +415,7 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
                 color: mew.warning,
               ),
             ),
-          if (_error != null)
+          if (_error != null && !_upgradeRequired)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 10, 14, 0),
               child: Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
@@ -360,6 +423,16 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
           Expanded(
             child: _loading && _skills.isEmpty
                 ? const Center(child: CircularProgressIndicator())
+                : _upgradeRequired
+                ? SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: _ServerUpgradeNeededCard(
+                      upgrading: _upgrading,
+                      onUpgrade: widget.work.activeNode == null ? null : () => unawaited(_triggerUpgrade()),
+                      onOpenNodeSettings: widget.work.activeNode == null ? null : _openNodeSettings,
+                      onRetry: () => unawaited(_load()),
+                    ),
+                  )
                 : filtered.isEmpty
                 ? EmptyState(
                     icon: Icons.extension_outlined,
@@ -393,6 +466,110 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
                       );
                     },
                   ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+bool _isSkillsNotFoundError(Object error) {
+  if (error is ApiException && error.status == 404) return true;
+  return error.toString().contains('404');
+}
+
+class _ServerUpgradeNeededCard extends StatelessWidget {
+  const _ServerUpgradeNeededCard({
+    required this.upgrading,
+    required this.onUpgrade,
+    required this.onOpenNodeSettings,
+    required this.onRetry,
+  });
+
+  final bool upgrading;
+  final VoidCallback? onUpgrade;
+  final VoidCallback? onOpenNodeSettings;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    return MewCard(
+      key: const ValueKey('skills-upgrade-needed-card'),
+      borderRadius: MewRadius.rLg,
+      borderColor: mew.warning.withValues(alpha: 0.45),
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              IconBadge(Icons.system_update_alt_rounded, size: 40, iconSize: 21, color: mew.warning),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('需要升级远端服务器', 'Server upgrade required'),
+                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      t('缺少 /api/v1/skills 接口', 'Missing /api/v1/skills endpoint'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: mew.warning,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            t(
+              '当前远端节点的 mewhubd 版本较旧，尚未支持 Skills 技能管理功能。一键更新到最新版拓展包后即可使用。',
+              'The remote node is running an outdated mewhubd without Skills API support. Upgrade to the latest WorkPack to enable Skills management.',
+            ),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                key: const ValueKey('skills-upgrade-server-btn'),
+                onPressed: upgrading ? null : onUpgrade,
+                icon: upgrading
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                      )
+                    : const Icon(Icons.system_update_alt_rounded, size: 17),
+                label: Text(t('一键更新服务器', 'Update server')),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('skills-node-settings-btn'),
+                onPressed: onOpenNodeSettings,
+                icon: const Icon(Icons.settings_outlined, size: 17),
+                label: Text(t('节点设置', 'Node settings')),
+              ),
+              TextButton.icon(
+                key: const ValueKey('skills-retry-btn'),
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded, size: 17),
+                label: Text(t('重试', 'Retry')),
+              ),
+            ],
           ),
         ],
       ),

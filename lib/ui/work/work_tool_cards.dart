@@ -160,16 +160,29 @@ class WorkReasoningTile extends StatelessWidget {
 
 /// Renders an [AssistantMessageEntry] with MewHub's [MarkdownView] & syntax highlighting.
 class WorkAssistantMessageCard extends StatelessWidget {
-  const WorkAssistantMessageCard({super.key, required this.entry});
+  const WorkAssistantMessageCard({
+    super.key,
+    required this.entry,
+    this.nodeName = '',
+    this.engineId = 'codex-appserver',
+  });
 
   final AssistantMessageEntry entry;
+  final String nodeName;
+  final String engineId;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     if (entry.text.trim().isEmpty && entry.completed) return const SizedBox.shrink();
+    final engine = WorkCodingEngine.resolve(engineId);
+    final trimmedNode = nodeName.trim();
+    final headerName = trimmedNode.isNotEmpty ? trimmedNode : engine.shortName;
+    final modelId = entry.modelId?.trim() ?? '';
     final effortLabel = _effortBadgeLabel(entry.reasoningEffort);
+    final isUltraEffort = entry.reasoningEffort.trim().toLowerCase() == 'ultra';
+    final effortColor = isUltraEffort ? const Color(0xFFB35F2C) : scheme.tertiary;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -182,21 +195,34 @@ class WorkAssistantMessageCard extends StatelessWidget {
               const SizedBox(width: 6),
               Flexible(
                 child: Text(
-                  entry.modelId?.isNotEmpty == true ? entry.modelId! : t('远端代理', 'Remote Agent'),
+                  headerName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelMedium?.copyWith(
-                    color: scheme.onSurfaceVariant,
-                    fontWeight: FontWeight.w600,
-                  ),
+                  style: theme.textTheme.labelMedium?.copyWith(color: scheme.onSurface, fontWeight: FontWeight.w700),
                 ),
               ),
+              const SizedBox(width: 6),
+              MewPillBadge(label: engine.shortName, color: scheme.primary, compact: true),
+              if (modelId.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    modelId,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
               if (effortLabel != null) ...[
                 const SizedBox(width: 6),
                 MewPillBadge(
                   label: effortLabel,
-                  icon: Icons.psychology_outlined,
-                  color: scheme.tertiary,
+                  icon: isUltraEffort ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                  color: effortColor,
                   compact: true,
                 ),
               ],
@@ -1113,8 +1139,7 @@ class WorkAgentActivityCard extends StatelessWidget {
 String? _effortBadgeLabel(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) return null;
-  final effort = WorkReasoningEffort.fromWire(trimmed);
-  return effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn);
+  return WorkReasoningEffort.fromWire(trimmed).label;
 }
 
 String _formatDuration(int ms) {

@@ -25,10 +25,30 @@ const (
 	DefaultListenPort     = 8443
 	DefaultVaultMode      = "machine_sealed"
 	DefaultApprovalPolicy = "ask"
-	DefaultUpdateChannel  = "stable"
-	DefaultApprovalSec    = 1800
-	DefaultIdleSleepSec   = 900
+	DefaultUpdateChannel           = "stable"
+	DefaultAutoUpdateCheck         = true
+	DefaultAutoUpdateApply         = false
+	DefaultAutoUpdateIntervalHours = 24
+	MinAutoUpdateIntervalHours     = 6
+	MaxAutoUpdateIntervalHours     = 720
+	DefaultApprovalSec             = 1800
+	DefaultIdleSleepSec            = 900
 )
+
+// ClampUpdateIntervalHours clamps an update check interval to [6, 720] hours,
+// defaulting non-positive values to DefaultAutoUpdateIntervalHours (24).
+func ClampUpdateIntervalHours(h int) int {
+	if h <= 0 {
+		return DefaultAutoUpdateIntervalHours
+	}
+	if h < MinAutoUpdateIntervalHours {
+		return MinAutoUpdateIntervalHours
+	}
+	if h > MaxAutoUpdateIntervalHours {
+		return MaxAutoUpdateIntervalHours
+	}
+	return h
+}
 
 // Paths holds all resolved filesystem locations for a MewHub node.
 type Paths struct {
@@ -177,12 +197,15 @@ type ServerConfig struct {
 	MaxConcurrentTurns    int               `json:"max_concurrent_turns"`
 	ApprovalTimeoutSec    int               `json:"approval_timeout_sec"`
 	IdleSleepSec          int               `json:"idle_sleep_sec"`
-	UpdateChannel         string            `json:"update_channel"`
-	MirrorPrefix          string            `json:"mirror_prefix,omitempty"`
-	UpstreamProxy         string            `json:"upstream_proxy,omitempty"`
-	PinnedUpdatePubKey    string            `json:"pinned_update_pub_key,omitempty"`
-	Webhooks              []WebhookConfig   `json:"webhooks,omitempty"`
-	Workspaces            []WorkspaceConfig `json:"workspaces,omitempty"`
+	UpdateChannel           string            `json:"update_channel"`
+	AutoUpdateCheck         bool              `json:"auto_update_check"`
+	AutoUpdateApply         bool              `json:"auto_update_apply"`
+	AutoUpdateIntervalHours int               `json:"auto_update_interval_hours"`
+	MirrorPrefix            string            `json:"mirror_prefix,omitempty"`
+	UpstreamProxy           string            `json:"upstream_proxy,omitempty"`
+	PinnedUpdatePubKey      string            `json:"pinned_update_pub_key,omitempty"`
+	Webhooks                []WebhookConfig   `json:"webhooks,omitempty"`
+	Workspaces              []WorkspaceConfig `json:"workspaces,omitempty"`
 }
 
 // DefaultConfig creates a sensible default ServerConfig and applies automatic memory profiling.
@@ -192,17 +215,20 @@ func DefaultConfig() *ServerConfig {
 		hostname = "mewhub-node"
 	}
 	cfg := &ServerConfig{
-		NodeName:              hostname,
-		ListenAddr:            DefaultListenAddr,
-		ListenPort:            DefaultListenPort,
-		VaultMode:             DefaultVaultMode,
-		DefaultApprovalPolicy: DefaultApprovalPolicy,
-		MaxConcurrentTurns:    3,
-		ApprovalTimeoutSec:    DefaultApprovalSec,
-		IdleSleepSec:          DefaultIdleSleepSec,
-		UpdateChannel:         DefaultUpdateChannel,
-		Workspaces:            []WorkspaceConfig{},
-		Webhooks:              []WebhookConfig{},
+		NodeName:                hostname,
+		ListenAddr:              DefaultListenAddr,
+		ListenPort:              DefaultListenPort,
+		VaultMode:               DefaultVaultMode,
+		DefaultApprovalPolicy:   DefaultApprovalPolicy,
+		MaxConcurrentTurns:      3,
+		ApprovalTimeoutSec:      DefaultApprovalSec,
+		IdleSleepSec:            DefaultIdleSleepSec,
+		UpdateChannel:           DefaultUpdateChannel,
+		AutoUpdateCheck:         DefaultAutoUpdateCheck,
+		AutoUpdateApply:         DefaultAutoUpdateApply,
+		AutoUpdateIntervalHours: DefaultAutoUpdateIntervalHours,
+		Workspaces:              []WorkspaceConfig{},
+		Webhooks:                []WebhookConfig{},
 	}
 	if DetectLowMemoryProfile() {
 		ApplyLowMemoryProfile(cfg)
@@ -332,6 +358,7 @@ func (c *ServerConfig) Normalize() {
 	if c.UpdateChannel == "" {
 		c.UpdateChannel = DefaultUpdateChannel
 	}
+	c.AutoUpdateIntervalHours = ClampUpdateIntervalHours(c.AutoUpdateIntervalHours)
 	if c.MaxConcurrentTurns <= 0 {
 		if c.LowMemoryMode {
 			c.MaxConcurrentTurns = 1
@@ -354,7 +381,11 @@ func Load(path string) (*ServerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	var cfg ServerConfig
+	// Pre-populate AutoUpdateCheck so legacy configs missing the key default to
+	// enabled while explicit false values in JSON are preserved.
+	cfg := ServerConfig{
+		AutoUpdateCheck: DefaultAutoUpdateCheck,
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}

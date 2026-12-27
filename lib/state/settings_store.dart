@@ -37,6 +37,7 @@ class SettingsStore extends ChangeNotifier {
   static const _workSecretsKey = 'mewhub.work.secrets.v1';
   static const _secure = FlutterSecureStorage(
     iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
+    mOptions: MacOsOptions(usesDataProtectionKeychain: false),
   );
 
   AppSettings _settings;

@@ -15,6 +15,7 @@ import (
 const (
 	EngineCodexAppServer = "codex-appserver"
 	EngineCodexExec      = "codex-exec"
+	EngineClaudeCode     = "claude-code"
 	EngineShell          = "shell"
 	EngineMock           = "mock"
 
@@ -125,6 +126,16 @@ type Worker interface {
 	Close() error
 }
 
+// CompactableWorker is optionally implemented by workers supporting native context compaction.
+type CompactableWorker interface {
+	CompactThread(ctx context.Context) error
+}
+
+// ReviewableWorker is optionally implemented by workers supporting native code review execution.
+type ReviewableWorker interface {
+	StartReview(ctx context.Context, instructions, baseBranch string) (string, error)
+}
+
 // AgentEngineAdapter creates workers for a specific agent runtime (Codex App-Server, Codex Exec, Shell, Mock).
 type AgentEngineAdapter interface {
 	ID() string
@@ -200,13 +211,47 @@ func NormalizeExecutionTier(tier string) string {
 	return "standard"
 }
 
-// NormalizeReasoningEffort returns a lowercase effort level, or "" if empty or "none".
+// IsUltraEffort reports whether effort represents the Ultra multi-agent reasoning level.
+func IsUltraEffort(effort string) bool {
+	return strings.EqualFold(strings.TrimSpace(effort), "ultra")
+}
+
+// NormalizeReasoningEffort returns a lowercase effort level (normalizing common aliases),
+// or "" if empty or "none".
 func NormalizeReasoningEffort(effort string) string {
 	e := strings.ToLower(strings.TrimSpace(effort))
-	if e == "" || e == "none" {
+	switch e {
+	case "", "none":
 		return ""
+	case "min":
+		return "minimal"
+	case "med", "middle", "moddle":
+		return "medium"
+	case "x_high":
+		return "xhigh"
+	default:
+		return e
 	}
-	return e
+}
+
+// MapCodexReasoningEffort maps MewHub's unified 6-level effort values (and legacy aliases)
+// to effort values accepted by the Codex CLI (up to "xhigh").
+func MapCodexReasoningEffort(effort string) string {
+	e := NormalizeReasoningEffort(effort)
+	switch e {
+	case "":
+		return ""
+	case "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max", "ultra":
+		return "xhigh"
+	default:
+		return e
+	}
 }
 
 // WriteCodexConfigTOML generates an isolated CODEX_HOME/config.toml pointing exclusively to the local
@@ -237,7 +282,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	fullBypass := sandbox.IsFullBypassPolicy(cfg.ApprovalPolicy)
 	approvalMode := NormalizeCodexApprovalPolicy(cfg.ApprovalPolicy)
 	sandboxMode := NormalizeCodexSandboxMode(cfg.ApprovalPolicy, cfg.SandboxMode)
-	effort := NormalizeReasoningEffort(cfg.ReasoningEffort)
+	effort := MapCodexReasoningEffort(cfg.ReasoningEffort)
 
 	var b strings.Builder
 	b.WriteString("# Managed by MewHub Work Daemon — DO NOT store plaintext API keys here.\n")
@@ -255,7 +300,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	b.WriteString("env_key = \"MEWHUB_SESSION_TOKEN\"\n")
 	b.WriteString("supports_websockets = false\n")
 
-	if strings.EqualFold(strings.TrimSpace(cfg.ExecutionTier), "ultra") {
+	if IsUltraEffort(cfg.ReasoningEffort) || NormalizeExecutionTier(cfg.ExecutionTier) == "ultra" {
 		b.WriteString("\n[features]\n")
 		b.WriteString("multi_agent = true\n")
 	}

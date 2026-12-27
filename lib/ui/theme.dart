@@ -804,6 +804,28 @@ class _SelectedColorProperty implements WidgetStateProperty<Color> {
   int get hashCode => Object.hash(selected, unselected);
 }
 
+@immutable
+class _ScrollbarColorProperty implements WidgetStateProperty<Color> {
+  const _ScrollbarColorProperty({required this.idle, required this.hovered, required this.dragged});
+  final Color idle;
+  final Color hovered;
+  final Color dragged;
+
+  @override
+  Color resolve(Set<WidgetState> states) {
+    if (states.contains(WidgetState.dragged)) return dragged;
+    if (states.contains(WidgetState.hovered)) return hovered;
+    return idle;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _ScrollbarColorProperty && other.idle == idle && other.hovered == hovered && other.dragged == dragged;
+
+  @override
+  int get hashCode => Object.hash(idle, hovered, dragged);
+}
+
 class MewTheme {
   static ThemeData light(int accent) => _build(Brightness.light, accentColorAt(accent));
   static ThemeData dark(int accent) => _build(Brightness.dark, accentColorAt(accent));
@@ -875,6 +897,9 @@ class MewTheme {
         builders: {
           TargetPlatform.android: _ThemedSharedAxisTransitions(),
           TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.windows: _ThemedSharedAxisTransitions(),
+          TargetPlatform.linux: _ThemedSharedAxisTransitions(),
         },
       ),
       appBarTheme: AppBarTheme(
@@ -1036,6 +1061,20 @@ class MewTheme {
         ),
         textStyle: text.labelSmall?.copyWith(color: Colors.white, fontWeight: FontWeight.w500),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      ),
+      scrollbarTheme: ScrollbarThemeData(
+        interactive: true,
+        thickness: const WidgetStatePropertyAll<double>(6),
+        radius: const Radius.circular(MewRadius.pill),
+        crossAxisMargin: 2,
+        mainAxisMargin: 4,
+        thumbColor: _ScrollbarColorProperty(
+          idle: scheme.onSurfaceVariant.withValues(alpha: dark ? 0.28 : 0.24),
+          hovered: scheme.onSurfaceVariant.withValues(alpha: dark ? 0.50 : 0.44),
+          dragged: scheme.primary.withValues(alpha: dark ? 0.72 : 0.65),
+        ),
+        trackColor: const WidgetStatePropertyAll<Color>(Colors.transparent),
+        trackBorderColor: const WidgetStatePropertyAll<Color>(Colors.transparent),
       ),
     );
   }

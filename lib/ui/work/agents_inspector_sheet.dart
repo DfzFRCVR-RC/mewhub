@@ -42,7 +42,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
   final _nameCtrl = TextEditingController();
   final _promptCtrl = TextEditingController();
   String _spawnRole = 'coder';
-  WorkReasoningEffort _spawnEffort = WorkReasoningEffort.medium;
+  WorkReasoningEffort _spawnEffort = WorkReasoningEffort.high;
   bool _showSpawnForm = false;
   bool _spawning = false;
   bool _refreshing = false;
@@ -54,7 +54,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
     super.initState();
     final sessionEffort = widget.controller?.session.reasoningEffort;
     final nodeEffort = widget.work.activeNode?.defaultReasoningEffort;
-    _spawnEffort = sessionEffort ?? nodeEffort ?? WorkReasoningEffort.medium;
+    _spawnEffort = sessionEffort ?? nodeEffort ?? WorkReasoningEffort.high;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && widget.controller != null) {
         unawaited(_refresh());
@@ -91,7 +91,10 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
     }
     final node = widget.work.activeNode;
     if (node != null) {
-      await widget.work.saveNode(node.copyWith(defaultExecutionTier: tier));
+      final syncedEffort = tier == WorkExecutionTier.ultra
+          ? WorkReasoningEffort.ultra
+          : (node.defaultReasoningEffort.isUltra ? WorkReasoningEffort.high : node.defaultReasoningEffort);
+      await widget.work.saveNode(node.copyWith(defaultExecutionTier: tier, defaultReasoningEffort: syncedEffort));
     }
   }
 
@@ -770,8 +773,13 @@ List<MewDropdownOption<String>> _roleOptions() => const [
 
 List<MewDropdownOption<WorkReasoningEffort>> _effortOptions() => [
   for (final effort in WorkReasoningEffort.values)
-    MewDropdownOption(value: effort, label: t(effort.labelZh, effort.labelEn), icon: Icons.psychology_outlined),
+    MewDropdownOption(
+      value: effort,
+      label: effort.label,
+      subtitle: t(effort.descZh, effort.descEn),
+      accentColor: effort.isUltra ? const Color(0xFFB35F2C) : null,
+      icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+    ),
 ];
 
-String _effortShortLabel(WorkReasoningEffort effort) =>
-    effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn);
+String _effortShortLabel(WorkReasoningEffort effort) => effort.label;

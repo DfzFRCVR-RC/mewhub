@@ -14,6 +14,8 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.model,
     required this.provider,
     required this.onDrawer,
+    this.onToggleSidebar,
+    this.sidebarOpen = true,
     required this.onRename,
     required this.onModel,
     required this.onNew,
@@ -25,6 +27,7 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     this.onSwitchToWork,
     this.onPickWorkNode,
     this.activeWorkNodeName,
+    this.activeWorkEngineLabel = 'Codex',
     this.activeWorkNodeOnline = false,
     this.workNodeCount = 0,
     this.workBadgeCount = 0,
@@ -35,6 +38,8 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   final String title, assistant;
   final String? model, provider;
   final VoidCallback? onDrawer;
+  final VoidCallback? onToggleSidebar;
+  final bool sidebarOpen;
   final VoidCallback onRename, onModel, onNew, onCloseMap;
   final ValueChanged<String> onMenu;
   final bool inMap, hasMessages;
@@ -42,6 +47,7 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback? onSwitchToWork;
   final void Function(Rect anchorRect)? onPickWorkNode;
   final String? activeWorkNodeName;
+  final String activeWorkEngineLabel;
   final bool activeWorkNodeOnline;
   final int workNodeCount;
   final int workBadgeCount;
@@ -62,7 +68,8 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     final colors = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final leading = inMap || onDrawer != null;
+    final narrow = MediaQuery.sizeOf(context).width < 400;
+    final leading = inMap || onDrawer != null || onToggleSidebar != null;
     final subtitle = '${assistant.isEmpty ? 'MewBot' : assistant} / ${model ?? t('选择模型', 'Pick model')}';
     final vendor = provider?.isNotEmpty == true ? ' ($provider)' : '';
     final hint = t('切换模型', 'Switch model');
@@ -75,14 +82,22 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
         child: SizedBox(
           height: preferredSize.height,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: EdgeInsets.symmetric(horizontal: narrow ? 8 : 12),
             child: Row(
               children: [
                 if (leading) ...[
                   _HeaderActionButton(
-                    key: ValueKey(inMap ? 'chat-header-back' : 'chat-header-drawer'),
-                    tooltip: inMap ? t('返回对话', 'Back to chat') : t('对话列表', 'Chats'),
-                    onTap: () => _unfocusAnd(inMap ? onCloseMap : onDrawer),
+                    key: ValueKey(
+                      inMap
+                          ? 'chat-header-back'
+                          : (onDrawer != null ? 'chat-header-drawer' : 'chat-header-toggle-sidebar'),
+                    ),
+                    tooltip: inMap
+                        ? t('返回对话', 'Back to chat')
+                        : (onDrawer != null
+                              ? t('对话列表', 'Chats')
+                              : (sidebarOpen ? t('收起侧栏', 'Hide sidebar') : t('展开侧栏', 'Show sidebar'))),
+                    onTap: () => _unfocusAnd(inMap ? onCloseMap : (onDrawer ?? onToggleSidebar)),
                     child: AnimatedSwitcher(
                       duration: disableAnim ? Duration.zero : MewMotion.fast,
                       switchInCurve: MewMotion.decelerate,
@@ -98,13 +113,16 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                               painter: _BackGlyphPainter(color: colors.onSurface),
                             )
                           : CustomPaint(
-                              key: const ValueKey('glyph-sidebar'),
+                              key: ValueKey(sidebarOpen ? 'glyph-sidebar' : 'glyph-sidebar-closed'),
                               size: const Size.square(20),
-                              painter: _SidebarGlyphPainter(color: colors.onSurface, accent: colors.primary),
+                              painter: _SidebarGlyphPainter(
+                                color: colors.onSurface,
+                                accent: sidebarOpen || onDrawer != null ? colors.primary : colors.outline,
+                              ),
                             ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  SizedBox(width: narrow ? 6 : 10),
                 ],
                 Expanded(
                   child: MediaQuery.withClampedTextScaling(
@@ -171,9 +189,11 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                                         const SizedBox(width: 5),
                                         Flexible(child: Text(subtitle)),
                                         if (vendor.isNotEmpty)
-                                          ConstrainedBox(
-                                            constraints: BoxConstraints(maxWidth: box.maxWidth * 0.4),
-                                            child: Text(vendor),
+                                          Flexible(
+                                            child: ConstrainedBox(
+                                              constraints: BoxConstraints(maxWidth: box.maxWidth * 0.35),
+                                              child: Text(vendor),
+                                            ),
                                           ),
                                         const SizedBox(width: 2),
                                         Icon(
@@ -193,7 +213,7 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                SizedBox(width: narrow ? 6 : 8),
                 if (onSwitchToWork != null) ...[
                   Stack(
                     clipBehavior: Clip.none,
@@ -206,6 +226,7 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                             onPickWorkNode!(rect);
                           },
                           activeNodeName: activeWorkNodeName,
+                          activeEngineLabel: activeWorkEngineLabel,
                           activeNodeOnline: activeWorkNodeOnline,
                         )
                       else
@@ -408,19 +429,21 @@ class _HeaderActionButton extends StatelessWidget {
   }
 }
 
-/// Compact split pill combining 1-tap switch into Work Mode (`>_`) with a
-/// quick cloud computer switcher chevron anchored to the whole capsule.
+/// Compact split pill displaying `[dot] <Node Name> [Codex]` for 1-tap switch
+/// into Work Mode alongside a chevron for switching paired cloud computers.
 class _WorkSplitSwitchPill extends StatelessWidget {
   const _WorkSplitSwitchPill({
     required this.onSwitchToWork,
     required this.onPickWorkNode,
     this.activeNodeName,
+    this.activeEngineLabel = 'Codex',
     this.activeNodeOnline = false,
   });
 
   final VoidCallback onSwitchToWork;
   final void Function(Rect anchorRect) onPickWorkNode;
   final String? activeNodeName;
+  final String activeEngineLabel;
   final bool activeNodeOnline;
 
   @override
@@ -429,7 +452,11 @@ class _WorkSplitSwitchPill extends StatelessWidget {
     final colors = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
+    final width = MediaQuery.sizeOf(context).width;
+    final compact = width < 480;
     final nodeLabel = (activeNodeName ?? '').trim();
+    final engineLabel = activeEngineLabel.trim().isEmpty ? 'Codex' : activeEngineLabel.trim();
+    final displayNode = nodeLabel.isEmpty ? engineLabel : nodeLabel;
     final pickerTooltip = nodeLabel.isEmpty
         ? t('切换云电脑', 'Switch cloud computer')
         : t('切换云电脑 · $nodeLabel', 'Switch node · $nodeLabel');
@@ -452,36 +479,70 @@ class _WorkSplitSwitchPill extends StatelessWidget {
             children: [
               Semantics(
                 button: true,
-                label: t('切换到工作区', 'Switch to Work Mode'),
+                label: t('切换到工作区 · $displayNode', 'Switch to Work Mode · $displayNode'),
                 child: Tooltip(
-                  message: t('切换到工作区', 'Switch to Work Mode'),
+                  message: t('切换到工作区 · $displayNode ($engineLabel)', 'Switch to Work · $displayNode ($engineLabel)'),
                   child: InkWell(
                     key: const ValueKey('chat-header-work-switch'),
                     onTap: onSwitchToWork,
                     onLongPress: () => onPickWorkNode(anchorRectOf(capsuleContext)),
-                    child: SizedBox(
-                      width: 35,
-                      height: 39,
-                      child: Stack(
-                        alignment: Alignment.center,
-                        children: [
-                          CustomPaint(
-                            size: const Size.square(18),
-                            painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
-                          ),
-                          Positioned(
-                            right: 5,
-                            bottom: 7,
-                            child: Container(
-                              width: 5.5,
-                              height: 5.5,
+                    child: Padding(
+                      padding: EdgeInsets.fromLTRB(compact ? 8 : 10, 0, compact ? 5 : 7, 0),
+                      child: SizedBox(
+                        height: 39,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
                               decoration: BoxDecoration(
                                 color: activeNodeOnline ? mew.success : colors.outline,
                                 shape: BoxShape.circle,
                               ),
                             ),
-                          ),
-                        ],
+                            SizedBox(width: compact ? 4 : 5.5),
+                            ConstrainedBox(
+                              constraints: BoxConstraints(maxWidth: compact ? 48 : 120),
+                              child: Text(
+                                displayNode,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontSize: compact ? 10.8 : 12.0,
+                                  fontWeight: FontWeight.w700,
+                                  color: colors.onSurface,
+                                  height: 1.2,
+                                ),
+                              ),
+                            ),
+                            if (nodeLabel.isNotEmpty) ...[
+                              SizedBox(width: compact ? 3.5 : 5),
+                              Container(
+                                padding: EdgeInsets.symmetric(horizontal: compact ? 4.5 : 6, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  color: colors.primary.withValues(alpha: dark ? 0.22 : 0.11),
+                                  borderRadius: MewRadius.rPill,
+                                  border: Border.all(
+                                    color: colors.primary.withValues(alpha: dark ? 0.42 : 0.26),
+                                    width: 0.65,
+                                  ),
+                                ),
+                                child: Text(
+                                  engineLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: compact ? 8.8 : 9.8,
+                                    fontWeight: FontWeight.w700,
+                                    color: colors.primary,
+                                    height: 1.1,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -497,9 +558,13 @@ class _WorkSplitSwitchPill extends StatelessWidget {
                     key: const ValueKey('chat-header-work-node-picker'),
                     onTap: () => onPickWorkNode(anchorRectOf(capsuleContext)),
                     child: SizedBox(
-                      width: 24,
+                      width: compact ? 20 : 24,
                       height: 39,
-                      child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: colors.onSurfaceVariant),
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: compact ? 14.5 : 16,
+                        color: colors.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ),

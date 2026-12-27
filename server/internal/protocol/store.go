@@ -34,12 +34,21 @@ var (
 // Store wraps pure-Go modernc.org/sqlite WAL storage plus LRU blob offloading.
 type Store struct {
 	db             *sql.DB
+	dbPath         string
 	nodeID         string
 	blobsDir       string
 	maxBlobBytes   int64
 	seqMu          sync.Mutex
 	blobMu         sync.Mutex
+	inflightBlobs  map[string]int
 	dedupRetention time.Duration
+}
+
+// SessionStorageStat summarizes event row count and approximate byte footprint for one session.
+type SessionStorageStat struct {
+	SessionID   string `json:"session_id"`
+	EventCount  int64  `json:"event_count"`
+	ApproxBytes int64  `json:"approx_bytes"`
 }
 
 // StoreOptions configures a protocol SQLite Store.
@@ -100,9 +109,11 @@ func OpenStore(opts StoreOptions) (*Store, error) {
 
 	return &Store{
 		db:             db,
+		dbPath:         opts.DBPath,
 		nodeID:         opts.NodeID,
 		blobsDir:       opts.BlobsDir,
 		maxBlobBytes:   maxBlob,
+		inflightBlobs:  make(map[string]int),
 		dedupRetention: dedupTTL,
 	}, nil
 }
@@ -256,7 +267,7 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 		sess.EngineID = "codex-appserver"
 	}
 	if sess.ReasoningEffort == "" {
-		sess.ReasoningEffort = "medium"
+		sess.ReasoningEffort = "high"
 	}
 	if sess.ExecutionTier == "" {
 		sess.ExecutionTier = "standard"
@@ -482,10 +493,11 @@ func (s *Store) AppendEvent(sessionID, turnID, itemID, eventType string, payload
 	}
 
 	if len(rawPayload) > BlobOffloadThresholdBytes && s.blobsDir != "" {
-		offloaded, err := s.offloadBlob(rawPayload)
+		offloaded, hash, err := s.offloadBlob(rawPayload)
 		if err != nil {
 			return EventEnvelope{}, fmt.Errorf("offload large payload blob: %w", err)
 		}
+		defer s.releaseInflightBlob(hash)
 		rawPayload = offloaded
 	}
 
@@ -739,7 +751,7 @@ func (s *Store) RecordDedup(clientMsgID string, response any) error {
 	return err
 }
 
-func (s *Store) offloadBlob(raw []byte) ([]byte, error) {
+func (s *Store) offloadBlob(raw []byte) ([]byte, string, error) {
 	s.blobMu.Lock()
 	defer s.blobMu.Unlock()
 
@@ -749,16 +761,21 @@ func (s *Store) offloadBlob(raw []byte) ([]byte, error) {
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
 		tmp := blobPath + ".tmp"
 		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if err := os.Rename(tmp, blobPath); err != nil {
 			_ = os.Remove(tmp)
-			return nil, err
+			return nil, "", err
 		}
 	} else {
 		now := time.Now()
 		_ = os.Chtimes(blobPath, now, now)
 	}
+
+	if s.inflightBlobs == nil {
+		s.inflightBlobs = make(map[string]int)
+	}
+	s.inflightBlobs[hash]++
 
 	s.evictBlobsLRULocked()
 
@@ -771,7 +788,29 @@ func (s *Store) offloadBlob(raw []byte) ([]byte, error) {
 		"size":      len(raw),
 		"preview":   string(raw[:previewLen]),
 	}
-	return json.Marshal(stub)
+	data, err := json.Marshal(stub)
+	if err != nil {
+		s.inflightBlobs[hash]--
+		if s.inflightBlobs[hash] <= 0 {
+			delete(s.inflightBlobs, hash)
+		}
+		return nil, "", err
+	}
+	return data, hash, nil
+}
+
+func (s *Store) releaseInflightBlob(hash string) {
+	if hash == "" {
+		return
+	}
+	s.blobMu.Lock()
+	if s.inflightBlobs != nil {
+		s.inflightBlobs[hash]--
+		if s.inflightBlobs[hash] <= 0 {
+			delete(s.inflightBlobs, hash)
+		}
+	}
+	s.blobMu.Unlock()
 }
 
 func (s *Store) evictBlobsLRULocked() {
@@ -839,6 +878,261 @@ func (s *Store) ReadBlob(hash string) ([]byte, error) {
 	now := time.Now()
 	_ = os.Chtimes(blobPath, now, now)
 	return data, nil
+}
+
+// DBFileBytes returns the total size in bytes of the SQLite database file plus its WAL and SHM sidecars.
+func (s *Store) DBFileBytes() int64 {
+	if s.dbPath == "" {
+		return 0
+	}
+	var total int64
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if fi, err := os.Stat(s.dbPath + suffix); err == nil && !fi.IsDir() {
+			total += fi.Size()
+		}
+	}
+	return total
+}
+
+// BlobsStats returns the count and total size in bytes of offloaded *.blob files.
+func (s *Store) BlobsStats() (count int, totalBytes int64) {
+	if s.blobsDir == "" {
+		return 0, 0
+	}
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+	entries, err := os.ReadDir(s.blobsDir)
+	if err != nil {
+		return 0, 0
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".blob") {
+			continue
+		}
+		if fi, err := e.Info(); err == nil && !fi.IsDir() {
+			count++
+			totalBytes += fi.Size()
+		}
+	}
+	return count, totalBytes
+}
+
+// SessionStorageStats returns event counts and approximate serialized byte sizes for every session.
+func (s *Store) SessionStorageStats() ([]SessionStorageStat, error) {
+	rows, err := s.db.Query(`
+		SELECT s.session_id,
+		       COUNT(e.seq),
+		       COALESCE(SUM(
+		           LENGTH(COALESCE(e.payload_json, '')) +
+		           LENGTH(COALESCE(e.type, '')) +
+		           LENGTH(COALESCE(e.event_id, '')) +
+		           LENGTH(COALESCE(e.turn_id, '')) +
+		           LENGTH(COALESCE(e.item_id, ''))
+		       ), 0)
+		FROM sessions s
+		LEFT JOIN events e ON e.session_id = s.session_id
+		GROUP BY s.session_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []SessionStorageStat{}
+	for rows.Next() {
+		var st SessionStorageStat
+		if err := rows.Scan(&st.SessionID, &st.EventCount, &st.ApproxBytes); err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// HardDeleteSessions transactionally deletes sessions along with their events and pending approvals.
+func (s *Store) HardDeleteSessions(sessionIDs []string) (deleted int, freedEvents int64, err error) {
+	ids := dedupeNonEmptyStrings(sessionIDs)
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	return s.hardDeleteSessionsLocked(ids)
+}
+
+// PurgeArchivedSessions permanently deletes all archived sessions and their events/approvals.
+func (s *Store) PurgeArchivedSessions() (purged int, freedEvents int64, err error) {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+
+	rows, err := s.db.Query(`SELECT session_id FROM sessions WHERE archived = 1`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			_ = rows.Close()
+			return 0, 0, err
+		}
+		ids = append(ids, sid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, 0, err
+	}
+	_ = rows.Close()
+
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+	return s.hardDeleteSessionsLocked(ids)
+}
+
+func (s *Store) hardDeleteSessionsLocked(ids []string) (deleted int, freedEvents int64, err error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		ph := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			ph[i] = "?"
+			args[i] = id
+		}
+		inClause := strings.Join(ph, ",")
+
+		var cnt int64
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM events WHERE session_id IN (`+inClause+`)`, args...).Scan(&cnt); err != nil {
+			return 0, 0, err
+		}
+		freedEvents += cnt
+
+		if _, err := tx.Exec(`DELETE FROM pending_approvals WHERE session_id IN (`+inClause+`)`, args...); err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM events WHERE session_id IN (`+inClause+`)`, args...); err != nil {
+			return 0, 0, err
+		}
+		res, err := tx.Exec(`DELETE FROM sessions WHERE session_id IN (`+inClause+`)`, args...)
+		if err != nil {
+			return 0, 0, err
+		}
+		if n, rErr := res.RowsAffected(); rErr == nil {
+			deleted += int(n)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return deleted, freedEvents, nil
+}
+
+// Vacuum checkpoints and truncates the WAL journal, then runs SQLite VACUUM to reclaim disk space.
+func (s *Store) Vacuum() error {
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+	if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`); err != nil {
+		return fmt.Errorf("wal_checkpoint: %w", err)
+	}
+	if _, err := s.db.Exec(`VACUUM;`); err != nil {
+		return fmt.Errorf("vacuum: %w", err)
+	}
+	return nil
+}
+
+// PruneBlobs deletes either all offloaded blobs (all=true) or only blobs unreferenced by any stored event (all=false).
+func (s *Store) PruneBlobs(all bool) (removedCount int, freedBytes int64, err error) {
+	if s.blobsDir == "" {
+		return 0, 0, nil
+	}
+
+	var referenced map[string]bool
+	if !all {
+		// Acquire seqMu before blobMu to match acyclic lock order with AppendEvent.
+		s.seqMu.Lock()
+		defer s.seqMu.Unlock()
+		referenced = make(map[string]bool)
+		rows, qErr := s.db.Query(`SELECT payload_json FROM events WHERE payload_json LIKE '%"_blob_ref"%'`)
+		if qErr != nil {
+			return 0, 0, qErr
+		}
+		for rows.Next() {
+			var raw string
+			if sErr := rows.Scan(&raw); sErr != nil {
+				_ = rows.Close()
+				return 0, 0, sErr
+			}
+			var stub struct {
+				BlobRef string `json:"_blob_ref"`
+			}
+			if json.Unmarshal([]byte(raw), &stub) == nil && stub.BlobRef != "" {
+				referenced[stub.BlobRef] = true
+			}
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return 0, 0, rErr
+		}
+		_ = rows.Close()
+	}
+
+	s.blobMu.Lock()
+	defer s.blobMu.Unlock()
+
+	entries, err := os.ReadDir(s.blobsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".blob") {
+			continue
+		}
+		hash := strings.TrimSuffix(e.Name(), ".blob")
+		if !all {
+			if referenced[hash] || s.inflightBlobs[hash] > 0 {
+				continue
+			}
+		}
+		fullPath := filepath.Join(s.blobsDir, e.Name())
+		var sz int64
+		if fi, iErr := e.Info(); iErr == nil {
+			sz = fi.Size()
+		}
+		if rErr := os.Remove(fullPath); rErr == nil {
+			removedCount++
+			freedBytes += sz
+		}
+	}
+	return removedCount, freedBytes, nil
+}
+
+func dedupeNonEmptyStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func newEventUUID() string {

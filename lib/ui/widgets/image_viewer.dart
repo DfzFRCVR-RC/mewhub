@@ -1,6 +1,7 @@
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
@@ -85,10 +86,22 @@ class _ImageViewer extends StatelessWidget {
   const _ImageViewer({required this.url});
   final String url;
 
+  static bool get _isDesktop => !kIsWeb && (Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+
   Future<void> _save(BuildContext context) async {
     try {
       final bytes = await imageBytesFor(url);
       if (bytes == null) throw Exception('no data');
+      if (_isDesktop) {
+        final uri = await FilePicker.saveFile(
+          dialogTitle: t('保存图片', 'Save image'),
+          fileName: 'mewhub_${DateTime.now().millisecondsSinceEpoch}.png',
+          bytes: bytes,
+          mimeType: 'image/png',
+        );
+        if (uri != null && context.mounted) toast(context, t('已保存图片', 'Image saved'));
+        return;
+      }
       if (!await Gal.hasAccess(toAlbum: false)) {
         if (!await Gal.requestAccess(toAlbum: false)) throw Exception(t('没有相册权限', 'Photo access denied'));
       }
@@ -100,11 +113,24 @@ class _ImageViewer extends StatelessWidget {
   }
 
   Future<void> _share(BuildContext context) async {
-    final bytes = await imageBytesFor(url);
-    if (bytes == null) return;
-    final f = File('${AppPaths.exports.path}/image_${DateTime.now().millisecondsSinceEpoch}.png');
-    await f.writeAsBytes(bytes);
-    await SharePlus.instance.share(ShareParams(files: [XFile(f.path)]));
+    if (!kIsWeb && Platform.isLinux) {
+      await _save(context);
+      return;
+    }
+    try {
+      final bytes = await imageBytesFor(url);
+      if (bytes == null) return;
+      final f = File('${AppPaths.exports.path}/image_${DateTime.now().millisecondsSinceEpoch}.png');
+      await f.writeAsBytes(bytes);
+      Rect? origin;
+      if (context.mounted) {
+        final ro = context.findRenderObject();
+        if (ro is RenderBox) origin = ro.localToGlobal(Offset.zero) & ro.size;
+      }
+      await SharePlus.instance.share(ShareParams(files: [XFile(f.path)], sharePositionOrigin: origin));
+    } catch (e) {
+      if (context.mounted) toast(context, '$e', error: true);
+    }
   }
 
   @override
@@ -138,8 +164,10 @@ class _ImageViewer extends StatelessWidget {
                     icon: const Icon(Icons.close_rounded),
                   ),
                   const Spacer(),
-                  IconButton.filledTonal(onPressed: () => _share(context), icon: const Icon(Icons.ios_share_rounded)),
-                  const SizedBox(width: 8),
+                  if (!(!kIsWeb && Platform.isLinux)) ...[
+                    IconButton.filledTonal(onPressed: () => _share(context), icon: const Icon(Icons.ios_share_rounded)),
+                    const SizedBox(width: 8),
+                  ],
                   IconButton.filledTonal(onPressed: () => _save(context), icon: const Icon(Icons.download_rounded)),
                 ],
               ),

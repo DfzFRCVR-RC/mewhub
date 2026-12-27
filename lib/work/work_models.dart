@@ -54,45 +54,65 @@ enum WorkApprovalPolicy {
   }
 }
 
-/// Model reasoning effort level forwarded to the remote daemon and bridge.
+/// Unified model reasoning effort and execution mode level forwarded to the remote daemon and bridge.
 enum WorkReasoningEffort {
-  none('none'),
-  minimal('minimal'),
   low('low'),
   medium('medium'),
   high('high'),
-  xhigh('xhigh');
+  xhigh('xhigh'),
+  max('max'),
+  ultra('ultra');
 
   const WorkReasoningEffort(this.wire);
   final String wire;
 
-  String get labelZh => switch (this) {
-    none => '关闭',
-    minimal => '极低',
-    low => '低',
-    medium => '中',
-    high => '高',
-    xhigh => '超高',
-  };
-
-  String get labelEn => switch (this) {
-    none => 'None',
-    minimal => 'Minimal',
+  String get label => switch (this) {
     low => 'Low',
     medium => 'Medium',
     high => 'High',
-    xhigh => 'Extra High',
+    xhigh => 'xHigh',
+    max => 'Max',
+    ultra => '✦ Ultra',
   };
 
-  static WorkReasoningEffort fromWire(Object? value, [WorkReasoningEffort fallback = WorkReasoningEffort.medium]) {
+  String get labelZh => label;
+
+  String get labelEn => label;
+
+  String get descZh => switch (this) {
+    low => '低 · 快速响应',
+    medium => '中 · 均衡',
+    high => '高 · 默认推荐',
+    xhigh => '超高 · 深度推理',
+    max => '极限 · 最强单智能体',
+    ultra => 'Ultra · 多智能体协作',
+  };
+
+  String get descEn => switch (this) {
+    low => 'Low · Fast responses',
+    medium => 'Medium · Balanced',
+    high => 'High · Recommended default',
+    xhigh => 'xHigh · Deep reasoning',
+    max => 'Max · Strongest single agent',
+    ultra => 'Ultra · Multi-agent collaboration',
+  };
+
+  bool get isUltra => this == WorkReasoningEffort.ultra;
+
+  WorkExecutionTier get impliedExecutionTier => isUltra ? WorkExecutionTier.ultra : WorkExecutionTier.standard;
+
+  static WorkReasoningEffort effective(WorkReasoningEffort effort, WorkExecutionTier tier) =>
+      tier == WorkExecutionTier.ultra ? WorkReasoningEffort.ultra : effort;
+
+  static WorkReasoningEffort fromWire(Object? value, [WorkReasoningEffort fallback = WorkReasoningEffort.high]) {
     final s = asStr(value).trim().toLowerCase();
     return switch (s) {
-      'none' || 'off' || 'disabled' => WorkReasoningEffort.none,
-      'minimal' || 'min' => WorkReasoningEffort.minimal,
-      'low' => WorkReasoningEffort.low,
-      'medium' || 'med' => WorkReasoningEffort.medium,
+      'none' || 'off' || 'disabled' || 'minimal' || 'min' || 'low' => WorkReasoningEffort.low,
+      'medium' || 'med' || 'middle' || 'moddle' => WorkReasoningEffort.medium,
       'high' => WorkReasoningEffort.high,
-      'xhigh' || 'x_high' || 'max' => WorkReasoningEffort.xhigh,
+      'xhigh' || 'x_high' => WorkReasoningEffort.xhigh,
+      'max' => WorkReasoningEffort.max,
+      'ultra' => WorkReasoningEffort.ultra,
       _ => fallback,
     };
   }
@@ -125,6 +145,70 @@ enum WorkExecutionTier {
     };
   }
 }
+
+/// Immutable descriptor for a built-in or custom remote coding agent engine.
+class WorkCodingEngine {
+  const WorkCodingEngine({
+    required this.id,
+    required this.shortName,
+    required this.displayName,
+    required this.available,
+    required this.comingSoon,
+    required this.descZh,
+    required this.descEn,
+  });
+
+  final String id;
+  final String shortName;
+  final String displayName;
+  final bool available;
+  final bool comingSoon;
+  final String descZh;
+  final String descEn;
+
+  static const WorkCodingEngine codex = WorkCodingEngine(
+    id: 'codex-appserver',
+    shortName: 'Codex',
+    displayName: 'Codex CLI',
+    available: true,
+    comingSoon: false,
+    descZh: '内置 OpenAI Codex 编程智能体',
+    descEn: 'Built-in OpenAI Codex coding agent',
+  );
+
+  static const WorkCodingEngine claudeCode = WorkCodingEngine(
+    id: 'claude-code',
+    shortName: 'Claude Code',
+    displayName: 'Claude Code',
+    available: false,
+    comingSoon: true,
+    descZh: '预留内置 Anthropic Claude Code 入口',
+    descEn: 'Reserved slot for Anthropic Claude Code',
+  );
+
+  static WorkCodingEngine resolve(String? engineId) {
+    final trimmed = engineId?.trim() ?? '';
+    final lower = trimmed.toLowerCase();
+    if (lower.isEmpty || lower == 'codex-appserver' || lower == 'codex-exec') {
+      return codex;
+    }
+    if (lower == 'claude-code') {
+      return claudeCode;
+    }
+    return WorkCodingEngine(
+      id: trimmed,
+      shortName: trimmed,
+      displayName: trimmed,
+      available: true,
+      comingSoon: false,
+      descZh: trimmed,
+      descEn: trimmed,
+    );
+  }
+}
+
+/// Ordered registry of built-in coding engines.
+const List<WorkCodingEngine> kWorkBuiltInCodingEngines = [WorkCodingEngine.codex, WorkCodingEngine.claudeCode];
 
 /// User decision responding to a remote approval request.
 enum WorkApprovalDecision {
@@ -336,8 +420,9 @@ class WorkNode {
     this.defaultWorkspace = '',
     this.defaultModelRef = '',
     this.defaultApprovalPolicy = WorkApprovalPolicy.ask,
-    this.defaultReasoningEffort = WorkReasoningEffort.medium,
+    this.defaultReasoningEffort = WorkReasoningEffort.high,
     this.defaultExecutionTier = WorkExecutionTier.standard,
+    this.defaultEngineId = 'codex-appserver',
     this.budgetTurnUsd = 2.0,
     this.budgetDailyUsd = 20.0,
     this.webhookOverride,
@@ -368,6 +453,7 @@ class WorkNode {
   final WorkApprovalPolicy defaultApprovalPolicy;
   final WorkReasoningEffort defaultReasoningEffort;
   final WorkExecutionTier defaultExecutionTier;
+  final String defaultEngineId;
   final double budgetTurnUsd;
   final double budgetDailyUsd;
   final WorkWebhookConfig? webhookOverride;
@@ -378,8 +464,13 @@ class WorkNode {
   /// Optional local proxy ID from `AppSettings.proxies`, `'direct'` to force direct, or `''` for auto.
   final String clientProxyId;
 
-  bool get hasPackUpdate =>
-      availablePackVersion != null && availablePackVersion!.trim().isNotEmpty && availablePackVersion != packVersion;
+  bool get hasPackUpdate {
+    final avail = availablePackVersion?.trim() ?? '';
+    if (avail.isEmpty) return false;
+    final current = packVersion.trim();
+    if (current.isEmpty) return true;
+    return compareWorkSemver(avail, current) > 0;
+  }
 
   String get shortFingerprint => spkiPin.isEmpty ? '' : formatShortFingerprint(spkiPin);
 
@@ -412,6 +503,7 @@ class WorkNode {
     WorkApprovalPolicy? defaultApprovalPolicy,
     WorkReasoningEffort? defaultReasoningEffort,
     WorkExecutionTier? defaultExecutionTier,
+    String? defaultEngineId,
     double? budgetTurnUsd,
     double? budgetDailyUsd,
     Object? webhookOverride = _keep,
@@ -441,6 +533,7 @@ class WorkNode {
     defaultApprovalPolicy: defaultApprovalPolicy ?? this.defaultApprovalPolicy,
     defaultReasoningEffort: defaultReasoningEffort ?? this.defaultReasoningEffort,
     defaultExecutionTier: defaultExecutionTier ?? this.defaultExecutionTier,
+    defaultEngineId: defaultEngineId ?? this.defaultEngineId,
     budgetTurnUsd: budgetTurnUsd ?? this.budgetTurnUsd,
     budgetDailyUsd: budgetDailyUsd ?? this.budgetDailyUsd,
     webhookOverride: identical(webhookOverride, _keep) ? this.webhookOverride : webhookOverride as WorkWebhookConfig?,
@@ -456,6 +549,10 @@ class WorkNode {
       for (final entry in rawOverrides.entries) entry.key: WorkProviderOverride.fromJson(asMap(entry.value)),
     };
     final rawWebhook = asMapOrNull(j['webhookOverride'] ?? j['webhook_override']);
+    final rawEngineId = asStr(
+      j['defaultEngineId'] ?? j['default_engine_id'] ?? j['engine_id'],
+      'codex-appserver',
+    ).trim();
     return WorkNode(
       id: asStrOrNull(j['id']),
       name: asStr(j['name'], 'Work Node'),
@@ -478,6 +575,7 @@ class WorkNode {
         j['defaultReasoningEffort'] ?? j['default_reasoning_effort'],
       ),
       defaultExecutionTier: WorkExecutionTier.fromWire(j['defaultExecutionTier'] ?? j['default_execution_tier']),
+      defaultEngineId: rawEngineId.isEmpty ? 'codex-appserver' : rawEngineId,
       budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 2.0),
       budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 20.0),
       webhookOverride: rawWebhook == null ? null : WorkWebhookConfig.fromJson(rawWebhook),
@@ -508,6 +606,7 @@ class WorkNode {
     'defaultApprovalPolicy': defaultApprovalPolicy.wire,
     'defaultReasoningEffort': defaultReasoningEffort.wire,
     'defaultExecutionTier': defaultExecutionTier.wire,
+    'defaultEngineId': defaultEngineId,
     'budgetTurnUsd': budgetTurnUsd,
     'budgetDailyUsd': budgetDailyUsd,
     'webhookOverride': webhookOverride?.toJson(withSecrets: withSecrets),
@@ -613,7 +712,7 @@ class WorkSession {
     this.title = '',
     this.state = WorkSessionState.idle,
     this.approvalPolicy = WorkApprovalPolicy.ask,
-    this.reasoningEffort = WorkReasoningEffort.medium,
+    this.reasoningEffort = WorkReasoningEffort.high,
     this.executionTier = WorkExecutionTier.standard,
     this.modelRef = '',
     this.engineId = 'codex-appserver',
@@ -1604,6 +1703,68 @@ class WorkOutboxItem {
   );
 }
 
+/// Clamps an automatic update check interval into `[6, 720]` hours, defaulting
+/// non-positive values to `24`.
+int clampWorkUpdateIntervalHours(int hours) {
+  if (hours <= 0) return 24;
+  if (hours < 6) return 6;
+  if (hours > 720) return 720;
+  return hours;
+}
+
+/// Persisted remote daemon auto-update policy.
+class WorkUpdatePolicy {
+  const WorkUpdatePolicy({
+    this.autoCheckEnabled = true,
+    this.autoApplyEnabled = false,
+    int checkIntervalHours = 24,
+    String channel = 'stable',
+    this.mirrorPrefix = '',
+  }) : checkIntervalHours = checkIntervalHours <= 0
+           ? 24
+           : (checkIntervalHours < 6 ? 6 : (checkIntervalHours > 720 ? 720 : checkIntervalHours)),
+       channel = channel == '' ? 'stable' : channel;
+
+  final bool autoCheckEnabled;
+  final bool autoApplyEnabled;
+  final int checkIntervalHours;
+  final String channel;
+  final String mirrorPrefix;
+
+  WorkUpdatePolicy copyWith({
+    bool? autoCheckEnabled,
+    bool? autoApplyEnabled,
+    int? checkIntervalHours,
+    String? channel,
+    String? mirrorPrefix,
+  }) => WorkUpdatePolicy(
+    autoCheckEnabled: autoCheckEnabled ?? this.autoCheckEnabled,
+    autoApplyEnabled: autoApplyEnabled ?? this.autoApplyEnabled,
+    checkIntervalHours: clampWorkUpdateIntervalHours(checkIntervalHours ?? this.checkIntervalHours),
+    channel: (channel ?? this.channel).trim().isEmpty ? 'stable' : (channel ?? this.channel).trim(),
+    mirrorPrefix: mirrorPrefix ?? this.mirrorPrefix,
+  );
+
+  factory WorkUpdatePolicy.fromJson(Map<String, dynamic> j) {
+    final rawChannel = asStr(j['channel'], 'stable').trim();
+    return WorkUpdatePolicy(
+      autoCheckEnabled: asBool(j['auto_check_enabled'] ?? j['autoCheckEnabled'], true),
+      autoApplyEnabled: asBool(j['auto_apply_enabled'] ?? j['autoApplyEnabled']),
+      checkIntervalHours: clampWorkUpdateIntervalHours(asInt(j['check_interval_hours'] ?? j['checkIntervalHours'], 24)),
+      channel: rawChannel.isEmpty ? 'stable' : rawChannel,
+      mirrorPrefix: asStr(j['mirror_prefix'] ?? j['mirrorPrefix']).trim(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'auto_check_enabled': autoCheckEnabled,
+    'auto_apply_enabled': autoApplyEnabled,
+    'check_interval_hours': clampWorkUpdateIntervalHours(checkIntervalHours),
+    'channel': channel.trim().isEmpty ? 'stable' : channel.trim(),
+    'mirror_prefix': mirrorPrefix.trim(),
+  };
+}
+
 /// Remote WorkPack installation and update status.
 class WorkPackStatus {
   const WorkPackStatus({
@@ -1619,6 +1780,14 @@ class WorkPackStatus {
     this.activeSessionsCount = 0,
     this.compatStatus = 'ok',
     this.lastError = '',
+    this.updateAvailable = false,
+    this.minAppVersion = '',
+    this.lastCheckAtMs = 0,
+    this.nextCheckAtMs = 0,
+    this.etag = '',
+    this.rateLimitedUntilMs = 0,
+    this.lastCheckStatus = '',
+    this.policy,
   });
 
   final String currentVersion;
@@ -1633,23 +1802,101 @@ class WorkPackStatus {
   final int activeSessionsCount;
   final String compatStatus;
   final String lastError;
+  final bool updateAvailable;
+  final String minAppVersion;
+  final int lastCheckAtMs;
+  final int nextCheckAtMs;
+  final String etag;
+  final int rateLimitedUntilMs;
+  final String lastCheckStatus;
+  final WorkUpdatePolicy? policy;
 
-  bool get hasUpdate => availableVersion.trim().isNotEmpty && availableVersion.trim() != currentVersion.trim();
+  bool get hasUpdate {
+    if (updateAvailable) return true;
+    final avail = availableVersion.trim();
+    if (avail.isEmpty) return false;
+    final current = currentVersion.trim();
+    if (current.isEmpty) return true;
+    return compareWorkSemver(avail, current) > 0;
+  }
 
-  factory WorkPackStatus.fromJson(Map<String, dynamic> j) => WorkPackStatus(
-    currentVersion: asStr(j['current_version'] ?? j['currentVersion']),
-    previousVersion: asStr(j['previous_version'] ?? j['previousVersion']),
-    codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
-    channel: asStr(j['channel'], 'stable'),
-    packSerial: asInt(j['pack_serial'] ?? j['packSerial']),
-    protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
-    state: asStr(j['state'], 'idle'),
-    tentative: asBool(j['tentative']),
-    availableVersion: asStr(j['available_version'] ?? j['availableVersion']),
-    activeSessionsCount: asInt(j['active_sessions_count'] ?? j['activeSessionsCount']),
-    compatStatus: asStr(j['compat_status'] ?? j['compatStatus'], 'ok'),
-    lastError: asStr(j['last_error'] ?? j['lastError']),
+  WorkPackStatus copyWith({
+    String? currentVersion,
+    String? previousVersion,
+    String? codexVersion,
+    String? channel,
+    int? packSerial,
+    int? protocolVersion,
+    String? state,
+    bool? tentative,
+    String? availableVersion,
+    int? activeSessionsCount,
+    String? compatStatus,
+    String? lastError,
+    bool? updateAvailable,
+    String? minAppVersion,
+    int? lastCheckAtMs,
+    int? nextCheckAtMs,
+    String? etag,
+    int? rateLimitedUntilMs,
+    String? lastCheckStatus,
+    Object? policy = _keep,
+  }) => WorkPackStatus(
+    currentVersion: currentVersion ?? this.currentVersion,
+    previousVersion: previousVersion ?? this.previousVersion,
+    codexVersion: codexVersion ?? this.codexVersion,
+    channel: channel ?? this.channel,
+    packSerial: packSerial ?? this.packSerial,
+    protocolVersion: protocolVersion ?? this.protocolVersion,
+    state: state ?? this.state,
+    tentative: tentative ?? this.tentative,
+    availableVersion: availableVersion ?? this.availableVersion,
+    activeSessionsCount: activeSessionsCount ?? this.activeSessionsCount,
+    compatStatus: compatStatus ?? this.compatStatus,
+    lastError: lastError ?? this.lastError,
+    updateAvailable: updateAvailable ?? this.updateAvailable,
+    minAppVersion: minAppVersion ?? this.minAppVersion,
+    lastCheckAtMs: lastCheckAtMs ?? this.lastCheckAtMs,
+    nextCheckAtMs: nextCheckAtMs ?? this.nextCheckAtMs,
+    etag: etag ?? this.etag,
+    rateLimitedUntilMs: rateLimitedUntilMs ?? this.rateLimitedUntilMs,
+    lastCheckStatus: lastCheckStatus ?? this.lastCheckStatus,
+    policy: identical(policy, _keep) ? this.policy : policy as WorkUpdatePolicy?,
   );
+
+  factory WorkPackStatus.fromJson(Map<String, dynamic> j) {
+    final current = asStr(j['current_version'] ?? j['currentVersion']);
+    final available = asStr(j['available_version'] ?? j['availableVersion']);
+    final hasExplicitUpdateFlag = j.containsKey('update_available') || j.containsKey('updateAvailable');
+    final parsedUpdateAvailable = hasExplicitUpdateFlag
+        ? asBool(j['update_available'] ?? j['updateAvailable'])
+        : (available.trim().isNotEmpty && current.trim().isNotEmpty && compareWorkSemver(available, current) > 0);
+    final rawPolicy = asMapOrNull(j['policy']);
+    return WorkPackStatus(
+      currentVersion: current,
+      previousVersion: asStr(j['previous_version'] ?? j['previousVersion']),
+      codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
+      channel: asStr(j['channel'], 'stable'),
+      packSerial: asInt(j['pack_serial'] ?? j['packSerial']),
+      protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
+      state: asStr(j['state'], 'idle'),
+      tentative: asBool(j['tentative']),
+      availableVersion: available,
+      activeSessionsCount: asInt(j['active_sessions_count'] ?? j['activeSessionsCount']),
+      compatStatus: asStr(j['compat_status'] ?? j['compatStatus'], 'ok'),
+      lastError: asStr(j['last_error'] ?? j['lastError']),
+      updateAvailable: parsedUpdateAvailable,
+      minAppVersion: asStr(j['min_app_version'] ?? j['minAppVersion']),
+      lastCheckAtMs: asInt(j['last_check_at_ms'] ?? j['lastCheckAtMs'] ?? j['last_check_at'] ?? j['lastCheckAt']),
+      nextCheckAtMs: asInt(j['next_check_at_ms'] ?? j['nextCheckAtMs'] ?? j['next_check_at'] ?? j['nextCheckAt']),
+      etag: asStr(j['etag']),
+      rateLimitedUntilMs: asInt(
+        j['rate_limited_until_ms'] ?? j['rateLimitedUntilMs'] ?? j['rate_limited_until'] ?? j['rateLimitedUntil'],
+      ),
+      lastCheckStatus: asStr(j['last_check_status'] ?? j['lastCheckStatus']),
+      policy: rawPolicy == null ? null : WorkUpdatePolicy.fromJson(rawPolicy),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'current_version': currentVersion,
@@ -1664,7 +1911,202 @@ class WorkPackStatus {
     'active_sessions_count': activeSessionsCount,
     'compat_status': compatStatus,
     'last_error': lastError,
+    'update_available': updateAvailable,
+    'min_app_version': minAppVersion,
+    'last_check_at': lastCheckAtMs,
+    'next_check_at': nextCheckAtMs,
+    'etag': etag,
+    'rate_limited_until': rateLimitedUntilMs,
+    'last_check_status': lastCheckStatus,
+    if (policy != null) 'policy': policy!.toJson(),
   };
+}
+
+/// Compatibility assessment category comparing client, daemon, and cloud versions.
+enum WorkVersionMismatchKind {
+  upToDate,
+  serverOutdatedForClient,
+  cloudUpdateAvailable,
+  clientOutdatedForServer,
+  unknown,
+}
+
+/// Evaluated version relationship for a remote Work node.
+class WorkVersionAssessment {
+  const WorkVersionAssessment({
+    required this.kind,
+    required this.clientVersion,
+    required this.serverVersion,
+    this.cloudVersion = '',
+    this.minAppVersion = '',
+  });
+
+  final WorkVersionMismatchKind kind;
+  final String clientVersion;
+  final String serverVersion;
+  final String cloudVersion;
+  final String minAppVersion;
+
+  bool get hasMismatch => kind != WorkVersionMismatchKind.upToDate && kind != WorkVersionMismatchKind.unknown;
+
+  bool get canUpgradeServer =>
+      kind == WorkVersionMismatchKind.serverOutdatedForClient || kind == WorkVersionMismatchKind.cloudUpdateAvailable;
+
+  String get summaryZh => switch (kind) {
+    WorkVersionMismatchKind.upToDate => '服务端与客户端版本已对齐 ($serverVersion)',
+    WorkVersionMismatchKind.serverOutdatedForClient => '服务端版本较旧 ($serverVersion < $clientVersion)，建议一键升级',
+    WorkVersionMismatchKind.cloudUpdateAvailable => '云端发现新版本 ($cloudVersion，当前 $serverVersion)',
+    WorkVersionMismatchKind.clientOutdatedForServer =>
+      minAppVersion.trim().isNotEmpty && compareWorkSemver(clientVersion, minAppVersion) < 0
+          ? '客户端版本过低 ($clientVersion)，服务端最低要求 $minAppVersion'
+          : '客户端版本较旧 ($clientVersion < $serverVersion)，建议升级应用',
+    WorkVersionMismatchKind.unknown => '未知服务端版本',
+  };
+
+  String get summaryEn => switch (kind) {
+    WorkVersionMismatchKind.upToDate => 'Server and client are up to date ($serverVersion)',
+    WorkVersionMismatchKind.serverOutdatedForClient =>
+      'Server is outdated ($serverVersion < $clientVersion); upgrade recommended',
+    WorkVersionMismatchKind.cloudUpdateAvailable =>
+      'New cloud version available ($cloudVersion, current $serverVersion)',
+    WorkVersionMismatchKind.clientOutdatedForServer =>
+      minAppVersion.trim().isNotEmpty && compareWorkSemver(clientVersion, minAppVersion) < 0
+          ? 'Client version $clientVersion is below minimum required $minAppVersion'
+          : 'Client is outdated ($clientVersion < $serverVersion); please update the app',
+    WorkVersionMismatchKind.unknown => 'Server version unknown',
+  };
+}
+
+final _digitsOnlyPattern = RegExp(r'^\d+$');
+
+/// Compares two semantic version strings while normalizing leading `v`/`V`,
+/// ignoring `+build` metadata, padding 3-part vs 4-part cores with `0`
+/// (so `'2.2.0'` equals `'2.2.0.0'`), and ordering prereleases before release.
+int compareWorkSemver(String a, String b) {
+  final pa = _parseWorkSemver(a);
+  final pb = _parseWorkSemver(b);
+
+  var maxLen = pa.core.length > pb.core.length ? pa.core.length : pb.core.length;
+  if (maxLen < 3) maxLen = 3;
+  for (var i = 0; i < maxLen; i++) {
+    final va = i < pa.core.length ? pa.core[i] : 0;
+    final vb = i < pb.core.length ? pb.core[i] : 0;
+    if (va < vb) return -1;
+    if (va > vb) return 1;
+  }
+
+  if (pa.prerelease.isEmpty && pb.prerelease.isEmpty) return 0;
+  if (pa.prerelease.isEmpty) return 1;
+  if (pb.prerelease.isEmpty) return -1;
+
+  final minPre = pa.prerelease.length < pb.prerelease.length ? pa.prerelease.length : pb.prerelease.length;
+  for (var i = 0; i < minPre; i++) {
+    final ia = pa.prerelease[i];
+    final ib = pb.prerelease[i];
+    if (ia == ib) continue;
+    final aNum = _digitsOnlyPattern.hasMatch(ia);
+    final bNum = _digitsOnlyPattern.hasMatch(ib);
+    if (aNum && bNum) {
+      final na = BigInt.parse(ia);
+      final nb = BigInt.parse(ib);
+      final cmp = na.compareTo(nb);
+      if (cmp != 0) return cmp;
+      continue;
+    }
+    if (aNum != bNum) return aNum ? -1 : 1;
+    final cmp = ia.compareTo(ib);
+    if (cmp != 0) return cmp < 0 ? -1 : 1;
+  }
+  if (pa.prerelease.length < pb.prerelease.length) return -1;
+  if (pa.prerelease.length > pb.prerelease.length) return 1;
+  return 0;
+}
+
+({List<int> core, List<String> prerelease}) _parseWorkSemver(String raw) {
+  var s = raw.trim();
+  if (s.startsWith('v') || s.startsWith('V')) {
+    s = s.substring(1);
+  }
+  final plusIdx = s.indexOf('+');
+  if (plusIdx >= 0) {
+    s = s.substring(0, plusIdx);
+  }
+  String corePart = s;
+  String prePart = '';
+  final dashIdx = s.indexOf('-');
+  if (dashIdx >= 0) {
+    corePart = s.substring(0, dashIdx);
+    prePart = s.substring(dashIdx + 1);
+  }
+  final core = corePart.isEmpty ? <int>[0] : corePart.split('.').map((seg) => int.tryParse(seg.trim()) ?? 0).toList();
+  final prerelease = prePart.isEmpty ? const <String>[] : prePart.split('.');
+  return (core: core, prerelease: prerelease);
+}
+
+/// Evaluates client, server, and optional cloud/minimum version compatibility.
+WorkVersionAssessment evaluateNodeVersionStatus({
+  required String clientVersion,
+  required String serverVersion,
+  String cloudVersion = '',
+  String minAppVersion = '',
+}) {
+  final client = clientVersion.trim();
+  final server = serverVersion.trim();
+  final cloud = cloudVersion.trim();
+  final minApp = minAppVersion.trim();
+
+  if (server.isEmpty) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.unknown,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+    );
+  }
+  if (minApp.isNotEmpty && compareWorkSemver(client, minApp) < 0) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.clientOutdatedForServer,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+    );
+  }
+  if (compareWorkSemver(server, client) < 0) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.serverOutdatedForClient,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+    );
+  }
+  if (cloud.isNotEmpty && compareWorkSemver(cloud, server) > 0) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.cloudUpdateAvailable,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+    );
+  }
+  if (compareWorkSemver(server, client) > 0) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.clientOutdatedForServer,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+    );
+  }
+  return WorkVersionAssessment(
+    kind: WorkVersionMismatchKind.upToDate,
+    clientVersion: client,
+    serverVersion: server,
+    cloudVersion: cloud,
+    minAppVersion: minApp,
+  );
 }
 
 /// Real-time progress update during a remote or phone-relayed WorkPack upgrade.
@@ -1851,6 +2293,7 @@ class WorkNodeCapabilities {
     this.supportsOfflineUpload = true,
     this.lowMemoryMode = false,
     this.availablePackVersion,
+    this.packStatus,
     this.workspaces = const [],
   });
 
@@ -1869,29 +2312,702 @@ class WorkNodeCapabilities {
   final bool supportsOfflineUpload;
   final bool lowMemoryMode;
   final String? availablePackVersion;
+  final WorkPackStatus? packStatus;
   final List<WorkWorkspaceInfo> workspaces;
 
-  factory WorkNodeCapabilities.fromJson(Map<String, dynamic> j) => WorkNodeCapabilities(
-    nodeId: asStr(j['node_id'] ?? j['nodeId']),
-    nodeName: asStr(j['node_name'] ?? j['nodeName']),
+  factory WorkNodeCapabilities.fromJson(Map<String, dynamic> j) {
+    final rawPack = asMapOrNull(j['pack_status'] ?? j['packStatus']);
+    return WorkNodeCapabilities(
+      nodeId: asStr(j['node_id'] ?? j['nodeId']),
+      nodeName: asStr(j['node_name'] ?? j['nodeName']),
+      packVersion: asStr(j['pack_version'] ?? j['packVersion']),
+      codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
+      protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
+      securityTier: WorkSecurityTier.fromWire(j['security_tier'] ?? j['securityTier']),
+      vaultMode: asStr(j['vault_mode'] ?? j['vaultMode'], 'machine_sealed'),
+      engines: asList(j['engines'])
+          .map((e) => e is Map ? asStr(e['id'] ?? e['name']) : e.toString())
+          .where((e) => e.isNotEmpty)
+          .toList(),
+      bridgeProtocols: asList(j['bridge_protocols'] ?? j['bridgeProtocols']).map((e) => e.toString()).toList(),
+      supportsMidTurnSteer: asBool(j['supports_mid_turn_steer'] ?? j['supportsMidTurnSteer'], true),
+      supportsWorktree: asBool(j['supports_worktree'] ?? j['supportsWorktree']),
+      supportsPreview: asBool(j['supports_preview'] ?? j['supportsPreview'], true),
+      supportsOfflineUpload: asBool(j['supports_offline_upload'] ?? j['supportsOfflineUpload'], true),
+      lowMemoryMode: asBool(j['low_memory_mode'] ?? j['lowMemoryMode']),
+      availablePackVersion: asStrOrNull(j['available_pack_version'] ?? j['availablePackVersion']),
+      packStatus: rawPack == null ? null : WorkPackStatus.fromJson(rawPack),
+      workspaces: mapList(j['workspaces'], WorkWorkspaceInfo.fromJson),
+    );
+  }
+}
+
+/// One point in the remote node's rolling telemetry ring buffer.
+class WorkMetricsSample {
+  const WorkMetricsSample({this.tsMs = 0, this.cpuPercent = 0, this.memoryPercent = 0, this.diskPercent = 0});
+
+  final int tsMs;
+  final double cpuPercent;
+  final double memoryPercent;
+  final double diskPercent;
+
+  WorkMetricsSample copyWith({int? tsMs, double? cpuPercent, double? memoryPercent, double? diskPercent}) =>
+      WorkMetricsSample(
+        tsMs: tsMs ?? this.tsMs,
+        cpuPercent: cpuPercent ?? this.cpuPercent,
+        memoryPercent: memoryPercent ?? this.memoryPercent,
+        diskPercent: diskPercent ?? this.diskPercent,
+      );
+
+  factory WorkMetricsSample.fromJson(Map<String, dynamic> j) => WorkMetricsSample(
+    tsMs: asInt(j['ts_ms'] ?? j['tsMs']),
+    cpuPercent: asDouble(j['cpu_percent'] ?? j['cpuPercent']),
+    memoryPercent: asDouble(j['memory_percent'] ?? j['memoryPercent']),
+    diskPercent: asDouble(j['disk_percent'] ?? j['diskPercent']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'ts_ms': tsMs,
+    'cpu_percent': cpuPercent,
+    'memory_percent': memoryPercent,
+    'disk_percent': diskPercent,
+  };
+}
+
+/// Host CPU utilization and load average telemetry.
+class WorkCpuMetrics {
+  const WorkCpuMetrics({
+    this.usagePercent = 0,
+    this.cores = 0,
+    this.model = '',
+    this.load1 = 0,
+    this.load5 = 0,
+    this.load15 = 0,
+  });
+
+  final double usagePercent;
+  final int cores;
+  final String model;
+  final double load1;
+  final double load5;
+  final double load15;
+
+  WorkCpuMetrics copyWith({
+    double? usagePercent,
+    int? cores,
+    String? model,
+    double? load1,
+    double? load5,
+    double? load15,
+  }) => WorkCpuMetrics(
+    usagePercent: usagePercent ?? this.usagePercent,
+    cores: cores ?? this.cores,
+    model: model ?? this.model,
+    load1: load1 ?? this.load1,
+    load5: load5 ?? this.load5,
+    load15: load15 ?? this.load15,
+  );
+
+  factory WorkCpuMetrics.fromJson(Map<String, dynamic> j) => WorkCpuMetrics(
+    usagePercent: asDouble(j['usage_percent'] ?? j['usagePercent']),
+    cores: asInt(j['cores']),
+    model: asStr(j['model']),
+    load1: asDouble(j['load_1'] ?? j['load1']),
+    load5: asDouble(j['load_5'] ?? j['load5']),
+    load15: asDouble(j['load_15'] ?? j['load15']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'usage_percent': usagePercent,
+    'cores': cores,
+    'model': model,
+    'load_1': load1,
+    'load_5': load5,
+    'load_15': load15,
+  };
+}
+
+/// Host RAM and swap telemetry.
+class WorkMemoryMetrics {
+  const WorkMemoryMetrics({
+    this.totalBytes = 0,
+    this.usedBytes = 0,
+    this.availableBytes = 0,
+    this.freeBytes = 0,
+    this.usedPercent = 0,
+    this.swapTotalBytes = 0,
+    this.swapUsedBytes = 0,
+  });
+
+  final int totalBytes;
+  final int usedBytes;
+  final int availableBytes;
+  final int freeBytes;
+  final double usedPercent;
+  final int swapTotalBytes;
+  final int swapUsedBytes;
+
+  WorkMemoryMetrics copyWith({
+    int? totalBytes,
+    int? usedBytes,
+    int? availableBytes,
+    int? freeBytes,
+    double? usedPercent,
+    int? swapTotalBytes,
+    int? swapUsedBytes,
+  }) => WorkMemoryMetrics(
+    totalBytes: totalBytes ?? this.totalBytes,
+    usedBytes: usedBytes ?? this.usedBytes,
+    availableBytes: availableBytes ?? this.availableBytes,
+    freeBytes: freeBytes ?? this.freeBytes,
+    usedPercent: usedPercent ?? this.usedPercent,
+    swapTotalBytes: swapTotalBytes ?? this.swapTotalBytes,
+    swapUsedBytes: swapUsedBytes ?? this.swapUsedBytes,
+  );
+
+  factory WorkMemoryMetrics.fromJson(Map<String, dynamic> j) => WorkMemoryMetrics(
+    totalBytes: asInt(j['total_bytes'] ?? j['totalBytes']),
+    usedBytes: asInt(j['used_bytes'] ?? j['usedBytes']),
+    availableBytes: asInt(j['available_bytes'] ?? j['availableBytes']),
+    freeBytes: asInt(j['free_bytes'] ?? j['freeBytes']),
+    usedPercent: asDouble(j['used_percent'] ?? j['usedPercent']),
+    swapTotalBytes: asInt(j['swap_total_bytes'] ?? j['swapTotalBytes']),
+    swapUsedBytes: asInt(j['swap_used_bytes'] ?? j['swapUsedBytes']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'total_bytes': totalBytes,
+    'used_bytes': usedBytes,
+    'available_bytes': availableBytes,
+    'free_bytes': freeBytes,
+    'used_percent': usedPercent,
+    'swap_total_bytes': swapTotalBytes,
+    'swap_used_bytes': swapUsedBytes,
+  };
+}
+
+/// Filesystem capacity metrics for the daemon data directory.
+class WorkDiskMetrics {
+  const WorkDiskMetrics({
+    this.mountPath = '',
+    this.dataDir = '',
+    this.totalBytes = 0,
+    this.usedBytes = 0,
+    this.freeBytes = 0,
+    this.usedPercent = 0,
+    this.dataDirBytes = 0,
+  });
+
+  final String mountPath;
+  final String dataDir;
+  final int totalBytes;
+  final int usedBytes;
+  final int freeBytes;
+  final double usedPercent;
+  final int dataDirBytes;
+
+  WorkDiskMetrics copyWith({
+    String? mountPath,
+    String? dataDir,
+    int? totalBytes,
+    int? usedBytes,
+    int? freeBytes,
+    double? usedPercent,
+    int? dataDirBytes,
+  }) => WorkDiskMetrics(
+    mountPath: mountPath ?? this.mountPath,
+    dataDir: dataDir ?? this.dataDir,
+    totalBytes: totalBytes ?? this.totalBytes,
+    usedBytes: usedBytes ?? this.usedBytes,
+    freeBytes: freeBytes ?? this.freeBytes,
+    usedPercent: usedPercent ?? this.usedPercent,
+    dataDirBytes: dataDirBytes ?? this.dataDirBytes,
+  );
+
+  factory WorkDiskMetrics.fromJson(Map<String, dynamic> j) => WorkDiskMetrics(
+    mountPath: asStr(j['mount_path'] ?? j['mountPath']),
+    dataDir: asStr(j['data_dir'] ?? j['dataDir']),
+    totalBytes: asInt(j['total_bytes'] ?? j['totalBytes']),
+    usedBytes: asInt(j['used_bytes'] ?? j['usedBytes']),
+    freeBytes: asInt(j['free_bytes'] ?? j['freeBytes']),
+    usedPercent: asDouble(j['used_percent'] ?? j['usedPercent']),
+    dataDirBytes: asInt(j['data_dir_bytes'] ?? j['dataDirBytes']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'mount_path': mountPath,
+    'data_dir': dataDir,
+    'total_bytes': totalBytes,
+    'used_bytes': usedBytes,
+    'free_bytes': freeBytes,
+    'used_percent': usedPercent,
+    'data_dir_bytes': dataDirBytes,
+  };
+}
+
+/// Full telemetry snapshot returned by `GET /api/v1/node/metrics`.
+class WorkNodeMetrics {
+  const WorkNodeMetrics({
+    this.tsMs = 0,
+    this.hostname = '',
+    this.os = '',
+    this.arch = '',
+    this.kernel = '',
+    this.uptimeSec = 0,
+    this.goVersion = '',
+    this.packVersion = '',
+    this.codexVersion = '',
+    this.activeSessions = 0,
+    this.runningTurns = 0,
+    this.processRssBytes = 0,
+    this.goroutines = 0,
+    this.cpu = const WorkCpuMetrics(),
+    this.memory = const WorkMemoryMetrics(),
+    this.disk = const WorkDiskMetrics(),
+    this.history = const [],
+  });
+
+  final int tsMs;
+  final String hostname;
+  final String os;
+  final String arch;
+  final String kernel;
+  final int uptimeSec;
+  final String goVersion;
+  final String packVersion;
+  final String codexVersion;
+  final int activeSessions;
+  final int runningTurns;
+  final int processRssBytes;
+  final int goroutines;
+  final WorkCpuMetrics cpu;
+  final WorkMemoryMetrics memory;
+  final WorkDiskMetrics disk;
+  final List<WorkMetricsSample> history;
+
+  WorkNodeMetrics copyWith({
+    int? tsMs,
+    String? hostname,
+    String? os,
+    String? arch,
+    String? kernel,
+    int? uptimeSec,
+    String? goVersion,
+    String? packVersion,
+    String? codexVersion,
+    int? activeSessions,
+    int? runningTurns,
+    int? processRssBytes,
+    int? goroutines,
+    WorkCpuMetrics? cpu,
+    WorkMemoryMetrics? memory,
+    WorkDiskMetrics? disk,
+    List<WorkMetricsSample>? history,
+  }) => WorkNodeMetrics(
+    tsMs: tsMs ?? this.tsMs,
+    hostname: hostname ?? this.hostname,
+    os: os ?? this.os,
+    arch: arch ?? this.arch,
+    kernel: kernel ?? this.kernel,
+    uptimeSec: uptimeSec ?? this.uptimeSec,
+    goVersion: goVersion ?? this.goVersion,
+    packVersion: packVersion ?? this.packVersion,
+    codexVersion: codexVersion ?? this.codexVersion,
+    activeSessions: activeSessions ?? this.activeSessions,
+    runningTurns: runningTurns ?? this.runningTurns,
+    processRssBytes: processRssBytes ?? this.processRssBytes,
+    goroutines: goroutines ?? this.goroutines,
+    cpu: cpu ?? this.cpu,
+    memory: memory ?? this.memory,
+    disk: disk ?? this.disk,
+    history: history ?? this.history,
+  );
+
+  factory WorkNodeMetrics.fromJson(Map<String, dynamic> j) => WorkNodeMetrics(
+    tsMs: asInt(j['ts_ms'] ?? j['tsMs']),
+    hostname: asStr(j['hostname']),
+    os: asStr(j['os']),
+    arch: asStr(j['arch']),
+    kernel: asStr(j['kernel']),
+    uptimeSec: asInt(j['uptime_sec'] ?? j['uptimeSec']),
+    goVersion: asStr(j['go_version'] ?? j['goVersion']),
     packVersion: asStr(j['pack_version'] ?? j['packVersion']),
     codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
-    protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
-    securityTier: WorkSecurityTier.fromWire(j['security_tier'] ?? j['securityTier']),
-    vaultMode: asStr(j['vault_mode'] ?? j['vaultMode'], 'machine_sealed'),
-    engines: asList(j['engines'])
-        .map((e) => e is Map ? asStr(e['id'] ?? e['name']) : e.toString())
-        .where((e) => e.isNotEmpty)
-        .toList(),
-    bridgeProtocols: asList(j['bridge_protocols'] ?? j['bridgeProtocols']).map((e) => e.toString()).toList(),
-    supportsMidTurnSteer: asBool(j['supports_mid_turn_steer'] ?? j['supportsMidTurnSteer'], true),
-    supportsWorktree: asBool(j['supports_worktree'] ?? j['supportsWorktree']),
-    supportsPreview: asBool(j['supports_preview'] ?? j['supportsPreview'], true),
-    supportsOfflineUpload: asBool(j['supports_offline_upload'] ?? j['supportsOfflineUpload'], true),
-    lowMemoryMode: asBool(j['low_memory_mode'] ?? j['lowMemoryMode']),
-    availablePackVersion: asStrOrNull(j['available_pack_version'] ?? j['availablePackVersion']),
-    workspaces: mapList(j['workspaces'], WorkWorkspaceInfo.fromJson),
+    activeSessions: asInt(j['active_sessions'] ?? j['activeSessions']),
+    runningTurns: asInt(j['running_turns'] ?? j['runningTurns']),
+    processRssBytes: asInt(j['process_rss_bytes'] ?? j['processRssBytes']),
+    goroutines: asInt(j['goroutines']),
+    cpu: WorkCpuMetrics.fromJson(asMap(j['cpu'])),
+    memory: WorkMemoryMetrics.fromJson(asMap(j['memory'])),
+    disk: WorkDiskMetrics.fromJson(asMap(j['disk'])),
+    history: mapList(j['history'], WorkMetricsSample.fromJson),
   );
+
+  Map<String, dynamic> toJson() => {
+    'ts_ms': tsMs,
+    'hostname': hostname,
+    'os': os,
+    'arch': arch,
+    'kernel': kernel,
+    'uptime_sec': uptimeSec,
+    'go_version': goVersion,
+    'pack_version': packVersion,
+    'codex_version': codexVersion,
+    'active_sessions': activeSessions,
+    'running_turns': runningTurns,
+    'process_rss_bytes': processRssBytes,
+    'goroutines': goroutines,
+    'cpu': cpu.toJson(),
+    'memory': memory.toJson(),
+    'disk': disk.toJson(),
+    'history': history.map((s) => s.toJson()).toList(),
+  };
+}
+
+/// Disk usage and cache directory summary for one registered remote workspace.
+class WorkWorkspaceStorageInfo {
+  const WorkWorkspaceStorageInfo({
+    required this.id,
+    this.name = '',
+    this.path = '',
+    this.exists = false,
+    this.sizeBytes = 0,
+    this.fileCount = 0,
+    this.cacheBytes = 0,
+    this.cacheDirs = const [],
+    this.isGitRepo = false,
+    this.sessionCount = 0,
+    this.lastModifiedMs = 0,
+  });
+
+  final String id;
+  final String name;
+  final String path;
+  final bool exists;
+  final int sizeBytes;
+  final int fileCount;
+  final int cacheBytes;
+  final List<String> cacheDirs;
+  final bool isGitRepo;
+  final int sessionCount;
+  final int lastModifiedMs;
+
+  WorkWorkspaceStorageInfo copyWith({
+    String? name,
+    String? path,
+    bool? exists,
+    int? sizeBytes,
+    int? fileCount,
+    int? cacheBytes,
+    List<String>? cacheDirs,
+    bool? isGitRepo,
+    int? sessionCount,
+    int? lastModifiedMs,
+  }) => WorkWorkspaceStorageInfo(
+    id: id,
+    name: name ?? this.name,
+    path: path ?? this.path,
+    exists: exists ?? this.exists,
+    sizeBytes: sizeBytes ?? this.sizeBytes,
+    fileCount: fileCount ?? this.fileCount,
+    cacheBytes: cacheBytes ?? this.cacheBytes,
+    cacheDirs: cacheDirs ?? this.cacheDirs,
+    isGitRepo: isGitRepo ?? this.isGitRepo,
+    sessionCount: sessionCount ?? this.sessionCount,
+    lastModifiedMs: lastModifiedMs ?? this.lastModifiedMs,
+  );
+
+  factory WorkWorkspaceStorageInfo.fromJson(Map<String, dynamic> j) => WorkWorkspaceStorageInfo(
+    id: asStr(j['id']),
+    name: asStr(j['name']),
+    path: asStr(j['path']),
+    exists: asBool(j['exists']),
+    sizeBytes: asInt(j['size_bytes'] ?? j['sizeBytes']),
+    fileCount: asInt(j['file_count'] ?? j['fileCount']),
+    cacheBytes: asInt(j['cache_bytes'] ?? j['cacheBytes']),
+    cacheDirs: asList(j['cache_dirs'] ?? j['cacheDirs']).map((e) => e.toString()).toList(),
+    isGitRepo: asBool(j['is_git_repo'] ?? j['isGitRepo']),
+    sessionCount: asInt(j['session_count'] ?? j['sessionCount']),
+    lastModifiedMs: asInt(j['last_modified_ms'] ?? j['lastModifiedMs']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'path': path,
+    'exists': exists,
+    'size_bytes': sizeBytes,
+    'file_count': fileCount,
+    'cache_bytes': cacheBytes,
+    'cache_dirs': cacheDirs,
+    'is_git_repo': isGitRepo,
+    'session_count': sessionCount,
+    'last_modified_ms': lastModifiedMs,
+  };
+}
+
+/// Entry inside the remote node's scratch cache directory.
+class WorkScratchFile {
+  const WorkScratchFile({
+    this.name = '',
+    this.relPath = '',
+    this.sizeBytes = 0,
+    this.isDir = false,
+    this.modifiedMs = 0,
+  });
+
+  final String name;
+  final String relPath;
+  final int sizeBytes;
+  final bool isDir;
+  final int modifiedMs;
+
+  WorkScratchFile copyWith({String? name, String? relPath, int? sizeBytes, bool? isDir, int? modifiedMs}) =>
+      WorkScratchFile(
+        name: name ?? this.name,
+        relPath: relPath ?? this.relPath,
+        sizeBytes: sizeBytes ?? this.sizeBytes,
+        isDir: isDir ?? this.isDir,
+        modifiedMs: modifiedMs ?? this.modifiedMs,
+      );
+
+  factory WorkScratchFile.fromJson(Map<String, dynamic> j) => WorkScratchFile(
+    name: asStr(j['name']),
+    relPath: asStr(j['rel_path'] ?? j['relPath']),
+    sizeBytes: asInt(j['size_bytes'] ?? j['sizeBytes']),
+    isDir: asBool(j['is_dir'] ?? j['isDir']),
+    modifiedMs: asInt(j['modified_ms'] ?? j['modifiedMs']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'name': name,
+    'rel_path': relPath,
+    'size_bytes': sizeBytes,
+    'is_dir': isDir,
+    'modified_ms': modifiedMs,
+  };
+}
+
+/// Per-session SQLite storage statistics returned by the remote node.
+class WorkRemoteSessionStorageInfo {
+  const WorkRemoteSessionStorageInfo({
+    required this.sessionId,
+    this.title = '',
+    this.workspaceId = '',
+    this.workspaceName = '',
+    this.state = 'idle',
+    this.archived = false,
+    this.eventCount = 0,
+    this.approxBytes = 0,
+    this.updatedAtMs = 0,
+  });
+
+  final String sessionId;
+  final String title;
+  final String workspaceId;
+  final String workspaceName;
+  final String state;
+  final bool archived;
+  final int eventCount;
+  final int approxBytes;
+  final int updatedAtMs;
+
+  WorkRemoteSessionStorageInfo copyWith({
+    String? title,
+    String? workspaceId,
+    String? workspaceName,
+    String? state,
+    bool? archived,
+    int? eventCount,
+    int? approxBytes,
+    int? updatedAtMs,
+  }) => WorkRemoteSessionStorageInfo(
+    sessionId: sessionId,
+    title: title ?? this.title,
+    workspaceId: workspaceId ?? this.workspaceId,
+    workspaceName: workspaceName ?? this.workspaceName,
+    state: state ?? this.state,
+    archived: archived ?? this.archived,
+    eventCount: eventCount ?? this.eventCount,
+    approxBytes: approxBytes ?? this.approxBytes,
+    updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+  );
+
+  factory WorkRemoteSessionStorageInfo.fromJson(Map<String, dynamic> j) => WorkRemoteSessionStorageInfo(
+    sessionId: asStr(j['session_id'] ?? j['sessionId']),
+    title: asStr(j['title']),
+    workspaceId: asStr(j['workspace_id'] ?? j['workspaceId']),
+    workspaceName: asStr(j['workspace_name'] ?? j['workspaceName']),
+    state: asStr(j['state'], 'idle'),
+    archived: asBool(j['archived']),
+    eventCount: asInt(j['event_count'] ?? j['eventCount']),
+    approxBytes: asInt(j['approx_bytes'] ?? j['approxBytes']),
+    updatedAtMs: asInt(j['updated_at_ms'] ?? j['updatedAtMs']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'session_id': sessionId,
+    'title': title,
+    'workspace_id': workspaceId,
+    'workspace_name': workspaceName,
+    'state': state,
+    'archived': archived,
+    'event_count': eventCount,
+    'approx_bytes': approxBytes,
+    'updated_at_ms': updatedAtMs,
+  };
+}
+
+/// Complete remote storage breakdown returned by `GET /api/v1/storage/overview`.
+class WorkStorageOverview {
+  const WorkStorageOverview({
+    this.dataDirBytes = 0,
+    this.dbBytes = 0,
+    this.blobsBytes = 0,
+    this.blobsCount = 0,
+    this.runtimesBytes = 0,
+    this.releasesBytes = 0,
+    this.stagingBytes = 0,
+    this.scratchDir = '',
+    this.scratchBytes = 0,
+    this.scratchFileCount = 0,
+    this.workspacesTotalBytes = 0,
+    this.diskTotalBytes = 0,
+    this.diskFreeBytes = 0,
+    this.workspaces = const [],
+    this.scratchFiles = const [],
+    this.sessions = const [],
+  });
+
+  final int dataDirBytes;
+  final int dbBytes;
+  final int blobsBytes;
+  final int blobsCount;
+  final int runtimesBytes;
+  final int releasesBytes;
+  final int stagingBytes;
+  final String scratchDir;
+  final int scratchBytes;
+  final int scratchFileCount;
+  final int workspacesTotalBytes;
+  final int diskTotalBytes;
+  final int diskFreeBytes;
+  final List<WorkWorkspaceStorageInfo> workspaces;
+  final List<WorkScratchFile> scratchFiles;
+  final List<WorkRemoteSessionStorageInfo> sessions;
+
+  WorkStorageOverview copyWith({
+    int? dataDirBytes,
+    int? dbBytes,
+    int? blobsBytes,
+    int? blobsCount,
+    int? runtimesBytes,
+    int? releasesBytes,
+    int? stagingBytes,
+    String? scratchDir,
+    int? scratchBytes,
+    int? scratchFileCount,
+    int? workspacesTotalBytes,
+    int? diskTotalBytes,
+    int? diskFreeBytes,
+    List<WorkWorkspaceStorageInfo>? workspaces,
+    List<WorkScratchFile>? scratchFiles,
+    List<WorkRemoteSessionStorageInfo>? sessions,
+  }) => WorkStorageOverview(
+    dataDirBytes: dataDirBytes ?? this.dataDirBytes,
+    dbBytes: dbBytes ?? this.dbBytes,
+    blobsBytes: blobsBytes ?? this.blobsBytes,
+    blobsCount: blobsCount ?? this.blobsCount,
+    runtimesBytes: runtimesBytes ?? this.runtimesBytes,
+    releasesBytes: releasesBytes ?? this.releasesBytes,
+    stagingBytes: stagingBytes ?? this.stagingBytes,
+    scratchDir: scratchDir ?? this.scratchDir,
+    scratchBytes: scratchBytes ?? this.scratchBytes,
+    scratchFileCount: scratchFileCount ?? this.scratchFileCount,
+    workspacesTotalBytes: workspacesTotalBytes ?? this.workspacesTotalBytes,
+    diskTotalBytes: diskTotalBytes ?? this.diskTotalBytes,
+    diskFreeBytes: diskFreeBytes ?? this.diskFreeBytes,
+    workspaces: workspaces ?? this.workspaces,
+    scratchFiles: scratchFiles ?? this.scratchFiles,
+    sessions: sessions ?? this.sessions,
+  );
+
+  factory WorkStorageOverview.fromJson(Map<String, dynamic> j) => WorkStorageOverview(
+    dataDirBytes: asInt(j['data_dir_bytes'] ?? j['dataDirBytes']),
+    dbBytes: asInt(j['db_bytes'] ?? j['dbBytes']),
+    blobsBytes: asInt(j['blobs_bytes'] ?? j['blobsBytes']),
+    blobsCount: asInt(j['blobs_count'] ?? j['blobsCount']),
+    runtimesBytes: asInt(j['runtimes_bytes'] ?? j['runtimesBytes']),
+    releasesBytes: asInt(j['releases_bytes'] ?? j['releasesBytes']),
+    stagingBytes: asInt(j['staging_bytes'] ?? j['stagingBytes']),
+    scratchDir: asStr(j['scratch_dir'] ?? j['scratchDir']),
+    scratchBytes: asInt(j['scratch_bytes'] ?? j['scratchBytes']),
+    scratchFileCount: asInt(j['scratch_file_count'] ?? j['scratchFileCount']),
+    workspacesTotalBytes: asInt(j['workspaces_total_bytes'] ?? j['workspacesTotalBytes']),
+    diskTotalBytes: asInt(j['disk_total_bytes'] ?? j['diskTotalBytes']),
+    diskFreeBytes: asInt(j['disk_free_bytes'] ?? j['diskFreeBytes']),
+    workspaces: mapList(j['workspaces'], WorkWorkspaceStorageInfo.fromJson),
+    scratchFiles: mapList(j['scratch_files'] ?? j['scratchFiles'], WorkScratchFile.fromJson),
+    sessions: mapList(j['sessions'], WorkRemoteSessionStorageInfo.fromJson),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'data_dir_bytes': dataDirBytes,
+    'db_bytes': dbBytes,
+    'blobs_bytes': blobsBytes,
+    'blobs_count': blobsCount,
+    'runtimes_bytes': runtimesBytes,
+    'releases_bytes': releasesBytes,
+    'staging_bytes': stagingBytes,
+    'scratch_dir': scratchDir,
+    'scratch_bytes': scratchBytes,
+    'scratch_file_count': scratchFileCount,
+    'workspaces_total_bytes': workspacesTotalBytes,
+    'disk_total_bytes': diskTotalBytes,
+    'disk_free_bytes': diskFreeBytes,
+    'workspaces': workspaces.map((w) => w.toJson()).toList(),
+    'scratch_files': scratchFiles.map((f) => f.toJson()).toList(),
+    'sessions': sessions.map((s) => s.toJson()).toList(),
+  };
+}
+
+/// Result returned after cleaning workspace cache directories.
+class WorkCleanResult {
+  const WorkCleanResult({this.freedBytes = 0, this.removedPaths = const []});
+
+  final int freedBytes;
+  final List<String> removedPaths;
+
+  factory WorkCleanResult.fromJson(Map<String, dynamic> j) => WorkCleanResult(
+    freedBytes: asInt(j['freed_bytes'] ?? j['freedBytes']),
+    removedPaths: asList(j['removed_paths'] ?? j['removedPaths']).map((e) => e.toString()).toList(),
+  );
+
+  Map<String, dynamic> toJson() => {'freed_bytes': freedBytes, 'removed_paths': removedPaths};
+}
+
+/// Result returned after pruning remote daemon storage.
+class WorkPruneResult {
+  const WorkPruneResult({this.freedBytes = 0, this.purgedSessions = 0, this.removedBlobs = 0, this.vacuumed = false});
+
+  final int freedBytes;
+  final int purgedSessions;
+  final int removedBlobs;
+  final bool vacuumed;
+
+  factory WorkPruneResult.fromJson(Map<String, dynamic> j) => WorkPruneResult(
+    freedBytes: asInt(j['freed_bytes'] ?? j['freedBytes']),
+    purgedSessions: asInt(j['purged_sessions'] ?? j['purgedSessions']),
+    removedBlobs: asInt(j['removed_blobs'] ?? j['removedBlobs']),
+    vacuumed: asBool(j['vacuumed']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'freed_bytes': freedBytes,
+    'purged_sessions': purgedSessions,
+    'removed_blobs': removedBlobs,
+    'vacuumed': vacuumed,
+  };
 }
 
 /// Sub-agent or primary agent execution record tracked per session.

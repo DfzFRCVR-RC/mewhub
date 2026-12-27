@@ -225,7 +225,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.1.0",
+			"version": "2.2.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -397,6 +397,71 @@ func (w *codexAppServerWorker) ForkThread(ctx context.Context, threadID string) 
 	return newID, nil
 }
 
+// CompactThread invokes Codex app-server's native thread/compact JSON-RPC method.
+func (w *codexAppServerWorker) CompactThread(ctx context.Context) error {
+	if err := w.ensureStarted(ctx); err != nil {
+		return err
+	}
+	w.touch()
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		return errors.New("no active thread to compact")
+	}
+	_, err := w.callWithRetry(ctx, "thread/compact", map[string]any{
+		"threadId": tid,
+	})
+	return err
+}
+
+// StartReview invokes Codex app-server's native review/start JSON-RPC method in inline delivery mode.
+func (w *codexAppServerWorker) StartReview(ctx context.Context, instructions, baseBranch string) (string, error) {
+	if err := w.ensureStarted(ctx); err != nil {
+		return "", err
+	}
+	w.touch()
+	w.procMu.Lock()
+	tid := w.threadID
+	w.procMu.Unlock()
+	if tid == "" {
+		var err error
+		tid, err = w.StartThread(ctx)
+		if err != nil {
+			return "", err
+		}
+	}
+	target := map[string]any{"type": "uncommittedChanges"}
+	if br := strings.TrimSpace(baseBranch); br != "" {
+		target = map[string]any{"type": "baseBranch", "branch": br}
+	} else if inst := strings.TrimSpace(instructions); inst != "" {
+		target = map[string]any{"type": "custom", "instructions": inst}
+	}
+	params := map[string]any{
+		"threadId": tid,
+		"delivery": "inline",
+		"target":   target,
+	}
+	if inst := strings.TrimSpace(instructions); inst != "" {
+		params["instructions"] = inst
+	}
+	raw, err := w.callWithRetry(ctx, "review/start", params)
+	if err != nil {
+		return "", err
+	}
+	turnID := extractIDField(raw, "turn", "turnId", "id")
+	if turnID == "" {
+		turnID = extractIDField(raw, "review", "reviewId", "id")
+	}
+	if turnID == "" {
+		turnID = "trn_" + uuid.NewString()
+	}
+	w.procMu.Lock()
+	w.activeTurnID = turnID
+	w.procMu.Unlock()
+	return turnID, nil
+}
+
 func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (string, error) {
 	if err := w.ensureStarted(ctx); err != nil {
 		return "", err
@@ -434,12 +499,12 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	if req.ModelID != "" {
 		params["model"] = req.ModelID
 	}
-	effRaw := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
-	if effRaw == "" {
-		effRaw = strings.ToLower(strings.TrimSpace(w.cfg.ReasoningEffort))
+	effRaw := req.ReasoningEffort
+	if strings.TrimSpace(effRaw) == "" {
+		effRaw = w.cfg.ReasoningEffort
 	}
-	if effRaw != "" && effRaw != "none" {
-		params["effort"] = effRaw
+	if eff := MapCodexReasoningEffort(effRaw); eff != "" {
+		params["effort"] = eff
 	}
 
 	meta := &pendingTurnMeta{

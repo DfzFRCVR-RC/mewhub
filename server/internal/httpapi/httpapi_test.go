@@ -779,13 +779,13 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		return r
 	}
 
-	// 1. Capabilities reports default PackVersion 2.1.0 & new features.
+	// 1. Capabilities reports default PackVersion 2.2.0 & new features.
 	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.1.0" {
-		t.Fatalf("expected pack_version 2.1.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.2.0" {
+		t.Fatalf("expected pack_version 2.2.0, got %v", caps["pack_version"])
 	}
 
 	// 2. _none scratch workspace works automatically when no workspaces exist.
@@ -965,6 +965,196 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		t.Fatalf("delete workspace status %d", delWsResp.StatusCode)
 	}
 	_ = delWsResp.Body.Close()
+}
+
+func TestV22ReasoningEffortSyncAndSkillsHardening(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.ResolvePathsWithEnv(tmp, "linux", 1000)
+	// Intentionally skip creating paths.SkillsDir to verify fresh-node 200 {"skills":[]}.
+	if err := os.MkdirAll(filepath.Dir(paths.DBFile), 0o755); err != nil {
+		t.Fatalf("mkdir db dir: %v", err)
+	}
+	if err := os.RemoveAll(paths.SkillsDir); err != nil {
+		t.Fatalf("remove skills dir: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "v22-node"
+	cfg.Workspaces = []config.WorkspaceConfig{}
+	_ = config.EnsureNodeKeys(cfg)
+	secret, _ := auth.GenerateAccessSecret()
+	cfg.AccessSecretHash, _ = auth.HashAccessSecret(secret)
+	_ = config.Save(paths.ConfigFile, cfg)
+
+	store, err := protocol.OpenStore(protocol.StoreOptions{DBPath: paths.DBFile, NodeID: cfg.NodeID})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+	defer hub.Close()
+
+	recAdapter := &recordingAdapter{}
+	reg := engine.NewRegistry()
+	reg.Register(recAdapter)
+	reg.Register(&engine.MockAdapter{})
+
+	var apiSrv *Server
+	authMgr, err := auth.NewManager(auth.ManagerOptions{
+		Config:       cfg,
+		ConfigPath:   paths.ConfigFile,
+		DB:           store.DB(),
+		CertPin:      "sha256/TEST",
+		CertPinShort: "TEST-PIN",
+		Capabilities: func() map[string]any { return apiSrv.CapabilitiesPayload() },
+	})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	apiSrv = NewServer(Options{
+		Config:     cfg,
+		ConfigPath: paths.ConfigFile,
+		Paths:      paths,
+		Auth:       authMgr,
+		Store:      store,
+		Hub:        hub,
+		Engines:    reg,
+	})
+	defer apiSrv.Shutdown(context.Background())
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	devEdPub, devEdPriv, _ := ed25519.GenerateKey(rand.Reader)
+	devXPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	devID := "dev_v220"
+	connBody, _ := json.Marshal(auth.ConnectRequest{
+		AccessSecret: secret,
+		DeviceID:     devID,
+		Name:         "Desktop",
+		Platform:     "macos",
+		Ed25519Pub:   base64.RawURLEncoding.EncodeToString(devEdPub),
+		X25519Pub:    base64.RawURLEncoding.EncodeToString(devXPriv.PublicKey().Bytes()),
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/auth/connect", "application/json", bytes.NewReader(connBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("connect failed: %v %v", resp, err)
+	}
+	var connResp auth.ConnectResponse
+	_ = json.NewDecoder(resp.Body).Decode(&connResp)
+	_ = resp.Body.Close()
+
+	doAuthed := func(method, target string, body []byte) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+target, bytes.NewReader(body))
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		dpop, _ := auth.SignDPoPHeader(devID, devEdPriv, method, req.URL.Path, time.Now().Unix(), "")
+		req.Header.Set("Authorization", "Bearer "+connResp.AccessToken)
+		req.Header.Set(auth.DPoPHeaderName, dpop)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, target, err)
+		}
+		return r
+	}
+
+	// 1. Skills 404 hardening: fresh node with no SkillsDir handles /skills, /skills/, _none, and .
+	for _, path := range []string{
+		"/api/v1/skills",
+		"/api/v1/skills/",
+		"/api/v1/skills?workspace_id=_none",
+		"/api/v1/skills?workspace_id=.",
+	} {
+		skResp := doAuthed(http.MethodGet, path, nil)
+		if skResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, skResp.StatusCode)
+		}
+		var out struct {
+			Skills []SkillItem `json:"skills"`
+		}
+		if err := json.NewDecoder(skResp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		_ = skResp.Body.Close()
+		if out.Skills == nil {
+			t.Fatalf("GET %s returned nil skills slice, want []", path)
+		}
+	}
+
+	// 2. session.create default reasoning_effort is "high" and execution_tier is "standard".
+	createDef := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"_none","engine_id":"rec"}`))
+	if createDef.StatusCode != http.StatusCreated {
+		t.Fatalf("create default session status %d", createDef.StatusCode)
+	}
+	var defSess protocol.Session
+	_ = json.NewDecoder(createDef.Body).Decode(&defSess)
+	_ = createDef.Body.Close()
+	if defSess.ReasoningEffort != "high" || defSess.ExecutionTier != "standard" {
+		t.Fatalf("default session effort/tier = %q/%q, want high/standard", defSess.ReasoningEffort, defSess.ExecutionTier)
+	}
+
+	// 3. session.create with reasoning_effort="ultra" promotes execution_tier="ultra".
+	createUltra := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"_none","engine_id":"rec","reasoning_effort":"ultra"}`))
+	if createUltra.StatusCode != http.StatusCreated {
+		t.Fatalf("create ultra session status %d", createUltra.StatusCode)
+	}
+	var ultraSess protocol.Session
+	_ = json.NewDecoder(createUltra.Body).Decode(&ultraSess)
+	_ = createUltra.Body.Close()
+	if ultraSess.ReasoningEffort != "ultra" || ultraSess.ExecutionTier != "ultra" {
+		t.Fatalf("ultra session effort/tier = %q/%q, want ultra/ultra", ultraSess.ReasoningEffort, ultraSess.ExecutionTier)
+	}
+
+	// 4. session.update switching back to "high" syncs execution_tier="standard"; "moddle" -> "medium".
+	patchHigh := doAuthed(http.MethodPatch, "/api/v1/sessions/"+ultraSess.SessionID, []byte(`{"reasoning_effort":"high"}`))
+	if patchHigh.StatusCode != http.StatusOK {
+		t.Fatalf("patch high status %d", patchHigh.StatusCode)
+	}
+	var highSess protocol.Session
+	_ = json.NewDecoder(patchHigh.Body).Decode(&highSess)
+	_ = patchHigh.Body.Close()
+	if highSess.ReasoningEffort != "high" || highSess.ExecutionTier != "standard" {
+		t.Fatalf("patch high effort/tier = %q/%q, want high/standard", highSess.ReasoningEffort, highSess.ExecutionTier)
+	}
+
+	patchModdle := doAuthed(http.MethodPatch, "/api/v1/sessions/"+ultraSess.SessionID, []byte(`{"reasoning_effort":"moddle"}`))
+	if patchModdle.StatusCode != http.StatusOK {
+		t.Fatalf("patch moddle status %d", patchModdle.StatusCode)
+	}
+	var moddleSess protocol.Session
+	_ = json.NewDecoder(patchModdle.Body).Decode(&moddleSess)
+	_ = patchModdle.Body.Close()
+	if moddleSess.ReasoningEffort != "medium" || moddleSess.ExecutionTier != "standard" {
+		t.Fatalf("patch moddle effort/tier = %q/%q, want medium/standard", moddleSess.ReasoningEffort, moddleSess.ExecutionTier)
+	}
+
+	patchUltra := doAuthed(http.MethodPatch, "/api/v1/sessions/"+ultraSess.SessionID, []byte(`{"reasoning_effort":"ultra"}`))
+	if patchUltra.StatusCode != http.StatusOK {
+		t.Fatalf("patch ultra status %d", patchUltra.StatusCode)
+	}
+	var reUltraSess protocol.Session
+	_ = json.NewDecoder(patchUltra.Body).Decode(&reUltraSess)
+	_ = patchUltra.Body.Close()
+	if reUltraSess.ReasoningEffort != "ultra" || reUltraSess.ExecutionTier != "ultra" {
+		t.Fatalf("patch ultra effort/tier = %q/%q, want ultra/ultra", reUltraSess.ReasoningEffort, reUltraSess.ExecutionTier)
+	}
+
+	// 5. turn.start switching between high and ultra restarts worker with updated execution_tier!
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn high"}`)).Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn ultra","reasoning_effort":"ultra"}`)).Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn back high","reasoning_effort":"high"}`)).Body.Close()
+	if len(recAdapter.workers) != 3 {
+		t.Fatalf("expected 3 worker launches across high -> ultra -> high, got %d", len(recAdapter.workers))
+	}
+	afterTurns, err := store.GetSession(defSess.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if afterTurns.ReasoningEffort != "high" || afterTurns.ExecutionTier != "standard" {
+		t.Fatalf("after switching back to high got effort/tier = %q/%q, want high/standard", afterTurns.ReasoningEffort, afterTurns.ExecutionTier)
+	}
 }
 
 func jsonNumber(n int64) string {

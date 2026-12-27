@@ -434,50 +434,53 @@ class _ChatDrawerState extends State<ChatDrawer> {
                     : BorderSide.none,
               ),
               clipBehavior: Clip.antiAlias,
-              child: ListTile(
-                dense: true,
-                visualDensity: const VisualDensity(vertical: -2),
-                minVerticalPadding: 2,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-                title: Row(
-                  children: [
-                    if (selected) ...[
-                      Container(
-                        width: 6,
-                        height: 6,
-                        margin: const EdgeInsets.only(right: 8),
-                        decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
-                      ),
-                    ],
-                    Expanded(
-                      child: Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: (selected || highlighted) ? FontWeight.w700 : FontWeight.w500,
-                          fontSize: 13.8,
-                          color: highlighted ? scheme.onPrimaryContainer : null,
+              child: GestureDetector(
+                onSecondaryTapUp: (_) => unawaited(_convMenu(rowContext, app, c)),
+                child: ListTile(
+                  dense: true,
+                  visualDensity: const VisualDensity(vertical: -2),
+                  minVerticalPadding: 2,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+                  title: Row(
+                    children: [
+                      if (selected) ...[
+                        Container(
+                          width: 6,
+                          height: 6,
+                          margin: const EdgeInsets.only(right: 8),
+                          decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
+                        ),
+                      ],
+                      Expanded(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontWeight: (selected || highlighted) ? FontWeight.w700 : FontWeight.w500,
+                            fontSize: 13.8,
+                            color: highlighted ? scheme.onPrimaryContainer : null,
+                          ),
                         ),
                       ),
-                    ),
-                    if (app.isGenerating(c.id)) ...[
-                      const SizedBox(width: 8),
-                      SizedBox(
-                        key: ValueKey('conversation-generating-${c.id}'),
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
-                      ),
+                      if (app.isGenerating(c.id)) ...[
+                        const SizedBox(width: 8),
+                        SizedBox(
+                          key: ValueKey('conversation-generating-${c.id}'),
+                          width: 15,
+                          height: 15,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                        ),
+                      ],
                     ],
-                  ],
+                  ),
+                  onTap: () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    app.openConversation(c.id);
+                    _close();
+                  },
+                  onLongPress: () => unawaited(_convMenu(rowContext, app, c)),
                 ),
-                onTap: () {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  app.openConversation(c.id);
-                  _close();
-                },
-                onLongPress: () => unawaited(_convMenu(rowContext, app, c)),
               ),
             ),
           ),

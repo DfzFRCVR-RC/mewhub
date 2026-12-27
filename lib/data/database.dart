@@ -162,7 +162,7 @@ class AppDatabase {
       protocol_version INTEGER NOT NULL DEFAULT 1,
       sync_revision INTEGER NOT NULL DEFAULT 0,
       last_seen_at INTEGER,
-      reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+      reasoning_effort TEXT NOT NULL DEFAULT 'high',
       execution_tier TEXT NOT NULL DEFAULT 'standard',
       meta_json TEXT NOT NULL DEFAULT '{}')''');
     await db.execute('''CREATE TABLE IF NOT EXISTS work_sessions(
@@ -174,7 +174,7 @@ class AppDatabase {
       title TEXT NOT NULL DEFAULT '',
       state TEXT NOT NULL DEFAULT 'idle',
       approval_policy TEXT NOT NULL DEFAULT 'ask',
-      reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+      reasoning_effort TEXT NOT NULL DEFAULT 'high',
       execution_tier TEXT NOT NULL DEFAULT 'standard',
       model_ref TEXT NOT NULL DEFAULT '',
       engine_id TEXT NOT NULL DEFAULT 'codex-appserver',
@@ -223,9 +223,9 @@ class AppDatabase {
   }
 
   static Future<void> _migrateWorkV4(Database db) async {
-    await _safeAddColumn(db, 'work_nodes', "reasoning_effort TEXT NOT NULL DEFAULT 'medium'");
+    await _safeAddColumn(db, 'work_nodes', "reasoning_effort TEXT NOT NULL DEFAULT 'high'");
     await _safeAddColumn(db, 'work_nodes', "execution_tier TEXT NOT NULL DEFAULT 'standard'");
-    await _safeAddColumn(db, 'work_sessions', "reasoning_effort TEXT NOT NULL DEFAULT 'medium'");
+    await _safeAddColumn(db, 'work_sessions', "reasoning_effort TEXT NOT NULL DEFAULT 'high'");
     await _safeAddColumn(db, 'work_sessions', "execution_tier TEXT NOT NULL DEFAULT 'standard'");
     await _safeAddColumn(db, 'work_sessions', "workspace_name TEXT NOT NULL DEFAULT ''");
     await _safeAddColumn(db, 'work_sessions', "last_preview TEXT NOT NULL DEFAULT ''");
@@ -1273,6 +1273,139 @@ class AppDatabase {
     createdAtMs: asInt(row['created_at']),
   );
 
+  // ---------------- storage maintenance ----------------
+
+  Future<List<ConversationStorageEntry>> conversationStorageEntries() async {
+    final rows = await _db.rawQuery(
+      'SELECT id, assistant_id, title, pinned, updated_at, data, LENGTH(CAST(data AS BLOB)) AS bytes '
+      'FROM conversations ORDER BY pinned DESC, updated_at DESC',
+    );
+    final entries = <ConversationStorageEntry>[];
+    for (final row in rows) {
+      final rawData = asStr(row['data']);
+      var count = 0;
+      final decoded = tryJsonDecode(rawData);
+      if (decoded is Map) {
+        final conv = Conversation.fromJson(asMap(decoded));
+        count = conv.nodes.fold<int>(0, (sum, node) => sum + node.messages.length);
+      }
+      final bytes = asInt(row['bytes'], utf8.encode(rawData).length);
+      entries.add(
+        ConversationStorageEntry(
+          id: asStr(row['id']),
+          assistantId: asStr(row['assistant_id']),
+          title: asStr(row['title']),
+          pinned: asInt(row['pinned']) == 1,
+          updatedAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['updated_at'])),
+          messageCount: count,
+          bytes: bytes,
+        ),
+      );
+    }
+    return entries;
+  }
+
+  Future<int> deleteConversationsBulk(List<String> ids) async {
+    final unique = <String>{
+      for (final raw in ids)
+        if (raw.trim().isNotEmpty) raw.trim(),
+    }.toList();
+    if (unique.isEmpty) return 0;
+
+    return _db.transaction((txn) async {
+      var deleted = 0;
+      const chunkSize = 200;
+      for (var i = 0; i < unique.length; i += chunkSize) {
+        final end = i + chunkSize < unique.length ? i + chunkSize : unique.length;
+        final chunk = unique.sublist(i, end);
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        await txn.delete('favorites', where: 'conversation_id IN ($placeholders)', whereArgs: chunk);
+        deleted += await txn.delete('conversations', where: 'id IN ($placeholders)', whereArgs: chunk);
+      }
+      return deleted;
+    });
+  }
+
+  Future<int> deleteEmptyConversations() async {
+    final rows = await _db.query('conversations', columns: ['id', 'data'], where: 'pinned = 0');
+    final emptyIds = <String>[];
+    for (final row in rows) {
+      final decoded = tryJsonDecode(asStr(row['data']));
+      if (decoded is! Map) continue;
+      final conv = Conversation.fromJson(asMap(decoded));
+      final count = conv.nodes.fold<int>(0, (sum, node) => sum + node.messages.length);
+      if (count == 0) {
+        emptyIds.add(asStr(row['id']));
+      }
+    }
+    return deleteConversationsBulk(emptyIds);
+  }
+
+  Future<int> deleteConversationsOlderThan(DateTime cutoff, {bool keepPinned = true}) async {
+    final where = keepPinned ? 'updated_at < ? AND pinned = 0' : 'updated_at < ?';
+    final rows = await _db.query(
+      'conversations',
+      columns: ['id'],
+      where: where,
+      whereArgs: [cutoff.millisecondsSinceEpoch],
+    );
+    final ids = rows.map((r) => asStr(r['id'])).toList();
+    return deleteConversationsBulk(ids);
+  }
+
+  Future<({int nodes, int sessions, int events, int outbox})> workCacheRowCounts() async {
+    final nodes = Sqflite.firstIntValue(await _db.rawQuery('SELECT COUNT(*) FROM work_nodes')) ?? 0;
+    final sessions = Sqflite.firstIntValue(await _db.rawQuery('SELECT COUNT(*) FROM work_sessions')) ?? 0;
+    final events = Sqflite.firstIntValue(await _db.rawQuery('SELECT COUNT(*) FROM work_events')) ?? 0;
+    final outbox = Sqflite.firstIntValue(await _db.rawQuery('SELECT COUNT(*) FROM work_outbox')) ?? 0;
+    return (nodes: nodes, sessions: sessions, events: events, outbox: outbox);
+  }
+
+  /// Clears cached `work_events` and non-pinned `work_sessions` (plus their
+  /// outbox items) without deleting paired `work_nodes`.
+  Future<({int clearedEvents, int clearedSessions})> clearLocalWorkEventsCache({bool keepPinned = true}) async {
+    return _db.transaction((txn) async {
+      final clearedEvents = await txn.delete('work_events');
+      final sessionRows = await txn.query('work_sessions', columns: ['id'], where: keepPinned ? 'pinned = 0' : null);
+      final removedIds = sessionRows.map((r) => asStr(r['id'])).where((id) => id.isNotEmpty).toList();
+      const chunkSize = 200;
+      for (var i = 0; i < removedIds.length; i += chunkSize) {
+        final end = i + chunkSize < removedIds.length ? i + chunkSize : removedIds.length;
+        final chunk = removedIds.sublist(i, end);
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        await txn.delete('work_outbox', where: 'session_id IN ($placeholders)', whereArgs: chunk);
+      }
+      final clearedSessions = await txn.delete('work_sessions', where: keepPinned ? 'pinned = 0' : null);
+      if (keepPinned) {
+        await txn.update('work_sessions', {'last_acked_seq': 0});
+      }
+      return (clearedEvents: clearedEvents, clearedSessions: clearedSessions);
+    });
+  }
+
+  Future<int> dbFileBytes() async {
+    final path = _db.path;
+    if (path.isEmpty || path == ':memory:' || path == inMemoryDatabasePath) return 0;
+    var total = 0;
+    for (final candidate in [path, '$path-wal', '$path-shm']) {
+      final f = File(candidate);
+      if (await f.exists()) {
+        total += await f.length();
+      }
+    }
+    return total;
+  }
+
+  Future<void> vacuum() async {
+    final path = _db.path;
+    if (path.isNotEmpty && path != ':memory:' && path != inMemoryDatabasePath) {
+      try {
+        await _db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch (_) {}
+    }
+    await _db.execute('VACUUM');
+  }
+
   Future<void> wipeWorkData() async {
     for (final t in ['work_nodes', 'work_sessions', 'work_events', 'work_outbox']) {
       await _db.delete(t);
@@ -1297,4 +1430,25 @@ class AppDatabase {
 
   static String _day(DateTime date) =>
       '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+}
+
+/// Summary row for local chat conversation storage inspection and bulk cleanup.
+class ConversationStorageEntry {
+  const ConversationStorageEntry({
+    required this.id,
+    required this.assistantId,
+    required this.title,
+    required this.pinned,
+    required this.updatedAt,
+    required this.messageCount,
+    required this.bytes,
+  });
+
+  final String id;
+  final String assistantId;
+  final String title;
+  final bool pinned;
+  final DateTime updatedAt;
+  final int messageCount;
+  final int bytes;
 }

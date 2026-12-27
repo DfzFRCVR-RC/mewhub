@@ -131,8 +131,10 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
     final reduceMotion = MewMotion.reduceMotion(context);
 
     final activePolicy = WorkApprovalPolicy.fromWire(workPrefs.defaultApprovalPolicy);
-    final activeEffort = WorkReasoningEffort.fromWire(workPrefs.defaultReasoningEffort);
-    final activeTier = WorkExecutionTier.fromWire(workPrefs.defaultExecutionTier);
+    final activeEffort = WorkReasoningEffort.effective(
+      WorkReasoningEffort.fromWire(workPrefs.defaultReasoningEffort),
+      WorkExecutionTier.fromWire(workPrefs.defaultExecutionTier),
+    );
     final selectedMirrorValue = _useCustomMirror
         ? '_custom'
         : (workMirrorPresets.any((p) => p.prefix == workPrefs.preferredMirrorPrefix)
@@ -147,7 +149,7 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 44),
         children: [
-          // Section 1: Entry, Policy, Reasoning Effort & Execution Tier
+          // Section 1: Entry, Policy, Unified Effort & Coding Engine
           SettingsGroup(
             index: 0,
             title: t('Codex 内置策略与档位', 'Codex policy & execution defaults'),
@@ -163,62 +165,57 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                 onChanged: (v) => store.update((s) => s.copyWith(work: s.work.copyWith(showHeaderSwitch: v))),
               ),
               ListTile(
-                leading: const IconBadge(Icons.psychology_outlined),
-                title: Text(t('默认思考强度', 'Default reasoning effort')),
-                subtitle: Text(t('新建会话时自动沿用', 'Applied to newly created sessions')),
+                leading: IconBadge(
+                  activeEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                  color: activeEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                ),
+                title: Text(t('默认模式档位', 'Default level')),
+                subtitle: Text(t(activeEffort.descZh, activeEffort.descEn)),
                 trailing: MewDropdownButton<WorkReasoningEffort>(
                   key: const ValueKey('work-pref-reasoning-dropdown'),
                   compact: true,
-                  title: t('默认思考强度', 'Default reasoning effort'),
+                  title: null,
+                  tint: activeEffort.isUltra ? const Color(0xFFB35F2C) : null,
                   value: activeEffort,
                   options: [
                     for (final effort in WorkReasoningEffort.values)
                       MewDropdownOption<WorkReasoningEffort>(
                         value: effort,
-                        label: I18n.isZh ? effort.labelZh : effort.labelEn,
-                        icon: Icons.bolt_outlined,
+                        label: effort.label,
+                        subtitle: t(effort.descZh, effort.descEn),
+                        accentColor: effort.isUltra ? const Color(0xFFB35F2C) : null,
+                        icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.bolt_outlined,
                       ),
                   ],
-                  onChanged: (v) =>
-                      store.update((s) => s.copyWith(work: s.work.copyWith(defaultReasoningEffort: v.wire))),
+                  onChanged: (v) => store.update(
+                    (s) => s.copyWith(
+                      work: s.work.copyWith(
+                        defaultReasoningEffort: v.wire,
+                        defaultExecutionTier: v.impliedExecutionTier.wire,
+                      ),
+                    ),
+                  ),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      t('默认协作档位', 'Default execution tier'),
-                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<WorkExecutionTier>(
-                        key: const ValueKey('work-pref-tier-segment'),
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(
-                            value: WorkExecutionTier.standard,
-                            label: Text(t('Standard', 'Standard'), maxLines: 1, overflow: TextOverflow.ellipsis),
-                          ),
-                          ButtonSegment(
-                            value: WorkExecutionTier.ultra,
-                            label: Text(
-                              t('✦ Ultra 多智能体协作', '✦ Ultra Multi-Agent'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ],
-                        selected: {activeTier},
-                        onSelectionChanged: (sel) => store.update(
-                          (s) => s.copyWith(work: s.work.copyWith(defaultExecutionTier: sel.first.wire)),
+              ListTile(
+                key: const ValueKey('work-pref-coding-engines-tile'),
+                leading: const IconBadge(Icons.memory_rounded),
+                title: Text(t('内置编程引擎', 'Coding Engine')),
+                subtitle: Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final engine in kWorkBuiltInCodingEngines)
+                        MewPillBadge(
+                          label: engine.comingSoon ? '${engine.shortName} · ${t('即将支持', 'Soon')}' : engine.shortName,
+                          icon: engine.available ? Icons.check_circle_outline_rounded : Icons.schedule_rounded,
+                          color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
+                          compact: true,
                         ),
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
               Padding(

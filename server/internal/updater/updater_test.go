@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -379,3 +380,384 @@ func TestUpdaterApplyFromManifestUsesCachedSigWhenPinned(t *testing.T) {
 		t.Fatalf("expected uncached manifest without signature to fail, got %v", err)
 	}
 }
+
+func TestCompareSemverNormalizationAndPrerelease(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"2.2.0", "2.2.0.0", 0},
+		{"v2.2.0", "2.2.0.0", 0},
+		{"V2.2.0+build.123", "2.2.0.0", 0},
+		{"2.2.1.0", "2.2.0", 1},
+		{"2.2.0.1", "2.2.0", 1},
+		{"2.1.0", "2.2.0", -1},
+		{"2.2.0-beta.1", "2.2.0", -1},
+		{"2.2.0", "2.2.0-beta.1", 1},
+		{"2.2.0-beta.2", "2.2.0-beta.10", -1},
+		{"2.2.0-alpha", "2.2.0-alpha.1", -1},
+		{"2.2.0-1", "2.2.0-alpha", -1},
+		{"2.2.0-beta.1+exp.1", "2.2.0-beta.1+exp.2", 0},
+	}
+	for _, tc := range cases {
+		if got := CompareSemver(tc.a, tc.b); got != tc.want {
+			t.Errorf("CompareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestUpdaterETagNotModifiedCooldownAndPersistenceAcrossRestart(t *testing.T) {
+	homeDir := t.TempDir()
+	now := time.Date(2026, 12, 27, 5, 0, 0, 0, time.UTC)
+
+	manifest := PackManifest{
+		ManifestVersion: 1,
+		PackVersion:     "2.2.0.0",
+		PackSerial:      2200000,
+		Channel:         "stable",
+		ReleasedAt:      now.Format(time.RFC3339),
+		ExpiresAt:       now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
+		CodexVersion:    "0.180.0",
+		Compat:          PackCompat{MinAppVersion: "2.2.0", ProtocolVersion: 1, SchemaVersion: 3},
+	}
+	manifestBytes, _ := json.Marshal(manifest)
+
+	var hits int
+	var lastIfNoneMatch string
+	var lastUA string
+	return304 := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		lastIfNoneMatch = r.Header.Get("If-None-Match")
+		lastUA = r.Header.Get("User-Agent")
+		if return304 && lastIfNoneMatch == `"etag-v220"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"etag-v220"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(manifestBytes)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+	mgr.SetBaseURLForTest(srv.URL)
+	mgr.SetNowForTest(func() time.Time { return now })
+
+	// 1. Initial check: 2.2.0.0 == 2.2.0 => no false positive update_available.
+	got, err := mgr.CheckUpdateWithOptions(context.Background(), "", false)
+	if err != nil {
+		t.Fatalf("first check failed: %v", err)
+	}
+	if got.PackVersion != "2.2.0.0" {
+		t.Fatalf("unexpected version: %s", got.PackVersion)
+	}
+	if lastUA != "mewhubd/2.2.0" {
+		t.Fatalf("expected User-Agent mewhubd/2.2.0, got %q", lastUA)
+	}
+	st := mgr.Status()
+	if st.UpdateAvailable || st.AvailableVersion != "" || st.LastCheckStatus != "ok" || st.ETag != `"etag-v220"` || st.MinAppVersion != "2.2.0" {
+		t.Fatalf("unexpected status after first check: %+v", st)
+	}
+
+	// 2. Within 5-minute cooldown, non-force check returns cached manifest with no outbound HTTP call.
+	now = now.Add(2 * time.Minute)
+	if _, err := mgr.CheckUpdateWithOptions(context.Background(), "", false); err != nil {
+		t.Fatalf("cooldown check failed: %v", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected cooldown to suppress HTTP request, hits=%d", hits)
+	}
+	if st := mgr.Status(); st.LastCheckStatus != "cached" {
+		t.Fatalf("expected last_check_status=cached, got %+v", st)
+	}
+
+	// 3. Restart manager from persisted state; force check sends persisted If-None-Match and handles 304.
+	return304 = true
+	now = now.Add(10 * time.Minute)
+	mgr2 := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+	mgr2.SetBaseURLForTest(srv.URL)
+	mgr2.SetNowForTest(func() time.Time { return now })
+
+	got2, err := mgr2.CheckUpdateWithOptions(context.Background(), "", true)
+	if err != nil {
+		t.Fatalf("304 check after restart failed: %v", err)
+	}
+	if hits != 2 || lastIfNoneMatch != `"etag-v220"` {
+		t.Fatalf("expected conditional request with persisted ETag, hits=%d inm=%q", hits, lastIfNoneMatch)
+	}
+	if got2.PackVersion != "2.2.0.0" {
+		t.Fatalf("expected cached manifest on 304, got %+v", got2)
+	}
+	if st2 := mgr2.Status(); st2.LastCheckStatus != "not_modified" || st2.LastError != "" || st2.UpdateAvailable {
+		t.Fatalf("unexpected status after 304: %+v", st2)
+	}
+}
+
+func TestUpdaterRateLimit429And403AndLowQuota(t *testing.T) {
+	// Case A: 429 with Retry-After suppresses subsequent outbound requests.
+	t.Run("429_retry_after", func(t *testing.T) {
+		homeDir := t.TempDir()
+		now := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+		var hits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("Retry-After", "1800")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+		mgr.SetBaseURLForTest(srv.URL)
+		mgr.SetNowForTest(func() time.Time { return now })
+
+		_, err := mgr.CheckUpdateWithOptions(context.Background(), "", true)
+		if err == nil || !strings.Contains(err.Error(), "rate limited") {
+			t.Fatalf("expected rate limited error, got %v", err)
+		}
+		st := mgr.Status()
+		minUntil := now.Add(1800 * time.Second).UnixMilli()
+		if st.LastCheckStatus != "rate_limited" || st.RateLimitedUntil < minUntil {
+			t.Fatalf("expected rate_limited_until >= %d, got %+v", minUntil, st)
+		}
+
+		// Subsequent forced call before backoff expiry must NOT hit upstream server.
+		now = now.Add(5 * time.Minute)
+		_, err = mgr.CheckUpdateWithOptions(context.Background(), "", true)
+		if err == nil || hits != 1 {
+			t.Fatalf("expected suppressed outbound call during backoff, hits=%d err=%v", hits, err)
+		}
+	})
+
+	// Case B: 403 with X-RateLimit-Remaining: 0 and X-RateLimit-Reset sets backoff.
+	t.Run("403_x_ratelimit", func(t *testing.T) {
+		homeDir := t.TempDir()
+		now := time.Date(2026, 12, 27, 7, 0, 0, 0, time.UTC)
+		resetAt := now.Add(45 * time.Minute)
+		var hits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+		mgr.SetBaseURLForTest(srv.URL)
+		mgr.SetNowForTest(func() time.Time { return now })
+
+		_, err := mgr.CheckUpdateWithOptions(context.Background(), "", true)
+		if err == nil {
+			t.Fatal("expected error on 403 rate limit")
+		}
+		st := mgr.Status()
+		if st.LastCheckStatus != "rate_limited" || st.RateLimitedUntil < resetAt.UnixMilli() {
+			t.Fatalf("expected backoff past X-RateLimit-Reset %d, got %+v", resetAt.UnixMilli(), st)
+		}
+		if _, err := mgr.CheckUpdateWithOptions(context.Background(), "", true); err == nil || hits != 1 {
+			t.Fatalf("expected 403 backoff suppression, hits=%d err=%v", hits, err)
+		}
+	})
+
+	// Case C: 200 OK with X-RateLimit-Remaining <= 5 preemptively backs off after succeeding.
+	t.Run("200_low_quota", func(t *testing.T) {
+		homeDir := t.TempDir()
+		now := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+		resetAt := now.Add(30 * time.Minute)
+		manifest := PackManifest{
+			ManifestVersion: 1,
+			PackVersion:     "2.2.1.0",
+			PackSerial:      2200001,
+			Channel:         "stable",
+			ReleasedAt:      now.Format(time.RFC3339),
+			ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		}
+		raw, _ := json.Marshal(manifest)
+		var hits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.Header().Set("X-RateLimit-Remaining", "3")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(raw)
+		}))
+		defer srv.Close()
+
+		mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+		mgr.SetBaseURLForTest(srv.URL)
+		mgr.SetNowForTest(func() time.Time { return now })
+
+		if _, err := mgr.CheckUpdateWithOptions(context.Background(), "", true); err != nil {
+			t.Fatalf("200 low quota check failed: %v", err)
+		}
+		st := mgr.Status()
+		if st.LastCheckStatus != "ok" || !st.UpdateAvailable || st.RateLimitedUntil < resetAt.UnixMilli() {
+			t.Fatalf("expected ok + preemptive backoff, got %+v", st)
+		}
+		// Next call returns cached manifest with rate_limited status and no extra HTTP call.
+		got, err := mgr.CheckUpdateWithOptions(context.Background(), "", true)
+		if err != nil || got.PackVersion != "2.2.1.0" || hits != 1 {
+			t.Fatalf("expected cached manifest during preemptive backoff, hits=%d err=%v", hits, err)
+		}
+		if mgr.Status().LastCheckStatus != "rate_limited" {
+			t.Fatalf("expected rate_limited status, got %+v", mgr.Status())
+		}
+	})
+}
+
+func TestUpdaterTargetVersionValidationAndURL(t *testing.T) {
+	homeDir := t.TempDir()
+	now := time.Now().UTC()
+	var requestedPath string
+	manifest := PackManifest{
+		ManifestVersion: 1,
+		PackVersion:     "2.2.1.0",
+		PackSerial:      2200001,
+		Channel:         "stable",
+		ReleasedAt:      now.Format(time.RFC3339),
+		ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+	}
+	raw, _ := json.Marshal(manifest)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestedPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+	}))
+	defer srv.Close()
+
+	mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+	mgr.SetBaseURLForTest(srv.URL)
+
+	for _, bad := range []string{"../etc/passwd", "2.2.0/foo", "2.2.0?x=1", "2.2.0#frag", "..", ".hidden", "-flag", "v"} {
+		if _, err := mgr.CheckUpdateForVersion(context.Background(), bad, ""); err == nil {
+			t.Fatalf("expected rejection for target version %q", bad)
+		}
+	}
+
+	got, err := mgr.CheckUpdateForVersion(context.Background(), "2.2.1", "")
+	if err != nil {
+		t.Fatalf("CheckUpdateForVersion(2.2.1) failed: %v", err)
+	}
+	if requestedPath != "/releases/download/v2.2.1/workpack-manifest.json" {
+		t.Fatalf("unexpected target URL path: %s", requestedPath)
+	}
+	if got.PackVersion != "2.2.1.0" {
+		t.Fatalf("unexpected manifest version: %s", got.PackVersion)
+	}
+}
+
+func TestUpdaterAutoApplyDefersWhenBusyAndAppliesWhenIdleAndClosesCleanly(t *testing.T) {
+	homeDir := t.TempDir()
+	tarBytes, tarSHA := buildTestTarGz(t, map[string]string{
+		"pack.json":   `{"pack_version":"2.2.1.0","pack_serial":2200001,"codex_version":"0.180.0"}`,
+		"bin/mewhubd": "auto-applied-v221",
+	})
+	plat := currentPlatformKey()
+	var srv *httptest.Server
+	var manifestHits atomic.Int32
+	var manifestBytes []byte
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "workpack-manifest.json"):
+			manifestHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(manifestBytes)
+		case strings.HasSuffix(r.URL.Path, ".tar.gz"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Now().UTC()
+	manifest := PackManifest{
+		ManifestVersion: 1,
+		PackVersion:     "2.2.1.0",
+		PackSerial:      2200001,
+		Channel:         "stable",
+		ReleasedAt:      now.Format(time.RFC3339),
+		ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		CodexVersion:    "0.180.0",
+		Compat:          PackCompat{MinAppVersion: "2.2.0", ProtocolVersion: 1, SchemaVersion: 3},
+		Artifacts: map[string]PackArtifact{
+			plat: {
+				URL:    srv.URL + "/MewHub-WorkPack-2.2.1.0-" + plat + ".tar.gz",
+				SHA256: tarSHA,
+				Size:   int64(len(tarBytes)),
+			},
+		},
+	}
+	manifestBytes, _ = json.Marshal(manifest)
+
+	mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+	mgr.SetBaseURLForTest(srv.URL)
+	mgr.SetTimingForTest(5*time.Minute, 25*time.Millisecond, 15*time.Millisecond)
+	mgr.SetPolicy(UpdatePolicy{
+		AutoCheckEnabled:   true,
+		AutoApplyEnabled:   true,
+		CheckIntervalHours: 24,
+		Channel:            "stable",
+	})
+
+	notifiedCh := make(chan PackStatus, 1)
+	mgr.SetOnUpdateAvailable(func(st PackStatus) {
+		select {
+		case notifiedCh <- st:
+		default:
+		}
+	})
+
+	var busy atomic.Bool
+	busy.Store(true)
+	isBusy := func() bool {
+		return busy.Load()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr.StartAutoUpdater(ctx, isBusy)
+	defer mgr.Close()
+
+	// Wait for initial check to discover update while busy.
+	select {
+	case st := <-notifiedCh:
+		if !st.UpdateAvailable || st.AvailableVersion != "2.2.1.0" {
+			t.Fatalf("unexpected update notification: %+v", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for auto-updater update notification")
+	}
+
+	// Let several idle-poll ticks elapse while busy: must NOT apply and must NOT re-call manifest endpoint!
+	time.Sleep(80 * time.Millisecond)
+	if st := mgr.Status(); st.CurrentVersion != "2.2.0" {
+		t.Fatalf("expected auto-apply to defer while busy, got current=%s", st.CurrentVersion)
+	}
+	if hits := manifestHits.Load(); hits != 1 {
+		t.Fatalf("expected no extra manifest hits during deferred idle polling, got %d", hits)
+	}
+
+	// Become idle; auto-updater should apply without re-fetching manifest.
+	busy.Store(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Status().CurrentVersion == "2.2.1.0" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st := mgr.Status(); st.CurrentVersion != "2.2.1.0" || !st.Tentative {
+		t.Fatalf("expected auto-apply to complete once idle, got %+v", st)
+	}
+	if hits := manifestHits.Load(); hits != 1 {
+		t.Fatalf("expected deferred apply to reuse manifest without re-fetching, hits=%d", hits)
+	}
+
+	// Close() must stop cleanly and quickly.
+	mgr.Close()
+}
+

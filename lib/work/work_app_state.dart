@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/util.dart';
 import '../data/database.dart';
@@ -62,11 +63,14 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, String?> _connectionErrors = {};
   final Map<String, int?> _latencies = {};
   final Map<String, WorkPackStatus> _packStatusByNode = {};
+  final Map<String, WorkNodeMetrics> _metricsByNode = {};
+  final Map<String, Set<String>> _dismissedVersionNotices = {};
   final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
   final Map<String, List<WorkSyncConflict>> _conflictsByNode = {};
   final Map<String, Future<void>> _syncingSessionsByNode = {};
   final Map<String, Future<void>> _connectingByNode = {};
 
+  String _clientAppVersion = '2.2.0';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -78,6 +82,15 @@ class WorkAppState extends ChangeNotifier {
   AppWorkspaceMode get mode => _mode;
   bool get isWorkMode => _mode == AppWorkspaceMode.work;
   bool get isInitialized => _initialized;
+  String get clientAppVersion => _clientAppVersion;
+
+  @visibleForTesting
+  void setClientAppVersionForTest(String version) {
+    final trimmed = version.trim();
+    if (trimmed.isEmpty || _clientAppVersion == trimmed) return;
+    _clientAppVersion = trimmed;
+    notifyListeners();
+  }
 
   List<WorkNode> get nodes => List<WorkNode>.unmodifiable(_nodes);
   String? get activeNodeId => _activeNodeId;
@@ -123,7 +136,37 @@ class WorkAppState extends ChangeNotifier {
 
   WorkPackStatus? packStatusFor(String nodeId) => _packStatusByNode[nodeId];
 
+  WorkNodeMetrics? metricsFor(String nodeId) => _metricsByNode[nodeId];
+
   WorkUpdateProgress? updateProgressFor(String nodeId) => _updateProgressByNode[nodeId];
+
+  /// Evaluates client/server/cloud version compatibility for [nodeId].
+  WorkVersionAssessment versionStatusFor(String nodeId) {
+    final node = _findNode(nodeId);
+    final packStatus = _packStatusByNode[nodeId];
+    final serverVersion = (packStatus != null && packStatus.currentVersion.trim().isNotEmpty)
+        ? packStatus.currentVersion
+        : (node?.packVersion ?? '');
+    final cloudVersion = (packStatus != null && packStatus.availableVersion.trim().isNotEmpty)
+        ? packStatus.availableVersion
+        : (node?.availablePackVersion ?? '');
+    return evaluateNodeVersionStatus(
+      clientVersion: _clientAppVersion,
+      serverVersion: serverVersion,
+      cloudVersion: cloudVersion,
+      minAppVersion: packStatus?.minAppVersion ?? '',
+    );
+  }
+
+  /// Session-scoped dismissal for a version mismatch banner on [nodeId].
+  void dismissVersionNotice(String nodeId, String key) {
+    final set = _dismissedVersionNotices.putIfAbsent(nodeId, () => <String>{});
+    if (set.add(key)) {
+      notifyListeners();
+    }
+  }
+
+  bool isVersionNoticeDismissed(String nodeId, String key) => _dismissedVersionNotices[nodeId]?.contains(key) ?? false;
 
   List<WorkSyncConflict> conflictsFor(String nodeId) =>
       List<WorkSyncConflict>.unmodifiable(_conflictsByNode[nodeId] ?? const []);
@@ -165,6 +208,15 @@ class WorkAppState extends ChangeNotifier {
   /// changes for debounced sync, and auto-connects strictly the single active node.
   Future<void> init({bool autoConnect = true}) async {
     if (_initialized || _disposed) return;
+    try {
+      final pkg = await PackageInfo.fromPlatform();
+      final version = pkg.version.trim();
+      if (version.isNotEmpty) {
+        _clientAppVersion = version;
+      }
+    } catch (_) {
+      // Safe fallback in headless tests without platform channels.
+    }
     _nodes = await db.listWorkNodes();
     _sessions = await db.listWorkSessions();
     final savedActive = store.value.work.activeNodeId.trim();
@@ -261,10 +313,14 @@ class WorkAppState extends ChangeNotifier {
       return result;
     }
 
+    final defaultEffort = WorkReasoningEffort.fromWire(store.value.work.defaultReasoningEffort);
+    final defaultTier = defaultEffort.isUltra
+        ? WorkExecutionTier.ultra
+        : WorkExecutionTier.fromWire(store.value.work.defaultExecutionTier);
     final savedNode = result.node!.copyWith(
       defaultApprovalPolicy: WorkApprovalPolicy.fromWire(store.value.work.defaultApprovalPolicy),
-      defaultReasoningEffort: WorkReasoningEffort.fromWire(store.value.work.defaultReasoningEffort),
-      defaultExecutionTier: WorkExecutionTier.fromWire(store.value.work.defaultExecutionTier),
+      defaultReasoningEffort: defaultEffort,
+      defaultExecutionTier: defaultTier,
       clientProxyId: clientProxyId,
     );
     await saveNode(savedNode, secrets: result.secrets);
@@ -297,14 +353,17 @@ class WorkAppState extends ChangeNotifier {
   /// Persists a [WorkNode] to SQLite and optionally stores its sensitive credentials
   /// in `mewhub.work.secrets.v1`.
   Future<void> saveNode(WorkNode node, {WorkNodeSecrets? secrets}) async {
-    await db.saveWorkNode(node);
+    final normalizedNode = node.defaultReasoningEffort.isUltra && node.defaultExecutionTier != WorkExecutionTier.ultra
+        ? node.copyWith(defaultExecutionTier: WorkExecutionTier.ultra)
+        : node;
+    await db.saveWorkNode(normalizedNode);
     if (secrets != null) {
-      await store.saveWorkNodeSecrets(node.id, secrets);
+      await store.saveWorkNodeSecrets(normalizedNode.id, secrets);
     }
-    _upsertNodeInMemory(node);
-    final existingTransport = _transports[node.id];
+    _upsertNodeInMemory(normalizedNode);
+    final existingTransport = _transports[normalizedNode.id];
     if (existingTransport != null && secrets != null) {
-      existingTransport.updateNodeAndSecrets(node, secrets);
+      existingTransport.updateNodeAndSecrets(normalizedNode, secrets);
     }
     notifyListeners();
   }
@@ -328,6 +387,8 @@ class WorkAppState extends ChangeNotifier {
     _connectionErrors.remove(nodeId);
     _latencies.remove(nodeId);
     _packStatusByNode.remove(nodeId);
+    _metricsByNode.remove(nodeId);
+    _dismissedVersionNotices.remove(nodeId);
     _updateProgressByNode.remove(nodeId);
     _conflictsByNode.remove(nodeId);
 
@@ -535,11 +596,11 @@ class WorkAppState extends ChangeNotifier {
   }
 
   /// Deletes a workspace registration on the active node and refreshes caches.
-  Future<void> deleteProjectWorkspace(String workspaceId) async {
+  Future<void> deleteProjectWorkspace(String workspaceId, {bool deleteFiles = false}) async {
     final nodeId = _activeNodeId;
     if (nodeId == null) throw StateError('No active Work node selected');
     final transport = await _requireTransport(nodeId);
-    await transport.deleteWorkspace(workspaceId);
+    await transport.deleteWorkspace(workspaceId, deleteFiles: deleteFiles);
     if (_selectedWorkspaceFilter == workspaceId) {
       _selectedWorkspaceFilter = null;
     }
@@ -597,7 +658,12 @@ class WorkAppState extends ChangeNotifier {
         : targetNode.defaultWorkspace;
     final effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
     final effectiveEffort = reasoningEffort ?? targetNode.defaultReasoningEffort;
-    final effectiveTier = executionTier ?? targetNode.defaultExecutionTier;
+    final effectiveTier = effectiveEffort.isUltra
+        ? WorkExecutionTier.ultra
+        : (executionTier ?? targetNode.defaultExecutionTier);
+    final effectiveEngineId = (engineId != null && engineId.trim().isNotEmpty)
+        ? engineId.trim()
+        : targetNode.defaultEngineId;
     final rawModel = modelRef ?? targetNode.defaultModelRef;
     final effectiveModel = rawModel.isEmpty ? '' : canonicalWorkModelRef(store.value, rawModel);
 
@@ -612,7 +678,7 @@ class WorkAppState extends ChangeNotifier {
           approvalPolicy: effectivePolicy,
           reasoningEffort: effectiveEffort,
           executionTier: effectiveTier,
-          engineId: engineId,
+          engineId: effectiveEngineId,
         );
       } catch (_) {
         session = WorkSession(
@@ -623,7 +689,7 @@ class WorkAppState extends ChangeNotifier {
           reasoningEffort: effectiveEffort,
           executionTier: effectiveTier,
           modelRef: effectiveModel,
-          engineId: engineId ?? 'codex-appserver',
+          engineId: effectiveEngineId,
         );
       }
     } else {
@@ -635,7 +701,7 @@ class WorkAppState extends ChangeNotifier {
         reasoningEffort: effectiveEffort,
         executionTier: effectiveTier,
         modelRef: effectiveModel,
-        engineId: engineId ?? 'codex-appserver',
+        engineId: effectiveEngineId,
       );
     }
 
@@ -645,9 +711,9 @@ class WorkAppState extends ChangeNotifier {
     _activeSessionId = session.id;
     final controller = await _ensureController(session);
     if (transport != null && transport.isConnected) {
-      unawaited(transport.subscribeSession(session.id, lastSeq: 0));
+      unawaited(transport.subscribeSession(session.id, lastSeq: 0).catchError((Object _) {}));
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return controller;
   }
 
@@ -674,7 +740,7 @@ class WorkAppState extends ChangeNotifier {
             .catchError((Object _) {}),
       );
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return controller;
   }
 
@@ -700,7 +766,7 @@ class WorkAppState extends ChangeNotifier {
     await db.setWorkSessionPinned(sessionId, nextPinned);
     _upsertSessionInMemory(existing.copyWith(pinned: nextPinned));
     _controllers[sessionId]?.mergeRemoteMetadata(existing.copyWith(pinned: nextPinned));
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     final transport = _transports[existing.nodeId];
     if (transport != null && transport.isConnected) {
       unawaited(transport.updateRemoteSession(sessionId, pinned: nextPinned).catchError((Object _) => null));
@@ -719,13 +785,18 @@ class WorkAppState extends ChangeNotifier {
     final trimmed = contextText.trim();
     if (trimmed.isEmpty) return null;
 
-    _mode = AppWorkspaceMode.work;
-    _pendingHandoffContext = trimmed;
-    _pendingHandoffTitle = title?.trim();
-
     final targetNode = (nodeId != null ? _findNode(nodeId) : null) ?? activeNode;
+    _mode = AppWorkspaceMode.work;
+    if (targetNode == null || !autoSend) {
+      _pendingHandoffContext = trimmed;
+      _pendingHandoffTitle = title?.trim();
+    } else {
+      _pendingHandoffContext = null;
+      _pendingHandoffTitle = null;
+    }
+    if (!_disposed) notifyListeners();
+
     if (targetNode == null) {
-      notifyListeners();
       return null;
     }
 
@@ -733,12 +804,13 @@ class WorkAppState extends ChangeNotifier {
         ? title.trim()
         : truncate(trimmed.replaceAll(RegExp(r'\s+'), ' '), 48);
     final controller = await createSession(nodeId: targetNode.id, title: derivedTitle);
+    if (_disposed) return controller;
     if (autoSend) {
       _pendingHandoffContext = null;
       _pendingHandoffTitle = null;
       await controller.sendTurn(trimmed);
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return controller;
   }
 
@@ -801,12 +873,125 @@ class WorkAppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Queries remote WorkPack status and available updates on [nodeId].
-  Future<WorkPackStatus> checkNodePackUpdate(String nodeId, {String? mirrorPrefix}) async {
+  /// Fetches live host CPU, memory, disk, and process telemetry for [nodeId].
+  Future<WorkNodeMetrics> fetchNodeMetrics(String nodeId) async {
     final transport = await _requireTransport(nodeId);
-    final status = await transport.checkWorkPackUpdate(
-      mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
+    final metrics = await transport.fetchNodeMetrics();
+    if (!_disposed) {
+      _metricsByNode[nodeId] = metrics;
+      notifyListeners();
+    }
+    return metrics;
+  }
+
+  /// Fetches remote storage usage across data dir, workspaces, scratch cache, and sessions.
+  Future<WorkStorageOverview> fetchStorageOverview(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.fetchStorageOverview();
+  }
+
+  Future<List<WorkScratchFile>> listScratchFiles(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.listScratchFiles();
+  }
+
+  Future<WorkFileContent> readScratchFile(String nodeId, String relPath) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.readScratchFile(relPath);
+  }
+
+  Future<Map<String, dynamic>> deleteScratchFile(String nodeId, String relPath) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.deleteScratchFile(relPath);
+  }
+
+  Future<Map<String, dynamic>> clearAllScratchFiles(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.clearAllScratchFiles();
+  }
+
+  Future<WorkCleanResult> cleanWorkspaceCache(String nodeId, String workspaceId, {List<String>? categories}) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.cleanWorkspaceCache(workspaceId, categories: categories);
+  }
+
+  Future<WorkPruneResult> pruneNodeStorage(
+    String nodeId, {
+    bool blobs = false,
+    bool staging = false,
+    bool archivedSessions = false,
+    bool scratch = false,
+    bool vacuumDb = false,
+  }) async {
+    final transport = await _requireTransport(nodeId);
+    return transport.pruneNodeStorage(
+      blobs: blobs,
+      staging: staging,
+      archivedSessions: archivedSessions,
+      scratch: scratch,
+      vacuumDb: vacuumDb,
     );
+  }
+
+  Future<({int deletedCount, int freedEvents})> bulkDeleteSessions(
+    String nodeId,
+    List<String> sessionIds, {
+    bool hardDelete = false,
+  }) async {
+    final transport = await _requireTransport(nodeId);
+    final res = await transport.bulkDeleteSessions(sessionIds, hardDelete: hardDelete);
+    for (final sid in sessionIds) {
+      await _removeLocalSession(sid);
+    }
+    return res;
+  }
+
+  Future<Map<String, dynamic>> compactSession(String sessionId) async {
+    final session = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (session == null) throw StateError('Work session "$sessionId" not found');
+    final transport = await _requireTransport(session.nodeId);
+    return transport.compactSession(sessionId);
+  }
+
+  Future<Map<String, dynamic>> reviewSession(
+    String sessionId, {
+    String instructions = '',
+    String baseBranch = '',
+  }) async {
+    final session = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (session == null) throw StateError('Work session "$sessionId" not found');
+    final transport = await _requireTransport(session.nodeId);
+    return transport.reviewSession(sessionId, instructions: instructions, baseBranch: baseBranch);
+  }
+
+  /// Clears locally cached `work_events` and non-pinned `work_sessions` without
+  /// deleting paired `work_nodes`.
+  Future<({int clearedEvents, int clearedSessions})> clearLocalWorkCache({bool keepPinned = true}) async {
+    final result = await db.clearLocalWorkEventsCache(keepPinned: keepPinned);
+    final remaining = await db.listWorkSessions();
+    final remainingIds = remaining.map((s) => s.id).toSet();
+    for (final sid in _controllers.keys.toList()) {
+      if (!remainingIds.contains(sid)) {
+        _controllers.remove(sid)?.dispose();
+      }
+    }
+    _sessions = remaining;
+    for (final session in remaining) {
+      final controller = _controllers[session.id];
+      if (controller != null) {
+        controller.mergeRemoteMetadata(session);
+        await controller.loadFromDb();
+      }
+    }
+    if (_activeSessionId != null && !remainingIds.contains(_activeSessionId)) {
+      final activeNodeSessions = _activeNodeId == null ? const <WorkSession>[] : sessionsForNode(_activeNodeId!);
+      _activeSessionId = activeNodeSessions.isEmpty ? null : activeNodeSessions.first.id;
+    }
+    if (!_disposed) notifyListeners();
+    return result;
+  }
+
+  Future<void> _applyPackStatus(String nodeId, WorkPackStatus status) async {
     _packStatusByNode[nodeId] = status;
     final node = _findNode(nodeId);
     if (node != null) {
@@ -818,20 +1003,64 @@ class WorkAppState extends ChangeNotifier {
       await db.saveWorkNode(updated);
       _upsertNodeInMemory(updated);
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
+  }
+
+  /// Fetches the persisted remote auto-update policy and current WorkPack status.
+  Future<({WorkUpdatePolicy policy, WorkPackStatus status})> fetchUpdatePolicy(String nodeId) async {
+    final transport = await _requireTransport(nodeId);
+    final res = await transport.fetchUpdatePolicy();
+    await _applyPackStatus(nodeId, res.status);
+    return res;
+  }
+
+  /// Updates the persisted remote auto-update policy on [nodeId].
+  Future<({WorkUpdatePolicy policy, WorkPackStatus status})> saveUpdatePolicy(
+    String nodeId,
+    WorkUpdatePolicy policy,
+  ) async {
+    final transport = await _requireTransport(nodeId);
+    final res = await transport.saveUpdatePolicy(policy);
+    await _applyPackStatus(nodeId, res.status);
+    return res;
+  }
+
+  /// Checks remote WorkPack updates via the rate-limit-aware v2.2 endpoint (with
+  /// automatic fallback to `/api/v1/admin/pack/status?check=1` on older nodes).
+  Future<WorkPackStatus> checkNodeUpdate(String nodeId, {bool force = false, String? mirrorPrefix}) async {
+    final transport = await _requireTransport(nodeId);
+    final status = await transport.checkNodeUpdate(
+      force: force,
+      mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
+    );
+    await _applyPackStatus(nodeId, status);
     return status;
   }
 
+  /// Queries remote WorkPack status and available updates on [nodeId].
+  Future<WorkPackStatus> checkNodePackUpdate(String nodeId, {String? mirrorPrefix}) =>
+      checkNodeUpdate(nodeId, force: true, mirrorPrefix: mirrorPrefix);
+
   /// Triggers an online remote WorkPack hot-upgrade on [nodeId].
-  Future<void> triggerNodeUpgrade(String nodeId, {String? channel, String? mirrorPrefix, bool force = false}) async {
+  Future<void> triggerNodeUpgrade(
+    String nodeId, {
+    String? channel,
+    String? mirrorPrefix,
+    bool force = false,
+    String? targetVersion,
+  }) async {
     final transport = await _requireTransport(nodeId);
     _updateProgressByNode[nodeId] = const WorkUpdateProgress(stage: 'checking', progress: 0.05);
     notifyListeners();
-    await transport.triggerRemoteUpgrade(
+    final updatedStatus = await transport.triggerRemoteUpgrade(
       channel: channel,
       mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
       force: force,
+      targetVersion: targetVersion,
     );
+    if (updatedStatus != null) {
+      await _applyPackStatus(nodeId, updatedStatus);
+    }
   }
 
   /// Relays a WorkPack `.tar.gz` bundle from this phone to an air-gapped node in chunks.
@@ -1140,14 +1369,24 @@ class WorkAppState extends ChangeNotifier {
         if (_activeNodeId == nodeId && caps.workspaces.isNotEmpty) {
           _activeWorkspaces = caps.workspaces;
         }
+        if (caps.packStatus != null) {
+          _packStatusByNode[nodeId] = caps.packStatus!;
+        }
+        final resolvedAvailable = caps.packStatus != null
+            ? (caps.packStatus!.hasUpdate ? caps.packStatus!.availableVersion : null)
+            : caps.availablePackVersion;
         final updated = node.copyWith(
           online: true,
-          packVersion: caps.packVersion.isNotEmpty ? caps.packVersion : node.packVersion,
+          packVersion: caps.packVersion.isNotEmpty
+              ? caps.packVersion
+              : (caps.packStatus != null && caps.packStatus!.currentVersion.isNotEmpty
+                    ? caps.packStatus!.currentVersion
+                    : node.packVersion),
           codexVersion: caps.codexVersion.isNotEmpty ? caps.codexVersion : node.codexVersion,
           protocolVersion: caps.protocolVersion,
           securityTier: caps.securityTier,
           vaultMode: caps.vaultMode,
-          availablePackVersion: caps.availablePackVersion,
+          availablePackVersion: resolvedAvailable,
           defaultWorkspace: node.defaultWorkspace.isEmpty && caps.workspaces.isNotEmpty
               ? (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path)
               : node.defaultWorkspace,
@@ -1282,25 +1521,16 @@ class WorkAppState extends ChangeNotifier {
       case 'pack.update_progress':
         _updateProgressByNode[nodeId] = WorkUpdateProgress.fromJson(p);
         notifyListeners();
+      case 'pack.update_available':
       case 'pack.status_changed':
       case 'pack.updated':
       case 'pack.rolled_back':
-        final restored = asStr(p['restored_version']);
-        final status = restored.isNotEmpty && p['current_version'] == null
-            ? WorkPackStatus.fromJson({...p, 'current_version': restored, 'state': 'rolled_back'})
-            : WorkPackStatus.fromJson(p);
-        _packStatusByNode[nodeId] = status;
-        final node = _findNode(nodeId);
-        if (node != null) {
-          final updated = node.copyWith(
-            packVersion: status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion,
-            codexVersion: status.codexVersion.isNotEmpty ? status.codexVersion : node.codexVersion,
-            availablePackVersion: status.hasUpdate ? status.availableVersion : null,
-          );
-          await db.saveWorkNode(updated);
-          _upsertNodeInMemory(updated);
-        }
-        notifyListeners();
+        final statusSource = p['pack_status'] is Map ? asMap(p['pack_status']) : p;
+        final restored = asStr(statusSource['restored_version'] ?? p['restored_version']);
+        final status = restored.isNotEmpty && statusSource['current_version'] == null
+            ? WorkPackStatus.fromJson({...statusSource, 'current_version': restored, 'state': 'rolled_back'})
+            : WorkPackStatus.fromJson(statusSource);
+        await _applyPackStatus(nodeId, status);
       case 'sync.conflict_detected':
         final incoming = p['conflicts'] is List
             ? mapList(p['conflicts'], WorkSyncConflict.fromJson)

@@ -10,6 +10,7 @@ import 'data/settings.dart';
 import 'state/settings_store.dart';
 import 'ui/assistant/assistants_page.dart';
 import 'ui/onboarding.dart';
+import 'ui/pages/data_management_page.dart';
 import 'ui/pages/extensions_pages.dart';
 import 'ui/pages/history_page.dart';
 import 'ui/pages/misc_settings.dart';
@@ -122,6 +123,11 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     '/settings/quick': (_) => const QuickMessagesPage(),
     '/settings/memory': (_) => const MemoryPage(),
     '/settings/backup': (_) => const BackupPage(),
+    '/settings/storage': (context) {
+      final arg = ModalRoute.of(context)?.settings.arguments;
+      final tab = arg is int ? arg : 0;
+      return DataManagementPage(initialTab: tab);
+    },
     '/settings/stats': (_) => const StatsPage(),
     '/settings/about': (_) => const AboutPage(),
     '/translator': (_) => const TranslatorPage(),

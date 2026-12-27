@@ -337,6 +337,76 @@ class _WorkNodePopoverCard extends StatelessWidget {
                     ),
                   Divider(height: 1, thickness: 0.7, color: mew.cardBorder.withValues(alpha: 0.85)),
                   Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          t('引擎', 'Engines'),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10.2,
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
+                          ),
+                        ),
+                        for (final engine in kWorkBuiltInCodingEngines)
+                          Container(
+                            key: ValueKey('work-node-popover-engine-${engine.id}'),
+                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: engine.available
+                                  ? scheme.primary.withValues(alpha: dark ? 0.20 : 0.11)
+                                  : scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.85),
+                              borderRadius: MewRadius.rPill,
+                              border: Border.all(
+                                color: engine.available
+                                    ? scheme.primary.withValues(alpha: dark ? 0.42 : 0.28)
+                                    : mew.subtleBorder,
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (engine.available) ...[
+                                  Container(
+                                    width: 5.5,
+                                    height: 5.5,
+                                    decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ],
+                                Text(
+                                  engine.shortName,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: 10.2,
+                                    fontWeight: FontWeight.w700,
+                                    color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
+                                    height: 1.2,
+                                  ),
+                                ),
+                                if (engine.comingSoon) ...[
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    t('即将支持', 'Soon'),
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      fontSize: 9.2,
+                                      fontWeight: FontWeight.w600,
+                                      color: scheme.onSurfaceVariant.withValues(alpha: 0.76),
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  Divider(height: 1, thickness: 0.7, color: mew.cardBorder.withValues(alpha: 0.85)),
+                  Padding(
                     padding: const EdgeInsets.all(6),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
@@ -489,6 +559,24 @@ class _WorkNodePopoverRow extends StatelessWidget {
                               fontSize: 9.5,
                               fontWeight: FontWeight.w700,
                               color: tierColor,
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: scheme.primary.withValues(alpha: dark ? 0.20 : 0.10),
+                            borderRadius: MewRadius.rPill,
+                            border: Border.all(color: scheme.primary.withValues(alpha: 0.28), width: 0.7),
+                          ),
+                          child: Text(
+                            WorkCodingEngine.resolve(node.defaultEngineId).shortName,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
+                              color: scheme.primary,
                               height: 1.2,
                             ),
                           ),

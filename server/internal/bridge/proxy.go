@@ -260,7 +260,7 @@ func (p *Proxy) buildUpstreamRequest(
 		payload = shallowCloneMap(req)
 		payload["store"] = false
 		if reasoning, ok := payload["reasoning"].(map[string]any); ok {
-			effort := normalizeReasoningEffort(asString(reasoning["effort"]))
+			effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
 			if effort == "none" {
 				delete(payload, "reasoning")
 			} else if effort != "" {
@@ -271,7 +271,7 @@ func (p *Proxy) buildUpstreamRequest(
 				}
 				payload["reasoning"] = rClone
 			}
-		} else if effort := normalizeReasoningEffort(asString(payload["reasoning_effort"])); effort != "" {
+		} else if effort := normalizeOutboundReasoningEffort(asString(payload["reasoning_effort"])); effort != "" {
 			delete(payload, "reasoning_effort")
 			if effort == "none" {
 				delete(payload, "reasoning")
@@ -1136,6 +1136,17 @@ func asInt64(v any) int64 {
 		return i
 	default:
 		return 0
+	}
+}
+
+func normalizeOutboundReasoningEffort(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "ultra":
+		return "xhigh"
+	case "middle", "moddle":
+		return "medium"
+	default:
+		return normalizeReasoningEffort(effort)
 	}
 }
 

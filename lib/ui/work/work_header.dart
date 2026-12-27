@@ -3,13 +3,15 @@ import 'package:flutter/material.dart';
 import '../../core/i18n.dart';
 import '../../work/work.dart';
 import '../theme.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/motion.dart';
 
 /// Visually isomorphic with [ChatHeader] for the Antigravity Work Mode stage.
 ///
-/// Features left sidebar/back button, center task title + Node/Repo/Branch
-/// context capsule, and right Chat-switch (`work-header-chat-switch`),
-/// New Task (`work-header-new`), and More overflow (`work-header-more`) controls.
+/// Features left sidebar/back button, center task title + Node/Engine/Repo/Branch
+/// context capsule, and right desktop quick actions, Chat-switch
+/// (`work-header-chat-switch`), New Task (`work-header-new`), and More overflow
+/// (`work-header-more`) controls.
 class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   const WorkHeader({
     super.key,
@@ -23,7 +25,12 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.onSwitchToChat,
     required this.onNewSession,
     required this.onMenu,
+    this.engineLabel = 'Codex',
     this.onDrawer,
+    this.onToggleSidebar,
+    this.sidebarOpen = true,
+    this.onToggleInspector,
+    this.inspectorVisible = true,
     this.onCloseInspector,
     this.onRename,
     this.onContextTap,
@@ -38,12 +45,17 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
 
   final String title;
   final String nodeName;
+  final String engineLabel;
   final String workspaceLabel;
   final String gitBranch;
   final WorkConnectionState connectionState;
   final bool hasSession;
   final bool inInspector;
   final VoidCallback? onDrawer;
+  final VoidCallback? onToggleSidebar;
+  final bool sidebarOpen;
+  final VoidCallback? onToggleInspector;
+  final bool inspectorVisible;
   final VoidCallback? onCloseInspector;
   final VoidCallback? onRename;
   final VoidCallback? onContextTap;
@@ -72,7 +84,8 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     final colors = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final leading = inInspector || onDrawer != null;
+    final isWideDesktop = MediaQuery.sizeOf(context).width >= kDesktopInspectorBreakpoint;
+    final leading = inInspector || onDrawer != null || onToggleSidebar != null;
     final disableAnim = MewMotion.reduceMotion(context);
     final isUltra = executionTier == WorkExecutionTier.ultra;
 
@@ -93,6 +106,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
 
     final contextSummary = [
       if (nodeName.isNotEmpty) nodeName else t('未连接节点', 'No server'),
+      if (engineLabel.trim().isNotEmpty) engineLabel.trim(),
       displayWorkspace,
       if (gitBranch.isNotEmpty) '⎇ $gitBranch',
     ].join(' · ');
@@ -108,27 +122,44 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
             child: Row(
               children: [
                 if (leading) ...[
-                  _WorkHeaderActionButton(
-                    key: ValueKey(inInspector ? 'work-header-back' : 'work-header-drawer'),
-                    tooltip: inInspector ? t('返回任务时间轴', 'Back to timeline') : t('工作区侧栏', 'Workspace sidebar'),
-                    onTap: () => _unfocusAnd(inInspector ? onCloseInspector : onDrawer),
-                    child: AnimatedSwitcher(
-                      duration: disableAnim ? Duration.zero : MewMotion.fast,
-                      child: inInspector
-                          ? Icon(
-                              Icons.arrow_back_rounded,
-                              key: const ValueKey('work-back'),
-                              size: 20,
-                              color: colors.onSurface,
-                            )
-                          : Icon(
-                              Icons.menu_open_rounded,
-                              key: const ValueKey('work-drawer'),
-                              size: 20,
-                              color: colors.onSurface,
-                            ),
+                  if (inInspector)
+                    _WorkHeaderActionButton(
+                      key: const ValueKey('work-header-back'),
+                      tooltip: t('返回任务时间轴', 'Back to timeline'),
+                      onTap: () => _unfocusAnd(onCloseInspector),
+                      child: AnimatedSwitcher(
+                        duration: disableAnim ? Duration.zero : MewMotion.fast,
+                        child: Icon(
+                          Icons.arrow_back_rounded,
+                          key: const ValueKey('work-back'),
+                          size: 20,
+                          color: colors.onSurface,
+                        ),
+                      ),
+                    )
+                  else if (onDrawer != null)
+                    _WorkHeaderActionButton(
+                      key: const ValueKey('work-header-drawer'),
+                      tooltip: t('工作区侧栏', 'Workspace sidebar'),
+                      onTap: () => _unfocusAnd(onDrawer),
+                      child: Icon(
+                        Icons.menu_open_rounded,
+                        key: const ValueKey('work-drawer'),
+                        size: 20,
+                        color: colors.onSurface,
+                      ),
+                    )
+                  else
+                    _WorkHeaderActionButton(
+                      key: const ValueKey('work-header-toggle-sidebar'),
+                      tooltip: sidebarOpen ? t('收起侧栏', 'Hide sidebar') : t('展开侧栏', 'Show sidebar'),
+                      onTap: () => _unfocusAnd(onToggleSidebar),
+                      child: Icon(
+                        sidebarOpen ? Icons.menu_open_rounded : Icons.view_sidebar_outlined,
+                        size: 19.5,
+                        color: colors.onSurface,
+                      ),
                     ),
-                  ),
                   const SizedBox(width: 10),
                 ],
                 Expanded(
@@ -243,6 +274,35 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                   ),
                 ),
                 const SizedBox(width: 8),
+                if (isWideDesktop) ...[
+                  _WorkHeaderActionButton(
+                    key: const ValueKey('work-header-metrics'),
+                    tooltip: t('节点监控', 'Node metrics'),
+                    onTap: () => _unfocusAnd(() => onMenu('metrics')),
+                    child: Icon(Icons.analytics_outlined, size: 18.5, color: colors.onSurface),
+                  ),
+                  const SizedBox(width: 6),
+                  _WorkHeaderActionButton(
+                    key: const ValueKey('work-header-storage'),
+                    tooltip: t('存储管理', 'Storage manager'),
+                    onTap: () => _unfocusAnd(() => onMenu('storage')),
+                    child: Icon(Icons.storage_rounded, size: 18.5, color: colors.onSurface),
+                  ),
+                  const SizedBox(width: 6),
+                  if (onToggleInspector != null) ...[
+                    _WorkHeaderActionButton(
+                      key: const ValueKey('work-header-toggle-inspector'),
+                      tooltip: inspectorVisible ? t('收起检视器', 'Hide inspector') : t('展开检视器', 'Show inspector'),
+                      onTap: () => _unfocusAnd(onToggleInspector),
+                      child: Icon(
+                        inspectorVisible ? Icons.vertical_split_rounded : Icons.vertical_split_outlined,
+                        size: 18.5,
+                        color: inspectorVisible ? colors.primary : colors.onSurface,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                ],
                 _WorkHeaderActionButton(
                   key: const ValueKey('work-header-chat-switch'),
                   tooltip: t('切回聊天', 'Switch to Chat'),
@@ -289,6 +349,8 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
             : (diffCount > 0 ? t('检视器（$diffCount 处变更）', 'Inspector ($diffCount diffs)') : t('检视器', 'Inspector')),
         false,
       ),
+      ('metrics', Icons.analytics_outlined, t('节点监控', 'Node metrics'), false),
+      ('storage', Icons.storage_rounded, t('存储管理', 'Storage manager'), false),
       ('sync', Icons.sync_rounded, t('刷新同步', 'Refresh sync'), false),
       if (hasSession) ('checkpoints', Icons.history_rounded, t('回滚检查点', 'Rollback checkpoint'), false),
       ('node_detail', Icons.dns_outlined, t('节点详情', 'Node details'), false),

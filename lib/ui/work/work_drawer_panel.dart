@@ -390,6 +390,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                       dirty: ws.dirtyCount > 0,
                       onTap: () => work.setWorkspaceFilter(ws.id),
                       onLongPress: () => unawaited(_workspaceMenu(chipContext, work, ws)),
+                      onSecondaryTapUp: (_) => unawaited(_workspaceMenu(chipContext, work, ws)),
                     ),
                   ),
                 ],
@@ -592,133 +593,136 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                     : BorderSide.none,
               ),
               clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: () {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  unawaited(work.openSession(session.id));
-                  work.setMode(AppWorkspaceMode.work);
-                  widget.onClose();
-                },
-                onLongPress: () => unawaited(_sessionMenu(rowContext, work, session)),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          if (session.pinned) ...[
-                            Icon(Icons.push_pin_rounded, size: 12, color: scheme.primary),
-                            const SizedBox(width: 4),
-                          ],
-                          Expanded(
-                            child: Text(
-                              title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontWeight: (selected || highlighted) ? FontWeight.w700 : FontWeight.w600,
-                                fontSize: 13.3,
-                                height: 1.25,
-                              ),
-                            ),
-                          ),
-                          if (pendingApprovals > 0) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              constraints: const BoxConstraints(minWidth: 18),
-                              height: 18,
-                              padding: const EdgeInsets.symmetric(horizontal: 5),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(color: scheme.error, borderRadius: MewRadius.rPill),
+              child: GestureDetector(
+                onSecondaryTapUp: (_) => unawaited(_sessionMenu(rowContext, work, session)),
+                child: InkWell(
+                  onTap: () {
+                    FocusManager.instance.primaryFocus?.unfocus();
+                    unawaited(work.openSession(session.id));
+                    work.setMode(AppWorkspaceMode.work);
+                    widget.onClose();
+                  },
+                  onLongPress: () => unawaited(_sessionMenu(rowContext, work, session)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            if (session.pinned) ...[
+                              Icon(Icons.push_pin_rounded, size: 12, color: scheme.primary),
+                              const SizedBox(width: 4),
+                            ],
+                            Expanded(
                               child: Text(
-                                pendingApprovals > 9 ? '9+' : '$pendingApprovals',
-                                style: TextStyle(color: scheme.onError, fontSize: 10, fontWeight: FontWeight.w800),
+                                title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: (selected || highlighted) ? FontWeight.w700 : FontWeight.w600,
+                                  fontSize: 13.3,
+                                  height: 1.25,
+                                ),
                               ),
                             ),
-                          ] else if (effectiveState.isActive || activeAgents > 0) ...[
-                            const SizedBox(width: 6),
-                            SizedBox(
-                              width: 13,
-                              height: 13,
-                              child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
-                            ),
+                            if (pendingApprovals > 0) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                constraints: const BoxConstraints(minWidth: 18),
+                                height: 18,
+                                padding: const EdgeInsets.symmetric(horizontal: 5),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(color: scheme.error, borderRadius: MewRadius.rPill),
+                                child: Text(
+                                  pendingApprovals > 9 ? '9+' : '$pendingApprovals',
+                                  style: TextStyle(color: scheme.onError, fontSize: 10, fontWeight: FontWeight.w800),
+                                ),
+                              ),
+                            ] else if (effectiveState.isActive || activeAgents > 0) ...[
+                              const SizedBox(width: 6),
+                              SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
+                              ),
+                            ],
                           ],
-                        ],
-                      ),
-                      const SizedBox(height: 4),
-                      Wrap(
-                        spacing: 5,
-                        runSpacing: 3,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                            decoration: BoxDecoration(
-                              color: session.isNoProject
-                                  ? scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.9)
-                                  : mew.accentSoft.withValues(alpha: dark ? 0.65 : 0.85),
-                              borderRadius: MewRadius.rPill,
-                            ),
-                            child: Text(
-                              wsLabel,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                fontSize: 10.2,
-                                fontWeight: FontWeight.w600,
-                                color: session.isNoProject ? scheme.onSurfaceVariant : scheme.primary,
-                                height: 1.2,
+                        ),
+                        const SizedBox(height: 4),
+                        Wrap(
+                          spacing: 5,
+                          runSpacing: 3,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                              decoration: BoxDecoration(
+                                color: session.isNoProject
+                                    ? scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.9)
+                                    : mew.accentSoft.withValues(alpha: dark ? 0.65 : 0.85),
+                                borderRadius: MewRadius.rPill,
                               ),
-                            ),
-                          ),
-                          if (session.gitBranch.isNotEmpty)
-                            Text(
-                              '⎇ ${session.gitBranch}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                                fontSize: 10.4,
-                              ),
-                            ),
-                          if (additions > 0 || deletions > 0)
-                            RichText(
-                              text: TextSpan(
+                              child: Text(
+                                wsLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.labelSmall?.copyWith(
                                   fontSize: 10.2,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                  fontWeight: FontWeight.w600,
+                                  color: session.isNoProject ? scheme.onSurfaceVariant : scheme.primary,
+                                  height: 1.2,
                                 ),
-                                children: [
-                                  TextSpan(
-                                    text: '+$additions',
-                                    style: TextStyle(color: mew.success),
-                                  ),
-                                  const TextSpan(text: ' '),
-                                  TextSpan(
-                                    text: '-$deletions',
-                                    style: TextStyle(color: scheme.error),
-                                  ),
-                                ],
                               ),
                             ),
-                        ],
-                      ),
-                      if (preview.isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
-                            fontSize: 11,
-                            height: 1.25,
-                          ),
+                            if (session.gitBranch.isNotEmpty)
+                              Text(
+                                '⎇ ${session.gitBranch}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: scheme.onSurfaceVariant,
+                                  fontSize: 10.4,
+                                ),
+                              ),
+                            if (additions > 0 || deletions > 0)
+                              RichText(
+                                text: TextSpan(
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: 10.2,
+                                    fontWeight: FontWeight.w700,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                  children: [
+                                    TextSpan(
+                                      text: '+$additions',
+                                      style: TextStyle(color: mew.success),
+                                    ),
+                                    const TextSpan(text: ' '),
+                                    TextSpan(
+                                      text: '-$deletions',
+                                      style: TextStyle(color: scheme.error),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
                         ),
+                        if (preview.isNotEmpty) ...[
+                          const SizedBox(height: 3),
+                          Text(
+                            preview,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                              fontSize: 11,
+                              height: 1.25,
+                            ),
+                          ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -768,6 +772,7 @@ class _WorkspaceChip extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.onLongPress,
+    this.onSecondaryTapUp,
     this.branch = '',
     this.highlighted = false,
     this.dirty = false,
@@ -780,6 +785,7 @@ class _WorkspaceChip extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final GestureTapUpCallback? onSecondaryTapUp;
   final String branch;
   final bool highlighted;
   final bool dirty;
@@ -805,54 +811,57 @@ class _WorkspaceChip extends StatelessWidget {
         side: BorderSide(color: borderColor, width: selected || highlighted ? 1.0 : 0.8),
       ),
       clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: chipKey,
-        onTap: () {
-          unawaited(HapticFeedback.selectionClick());
-          onTap();
-        },
-        onLongPress: onLongPress,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(icon, size: 13.5, color: fg),
-              const SizedBox(width: 4),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 112),
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: fg,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                    fontSize: 11.4,
-                  ),
-                ),
-              ),
-              if (branch.isNotEmpty) ...[
+      child: GestureDetector(
+        onSecondaryTapUp: onSecondaryTapUp,
+        child: InkWell(
+          key: chipKey,
+          onTap: () {
+            unawaited(HapticFeedback.selectionClick());
+            onTap();
+          },
+          onLongPress: onLongPress,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 13.5, color: fg),
                 const SizedBox(width: 4),
                 ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 68),
+                  constraints: const BoxConstraints(maxWidth: 112),
                   child: Text(
-                    '⎇ $branch',
+                    label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.labelSmall?.copyWith(color: fg.withValues(alpha: 0.78), fontSize: 10.0),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: fg,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                      fontSize: 11.4,
+                    ),
                   ),
                 ),
+                if (branch.isNotEmpty) ...[
+                  const SizedBox(width: 4),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 68),
+                    child: Text(
+                      '⎇ $branch',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(color: fg.withValues(alpha: 0.78), fontSize: 10.0),
+                    ),
+                  ),
+                ],
+                if (dirty) ...[
+                  const SizedBox(width: 4),
+                  Container(
+                    width: 5.5,
+                    height: 5.5,
+                    decoration: BoxDecoration(color: mew.warning, shape: BoxShape.circle),
+                  ),
+                ],
               ],
-              if (dirty) ...[
-                const SizedBox(width: 4),
-                Container(
-                  width: 5.5,
-                  height: 5.5,
-                  decoration: BoxDecoration(color: mew.warning, shape: BoxShape.circle),
-                ),
-              ],
-            ],
+            ),
           ),
         ),
       ),
@@ -950,7 +959,18 @@ class _WorkCompactFooter extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 2),
+          IconButton(
+            key: const ValueKey('work-drawer-storage'),
+            tooltip: t('存储与缓存管理', 'Storage & cache'),
+            visualDensity: VisualDensity.compact,
+            onPressed: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              onClose();
+              unawaited(Navigator.of(context).pushNamed('/settings/storage'));
+            },
+            icon: Icon(Icons.storage_rounded, size: 18.5, color: scheme.onSurfaceVariant),
+          ),
           Stack(
             clipBehavior: Clip.none,
             children: [

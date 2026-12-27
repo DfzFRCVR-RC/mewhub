@@ -394,14 +394,16 @@ class MewPillBadge extends StatelessWidget {
             Icon(icon, size: compact ? 12 : 13.5, color: fg),
             SizedBox(width: compact ? 4 : 5),
           ],
-          Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: (compact ? theme.textTheme.labelSmall : theme.textTheme.labelMedium)?.copyWith(
-              color: fg,
-              fontWeight: FontWeight.w600,
-              height: 1.1,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: (compact ? theme.textTheme.labelSmall : theme.textTheme.labelMedium)?.copyWith(
+                color: fg,
+                fontWeight: FontWeight.w600,
+                height: 1.1,
+              ),
             ),
           ),
         ],

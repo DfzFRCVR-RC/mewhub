@@ -93,6 +93,9 @@ func (s *Server) discoverSkills(workspaceID string) []SkillItem {
 }
 
 func (s *Server) discoverSkillsLocked(workspaceID string) []SkillItem {
+	if s.paths.SkillsDir != "" {
+		_ = os.MkdirAll(s.paths.SkillsDir, 0o755)
+	}
 	disabled := s.loadDisabledSkillsLocked()
 
 	bySlug := make(map[string]SkillItem)
@@ -141,8 +144,12 @@ func (s *Server) discoverSkillsLocked(workspaceID string) []SkillItem {
 	// Priority: custom/vault > workspace > ~/.codex/skills
 	scanDir(s.paths.SkillsDir, "custom")
 
-	if strings.TrimSpace(workspaceID) != "" {
-		if ws, err := s.resolveWorkspace(workspaceID); err == nil {
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == NoProjectWorkspaceID || wsID == "." {
+		wsID = ""
+	}
+	if wsID != "" {
+		if ws, err := s.resolveWorkspace(wsID); err == nil {
 			scanDir(filepath.Join(ws.Path, ".agents", "skills"), "workspace")
 			scanDir(filepath.Join(ws.Path, ".codex", "skills"), "workspace")
 			scanDir(filepath.Join(ws.Path, "skills"), "workspace")

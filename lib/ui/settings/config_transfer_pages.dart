@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -7,6 +10,7 @@ import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/i18n.dart';
+import '../../core/util.dart';
 import '../../data/config_transfer.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
@@ -259,7 +263,8 @@ class _FrameDots extends StatelessWidget {
   }
 }
 
-/// Scans the looping config codes, then asks before applying them.
+/// Scans the looping config codes (or accepts pasted frames / JSON on Windows/Linux),
+/// then asks before applying them.
 class ConfigQrReceivePage extends StatefulWidget {
   const ConfigQrReceivePage({super.key});
 
@@ -268,14 +273,29 @@ class ConfigQrReceivePage extends StatefulWidget {
 }
 
 class _ConfigQrReceivePageState extends State<ConfigQrReceivePage> {
-  final _controller = MobileScannerController(formats: const [BarcodeFormat.qrCode]);
+  static bool get _supportsScanner => !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+  static bool get _supportsTorch => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
+  MobileScannerController? _controller;
+  TextEditingController? _pasteController;
   final _assembler = TransferAssembler();
   bool _done = false;
   String? _hint;
 
   @override
+  void initState() {
+    super.initState();
+    if (_supportsScanner) {
+      _controller = MobileScannerController(formats: const [BarcodeFormat.qrCode]);
+    } else {
+      _pasteController = TextEditingController();
+    }
+  }
+
+  @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
+    _pasteController?.dispose();
     super.dispose();
   }
 
@@ -292,20 +312,76 @@ class _ConfigQrReceivePageState extends State<ConfigQrReceivePage> {
     if (!changed) return;
     HapticFeedback.selectionClick();
     setState(() => _hint = null);
-    if (_assembler.isComplete) _finish();
+    if (_assembler.isComplete) unawaited(_finish());
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text;
+    if (text == null || text.trim().isEmpty || !mounted) return;
+    _pasteController?.text = text.trim();
+    setState(() => _hint = null);
+  }
+
+  Future<void> _submitPasted() async {
+    if (_done) return;
+    final raw = _pasteController?.text.trim() ?? '';
+    if (raw.isEmpty) {
+      setState(() => _hint = t('请先粘贴 MEWCFG1 二维码片段或配置 JSON', 'Paste MEWCFG1 frames or config JSON first'));
+      return;
+    }
+
+    if (raw.startsWith('{')) {
+      try {
+        final decoded = asMapOrNull(jsonDecode(raw));
+        if (decoded == null ||
+            (!decoded.containsKey('providers') &&
+                !decoded.containsKey('assistants') &&
+                !decoded.containsKey('_transfer'))) {
+          setState(() => _hint = t('JSON 不是有效的 MewHub 配置格式', 'JSON is not a valid MewHub configuration'));
+          return;
+        }
+        _done = true;
+        final applied = await confirmAndApplyTransfer(context, decoded);
+        if (!mounted) return;
+        if (applied) {
+          Navigator.of(context).pop(true);
+        } else {
+          _done = false;
+        }
+      } catch (e) {
+        if (mounted) setState(() => _hint = t('JSON 解析失败：$e', 'Failed to parse JSON: $e'));
+      }
+      return;
+    }
+
+    final tokens = raw.split(RegExp(r'\s+')).where((e) => e.isNotEmpty);
+    var added = 0;
+    for (final token in tokens) {
+      if (ConfigTransfer.looksLikeFrame(token) && _assembler.add(token)) added++;
+    }
+    if (added == 0 && !_assembler.isComplete) {
+      setState(() => _hint = t('未识别到有效的 MEWCFG1 配置二维码片段', 'No valid MEWCFG1 config frames found'));
+      return;
+    }
+    _pasteController?.clear();
+    setState(() => _hint = null);
+    if (_assembler.isComplete) {
+      await _finish();
+    }
   }
 
   Future<void> _finish() async {
     _done = true;
-    await _controller.stop();
+    await _controller?.stop();
     final Map<String, dynamic> json;
     try {
       json = _assembler.decode();
     } catch (e) {
       _assembler.reset();
       _done = false;
-      await _controller.start();
-      if (mounted) setState(() => _hint = t('数据校验失败，请重新扫描：$e', 'Data check failed, scan again: $e'));
+      await _controller?.start();
+      if (mounted) setState(() => _hint = t('数据校验失败，请重试：$e', 'Data check failed, try again: $e'));
       return;
     }
     if (!mounted) return;
@@ -317,12 +393,15 @@ class _ConfigQrReceivePageState extends State<ConfigQrReceivePage> {
       _assembler.reset();
       _done = false;
       setState(() {});
-      await _controller.start();
+      await _controller?.start();
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null) return _buildDesktopFallback(context);
+
     final size = MediaQuery.sizeOf(context);
     final reduce = MediaQuery.of(context).disableAnimations;
     final box = size.shortestSide * 0.72;
@@ -337,17 +416,18 @@ class _ConfigQrReceivePageState extends State<ConfigQrReceivePage> {
         foregroundColor: Colors.white,
         title: Text(t('扫码接收配置', 'Scan config')),
         actions: [
-          IconButton(
-            tooltip: t('手电筒', 'Torch'),
-            icon: const Icon(Icons.flashlight_on_rounded),
-            onPressed: () => _controller.toggleTorch(),
-          ),
+          if (_supportsTorch)
+            IconButton(
+              tooltip: t('手电筒', 'Torch'),
+              icon: const Icon(Icons.flashlight_on_rounded),
+              onPressed: () => controller.toggleTorch(),
+            ),
         ],
       ),
       body: Stack(
         children: [
           MobileScanner(
-            controller: _controller,
+            controller: controller,
             scanWindow: window,
             onDetect: _onDetect,
             errorBuilder: (context, error) => Center(
@@ -438,6 +518,139 @@ class _ConfigQrReceivePageState extends State<ConfigQrReceivePage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDesktopFallback(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final tt = Theme.of(context).textTheme;
+    final count = _assembler.count;
+    final got = _assembler.receivedIndices;
+    return Scaffold(
+      appBar: AppBar(title: Text(t('导入配置文本', 'Import config text'))),
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 600),
+            child: Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                color: mew.cardSurface,
+                borderRadius: MewRadius.rXl,
+                border: Border.all(color: mew.cardBorder),
+                boxShadow: MewShadows.soft(context),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const IconBadge(Icons.qr_code_scanner_rounded, size: 44),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(t('桌面端配置导入', 'Desktop config import'), style: tt.titleMedium),
+                            const SizedBox(height: 2),
+                            Text(
+                              t(
+                                'Windows / Linux 暂不支持相机扫码，请粘贴一条或多条 MEWCFG1 二维码文本（以换行或空格分隔），或直接粘贴配置 JSON。',
+                                'Camera scanning is not available on Windows / Linux. Paste one or more MEWCFG1 frames (separated by spaces or newlines), or raw config JSON.',
+                              ),
+                              style: tt.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (count > 0) ...[
+                    const SizedBox(height: 16),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: mew.accentSoft,
+                        borderRadius: MewRadius.rMd,
+                        border: Border.all(color: mew.cardBorder),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  t(
+                                    '已收集 ${got.length} / $count 个片段，请继续粘贴其余片段',
+                                    '${got.length} of $count frames collected, paste remaining frames',
+                                  ),
+                                  key: const ValueKey('config-scan-progress'),
+                                  style: tt.labelLarge?.copyWith(color: scheme.onSurface),
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: () => setState(() {
+                                  _assembler.reset();
+                                  _hint = null;
+                                }),
+                                child: Text(t('重置', 'Reset')),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          LinearProgressIndicator(
+                            value: _assembler.progress,
+                            minHeight: 6,
+                            borderRadius: MewRadius.rPill,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 18),
+                  TextField(
+                    key: const ValueKey('config-qr-desktop-input'),
+                    controller: _pasteController,
+                    minLines: 6,
+                    maxLines: 12,
+                    autofocus: true,
+                    onChanged: (_) {
+                      if (_hint != null) setState(() => _hint = null);
+                    },
+                    decoration: InputDecoration(
+                      labelText: t('MEWCFG1 文本或配置 JSON', 'MEWCFG1 frames or config JSON'),
+                      hintText: 'MEWCFG1:...\n{\n  "providers": [...]\n}',
+                      errorText: _hint,
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Row(
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: _pasteFromClipboard,
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
+                        label: Text(t('从剪贴板粘贴', 'Paste')),
+                      ),
+                      const Spacer(),
+                      FilledButton.icon(
+                        key: const ValueKey('config-qr-desktop-submit'),
+                        onPressed: _submitPasted,
+                        icon: const Icon(Icons.download_done_rounded, size: 18),
+                        label: Text(t('解析并导入', 'Decode & import')),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
