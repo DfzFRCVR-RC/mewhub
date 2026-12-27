@@ -263,11 +263,81 @@ func IsCollabItemType(itemType string) bool {
 	}
 }
 
+// CleanCollabAgentName strips leading "/root/" or "/" path prefixes from collab agent names.
+func CleanCollabAgentName(raw string) string {
+	s := strings.TrimSpace(raw)
+	for {
+		if strings.HasPrefix(s, "/root/") {
+			s = strings.TrimPrefix(s, "/root/")
+			continue
+		}
+		if strings.HasPrefix(s, "/") {
+			s = strings.TrimLeft(s, "/")
+			continue
+		}
+		break
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractReceiverThreadIDs(item map[string]any) []string {
+	if item == nil {
+		return nil
+	}
+	var raw any
+	if v, ok := item["receiverThreadIds"]; ok && v != nil {
+		raw = v
+	} else if v, ok := item["receiver_thread_ids"]; ok && v != nil {
+		raw = v
+	}
+	var out []string
+	switch list := raw.(type) {
+	case []string:
+		for _, s := range list {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+	case []any:
+		for _, el := range list {
+			if s, ok := el.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+	case string:
+		if t := strings.TrimSpace(list); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// CanonicalCollabAgentID derives a stable canonical agent ID across spawn/send_input/wait/close_agent.
+func CanonicalCollabAgentID(itemID string, item map[string]any, fallbackName string) string {
+	if recv := extractReceiverThreadIDs(item); len(recv) == 1 && recv[0] != "" {
+		return recv[0]
+	}
+	agentPath := strings.TrimLeft(strings.TrimSpace(firstString(item, "agentPath", "agent_path")), "/")
+	if agentPath != "" {
+		return "collab:" + agentPath
+	}
+	if strings.TrimSpace(itemID) != "" {
+		return strings.TrimSpace(itemID)
+	}
+	clean := CleanCollabAgentName(fallbackName)
+	if clean == "" {
+		clean = "Sub-Agent"
+	}
+	return "agent_sub_" + clean
+}
+
 // BuildCollabAgentPayload converts a Codex collab/subagent item into an AgentRecord-compatible event payload.
 func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]any, status string) map[string]any {
 	now := time.Now().UnixMilli()
 	agentPath := firstString(item, "agentPath", "agent_path")
-	name := firstString(item, "name", "agentName", "agent_name", "role", "tool", "title", "agentPath", "agent_path")
+	name := CleanCollabAgentName(firstString(item, "name", "agentName", "agent_name", "role", "tool", "title", "agentPath", "agent_path"))
 	if name == "" {
 		name = "Sub-Agent"
 	}
@@ -285,10 +355,7 @@ func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]a
 	if runes := []rune(out); len(runes) > 8000 {
 		out = string(runes[:8000]) + "…"
 	}
-	agentID := itemID
-	if agentID == "" {
-		agentID = "agent_sub_" + name
-	}
+	agentID := CanonicalCollabAgentID(itemID, item, name)
 	payload := map[string]any{
 		"agent_id":        agentID,
 		"session_id":      sessionID,

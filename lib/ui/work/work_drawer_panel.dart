@@ -11,6 +11,7 @@ import '../chat/compact_popover.dart';
 import '../pages/data_management_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/motion.dart';
 import 'work_node_detail_page.dart';
 import 'work_node_switcher_popover.dart';
@@ -66,14 +67,21 @@ class WorkDrawerPanel extends StatefulWidget {
   final bool embedded;
   final VoidCallback onClose;
 
+  static final Map<String, bool> _persistedExpandedOverrides = {};
+  static final Set<String> _persistedShowAllFolders = {};
+
+  @visibleForTesting
+  static void resetPersistedStateForTest() {
+    _persistedExpandedOverrides.clear();
+    _persistedShowAllFolders.clear();
+  }
+
   @override
   State<WorkDrawerPanel> createState() => _WorkDrawerPanelState();
 }
 
 class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
   final _searchCtrl = TextEditingController();
-  final Map<String, bool> _expandedOverrides = {};
-  final Set<String> _showAllFolders = {};
 
   String? _menuOpenId;
   String? _workspaceMenuOpenId;
@@ -105,21 +113,53 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
   String _stateKey(String nodeId, String folderId) => '$nodeId::$folderId';
 
   bool _isFolderExpanded(String nodeId, String folderId, bool defaultExpanded) =>
-      _expandedOverrides[_stateKey(nodeId, folderId)] ?? defaultExpanded;
+      WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folderId)] ?? defaultExpanded;
 
-  void _toggleFolderExpanded(String nodeId, String folderId, bool currentExpanded) {
+  void _toggleFolderExpanded(
+    String nodeId,
+    String folderId,
+    bool currentExpanded, {
+    required bool isSingleAccordion,
+    required List<_FolderGroup> folders,
+  }) {
     unawaited(HapticFeedback.selectionClick());
+    final nextExpanded = !currentExpanded;
+    final prefix = '$nodeId::';
     setState(() {
-      _expandedOverrides[_stateKey(nodeId, folderId)] = !currentExpanded;
+      if (nextExpanded && isSingleAccordion) {
+        for (final key in WorkDrawerPanel._persistedExpandedOverrides.keys.toList()) {
+          if (key.startsWith(prefix)) {
+            WorkDrawerPanel._persistedExpandedOverrides[key] = false;
+          }
+        }
+        for (final folder in folders) {
+          WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folder.id)] = false;
+        }
+      }
+      WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folderId)] = nextExpanded;
     });
   }
 
-  void _toggleAllFolders(String nodeId, List<_FolderGroup> folders, bool allExpanded) {
+  void _toggleAllFolders(
+    String nodeId,
+    List<_FolderGroup> folders,
+    bool allExpanded, {
+    required bool isSingleAccordion,
+  }) {
     unawaited(HapticFeedback.selectionClick());
     setState(() {
       final target = !allExpanded;
+      if (isSingleAccordion && target) {
+        for (final folder in folders) {
+          WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folder.id)] = false;
+        }
+        if (folders.isNotEmpty) {
+          WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folders.first.id)] = true;
+        }
+        return;
+      }
       for (final folder in folders) {
-        _expandedOverrides[_stateKey(nodeId, folder.id)] = target;
+        WorkDrawerPanel._persistedExpandedOverrides[_stateKey(nodeId, folder.id)] = target;
       }
     });
   }
@@ -739,7 +779,9 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final activeNode = work.activeNode;
     final workspaces = work.activeWorkspaces;
     final query = _searchCtrl.text.trim().toLowerCase();
-    final isDesktop = widget.embedded || MediaQuery.sizeOf(context).width >= 900;
+    final isDesktop = widget.embedded || MediaQuery.sizeOf(context).width >= kDesktopSidebarBreakpoint;
+    final isSingleAccordion =
+        !widget.embedded && !MewDesktop.isDesktop && MediaQuery.sizeOf(context).width < kDesktopSidebarBreakpoint;
     final previewLimit = isDesktop ? 5 : 3;
 
     final nodeSessions = activeNode == null ? const <WorkSession>[] : work.sessionsForNode(activeNode.id);
@@ -828,19 +870,27 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                   ),
                 ),
                 const SizedBox(width: 2),
-                IconButton(
-                  key: const ValueKey('work-drawer-toggle-all-folders'),
-                  tooltip: allExpanded ? t('全部折起', 'Collapse all') : t('全部展开', 'Expand all'),
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-                  padding: EdgeInsets.zero,
-                  onPressed: allFolders.isEmpty ? null : () => _toggleAllFolders(activeNodeId, allFolders, allExpanded),
-                  icon: Icon(
-                    allExpanded ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
-                    size: 17.5,
-                    color: scheme.onSurfaceVariant,
+                if (!isSingleAccordion)
+                  IconButton(
+                    key: const ValueKey('work-drawer-toggle-all-folders'),
+                    tooltip: allExpanded ? t('全部折起', 'Collapse all') : t('全部展开', 'Expand all'),
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                    padding: EdgeInsets.zero,
+                    onPressed: allFolders.isEmpty
+                        ? null
+                        : () => _toggleAllFolders(
+                            activeNodeId,
+                            allFolders,
+                            allExpanded,
+                            isSingleAccordion: isSingleAccordion,
+                          ),
+                    icon: Icon(
+                      allExpanded ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
+                      size: 17.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
-                ),
                 IconButton(
                   key: const ValueKey('work-drawer-archived'),
                   tooltip: t('已归档任务', 'Archived tasks'),
@@ -968,8 +1018,10 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                             work: work,
                             nodeId: activeNodeId,
                             folder: visibleFolders[index],
+                            allFolders: allFolders,
                             query: query,
                             defaultExpanded: isDesktop,
+                            isSingleAccordion: isSingleAccordion,
                             previewLimit: previewLimit,
                           ),
                         ),
@@ -1007,8 +1059,8 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
           key: ValueKey('work-activity-item-${s.id}'),
           onTap: () {
             FocusManager.instance.primaryFocus?.unfocus();
-            unawaited(work.openSession(s.id));
             work.setMode(AppWorkspaceMode.work);
+            unawaited(work.openSession(s.id));
             if (!widget.embedded) widget.onClose();
           },
           child: Padding(
@@ -1115,8 +1167,10 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     required WorkAppState work,
     required String nodeId,
     required _FolderGroup folder,
+    required List<_FolderGroup> allFolders,
     required String query,
     required bool defaultExpanded,
+    required bool isSingleAccordion,
     required int previewLimit,
   }) {
     final theme = Theme.of(context);
@@ -1126,7 +1180,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final stateKey = _stateKey(nodeId, folder.id);
     final isSearching = query.isNotEmpty;
     final expanded = isSearching || _isFolderExpanded(nodeId, folder.id, defaultExpanded);
-    final showAll = isSearching || _showAllFolders.contains(stateKey);
+    final showAll = isSearching || WorkDrawerPanel._persistedShowAllFolders.contains(stateKey);
     final hovered = _hoveredFolderId == folder.id;
     final menuOpen = _workspaceMenuOpenId == folder.id;
 
@@ -1207,7 +1261,15 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                   child: InkWell(
                     key: ValueKey('work-folder-${folder.id}'),
                     hoverColor: scheme.primary.withValues(alpha: dark ? 0.10 : 0.05),
-                    onTap: isSearching ? null : () => _toggleFolderExpanded(nodeId, folder.id, expanded),
+                    onTap: isSearching
+                        ? null
+                        : () => _toggleFolderExpanded(
+                            nodeId,
+                            folder.id,
+                            expanded,
+                            isSingleAccordion: isSingleAccordion,
+                            folders: allFolders,
+                          ),
                     onLongPress: () => unawaited(_folderMenu(headerContext, work, folder)),
                     child: Padding(
                       padding: const EdgeInsets.fromLTRB(0, 8, 5, 8),
@@ -1574,9 +1636,9 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             unawaited(HapticFeedback.selectionClick());
             setState(() {
               if (showAll) {
-                _showAllFolders.remove(stateKey);
+                WorkDrawerPanel._persistedShowAllFolders.remove(stateKey);
               } else {
-                _showAllFolders.add(stateKey);
+                WorkDrawerPanel._persistedShowAllFolders.add(stateKey);
               }
             });
           },
@@ -1692,8 +1754,8 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                     hoverColor: scheme.primary.withValues(alpha: dark ? 0.10 : 0.05),
                     onTap: () {
                       FocusManager.instance.primaryFocus?.unfocus();
-                      unawaited(work.openSession(session.id));
                       work.setMode(AppWorkspaceMode.work);
+                      unawaited(work.openSession(session.id));
                       if (!widget.embedded) widget.onClose();
                     },
                     onLongPress: () => unawaited(_sessionMenu(rowContext, work, session)),
@@ -2159,14 +2221,18 @@ class _PulsingDotState extends State<_PulsingDot> with SingleTickerProviderState
 
   @override
   Widget build(BuildContext context) {
-    final opacity = _opacity;
     final dot = Container(
       width: 7.5,
       height: 7.5,
       decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
     );
-    if (opacity == null) return dot;
-    return FadeTransition(opacity: opacity, child: dot);
+    final opacity = _opacity;
+    if (opacity == null || MewMotion.reduceMotion(context)) {
+      return dot;
+    }
+    return RepaintBoundary(
+      child: FadeTransition(opacity: opacity, child: dot),
+    );
   }
 }
 

@@ -50,6 +50,7 @@ type Proxy struct {
 	proxyMu              sync.RWMutex
 	defaultUpstreamProxy string
 	proxyClients         map[string]*http.Client
+	webMCPOpts           WebMCPOptions
 
 	stickyMu  sync.Mutex
 	stickyIdx map[string]int
@@ -90,6 +91,7 @@ func NewProxy(
 	mux.HandleFunc("POST /p/{provider_id}/v1/chat/completions", p.handleChatCompletions)
 	mux.HandleFunc("POST /p/{provider_id}/v1/messages", p.handleAnthropicMessages)
 	mux.HandleFunc("POST /p/{provider_id}/v1beta/models/{model_action}", p.handleGeminiGenerateContent)
+	mux.HandleFunc("/mcp/mewhub_web", p.handleBuiltinWebMCP)
 	mux.HandleFunc("/mcp/{mcp_id}", p.handleMCP)
 	mux.HandleFunc("/mcp/{mcp_id}/{rest...}", p.handleMCP)
 	p.mux = mux

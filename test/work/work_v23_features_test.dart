@@ -551,8 +551,10 @@ void main() {
     });
   });
 
-  group('WorkSubagentChatPage read-only view & sibling switcher', () {
-    testWidgets('fetches agent events, switches siblings, and preserves read-only bar & back button', (tester) async {
+  group('WorkSubagentChatPage read-only chat layout', () {
+    testWidgets('fetches agent events, omits sibling chips, and renders prompt, steps, transcript, and read-only bar', (
+      tester,
+    ) async {
       final h = await tester.runAsync(_createHarness);
       final node = WorkNode(id: 'node-1', name: 'Tokyo VPS', address: 'tokyo.example.com');
       final session = WorkSession(id: 'sess-sub', nodeId: node.id, workspacePath: '_none', title: 'Main Task');
@@ -579,9 +581,17 @@ void main() {
         agentEventsById: {
           'ag-a': const [
             WorkEvent(
-              eventId: 'ea-1',
+              eventId: 'ea-0',
               sessionId: 'sess-sub',
               seq: 1,
+              tsMs: 990,
+              type: 'reasoning.completed',
+              payload: {'item_id': 'rs-a1', 'text': 'Inspecting schema constraints'},
+            ),
+            WorkEvent(
+              eventId: 'ea-1',
+              sessionId: 'sess-sub',
+              seq: 2,
               tsMs: 1000,
               type: 'message.completed',
               payload: {'text': 'Subagent A transcript content'},
@@ -643,15 +653,24 @@ void main() {
       );
       await _pumpUntil(tester, () => find.textContaining('Subagent A transcript content').evaluate().isNotEmpty);
 
+      // Top sibling-switcher chip bar is removed in v2.3.1.
+      expect(find.byKey(const ValueKey('subagent-chip-ag-a')), findsNothing);
+      expect(find.byKey(const ValueKey('subagent-chip-ag-b')), findsNothing);
+
+      // Redesigned read-only chat layout: prompt bubble, collapsible 执行步骤, transcript, read-only bar & back buttons.
+      expect(find.byKey(const ValueKey('subagent-prompt-bubble')), findsOneWidget);
+      expect(find.text('Design schema'), findsOneWidget);
+      final stepsToggle = find.byKey(const ValueKey('subagent-steps-toggle'));
+      expect(stepsToggle, findsOneWidget);
+      expect(find.textContaining('执行步骤'), findsOneWidget);
+      await tester.tap(stepsToggle);
+      await _frames(tester, 8);
+      expect(find.byType(WorkReasoningTile), findsOneWidget);
+
+      expect(find.textContaining('Subagent A transcript content'), findsOneWidget);
       expect(find.byKey(const ValueKey('subagent-readonly-bar')), findsOneWidget);
       expect(find.byKey(const ValueKey('subagent-back-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('subagent-readonly-back')), findsOneWidget);
-      expect(find.byKey(const ValueKey('subagent-chip-ag-a')), findsOneWidget);
-      expect(find.byKey(const ValueKey('subagent-chip-ag-b')), findsOneWidget);
-
-      await tester.tap(find.byKey(const ValueKey('subagent-chip-ag-b')));
-      await _pumpUntil(tester, () => find.textContaining('Subagent B completed transcript').evaluate().isNotEmpty);
-      expect(find.textContaining('Subagent B completed transcript'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
   });

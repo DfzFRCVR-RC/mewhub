@@ -1038,8 +1038,9 @@ class WorkSessionController extends ChangeNotifier {
 /// 2. Node's remembered `defaultModelRef` (if resolvable in [settings] or when no
 ///    local chat models exist), else the most recently updated session in
 ///    [nodeSessions] with a non-empty `modelRef`.
-/// 3. Concrete fallback from [settings]: `lastChatModelId`, `chatModelId`, first
-///    enabled chat model, then first chat model overall.
+/// 3. Concrete fallback from [settings] (preferring [allowedProviderIds] when
+///    non-empty): `lastChatModelId`, `chatModelId`, first enabled chat model,
+///    then first chat model overall.
 /// 4. Empty string only when zero models exist in [settings].
 String resolveEffectiveWorkModelRef(
   AppSettings settings, {
@@ -1047,6 +1048,7 @@ String resolveEffectiveWorkModelRef(
   WorkSession? session,
   WorkNode? node,
   List<WorkSession> nodeSessions = const [],
+  Set<String>? allowedProviderIds,
 }) {
   final currentRef = (controller?.session.modelRef ?? '').trim().isNotEmpty
       ? controller!.session.modelRef.trim()
@@ -1068,9 +1070,31 @@ String resolveEffectiveWorkModelRef(
     }
   }
 
-  final hasLocalChatModels = settings.allModels(type: ModelType.chat, enabledOnly: false).isNotEmpty;
+  final scoped = allowedProviderIds != null && allowedProviderIds.isNotEmpty;
+  final allChat = settings.allModels(type: ModelType.chat);
+  final allChatIncludingDisabled = settings.allModels(type: ModelType.chat, enabledOnly: false);
+  final hasLocalChatModels = allChatIncludingDisabled.isNotEmpty;
+
+  bool refAllowedByScope(String ref) {
+    if (!scoped) return true;
+    final localId = resolveLocalModelId(settings, ref);
+    if (localId != null) {
+      final found = settings.findModel(localId);
+      return found != null && allowedProviderIds.contains(found.provider.id);
+    }
+    final slash = ref.indexOf('/');
+    if (slash > 0 && slash < ref.length - 1) {
+      final prefix = ref.substring(0, slash);
+      final isUnimportedLocal = settings.providers.any((p) => p.id == prefix) && !allowedProviderIds.contains(prefix);
+      return !isUnimportedLocal;
+    }
+    return !hasLocalChatModels;
+  }
+
   final nodeRef = node?.defaultModelRef.trim() ?? '';
-  if (nodeRef.isNotEmpty && (resolveLocalModelId(settings, nodeRef) != null || !hasLocalChatModels)) {
+  if (nodeRef.isNotEmpty &&
+      (resolveLocalModelId(settings, nodeRef) != null || !hasLocalChatModels || (scoped && nodeRef.contains('/'))) &&
+      refAllowedByScope(nodeRef)) {
     return canonicalWorkModelRef(settings, nodeRef);
   }
 
@@ -1080,17 +1104,26 @@ String resolveEffectiveWorkModelRef(
       final ref = s.modelRef.trim();
       if (ref.isEmpty) continue;
       final canonical = canonicalWorkModelRef(settings, ref);
-      if (canonical.isNotEmpty && (!isUuidLike(canonical) || !hasLocalChatModels)) {
+      if (canonical.isNotEmpty && (!isUuidLike(canonical) || !hasLocalChatModels) && refAllowedByScope(canonical)) {
         return canonical;
       }
     }
   }
 
-  final fallbackModel =
-      settings.findModel(settings.lastChatModelId) ??
-      settings.findModel(settings.chatModelId) ??
-      settings.allModels(type: ModelType.chat).firstOrNull ??
-      settings.allModels(type: ModelType.chat, enabledOnly: false).firstOrNull;
+  final candidateLast = settings.findModel(settings.lastChatModelId);
+  final candidateDefault = settings.findModel(settings.chatModelId);
+  final fallbackModel = scoped
+      ? ((candidateLast != null && allowedProviderIds.contains(candidateLast.provider.id) ? candidateLast : null) ??
+            (candidateDefault != null && allowedProviderIds.contains(candidateDefault.provider.id)
+                ? candidateDefault
+                : null) ??
+            allChat.where((e) => allowedProviderIds.contains(e.provider.id)).firstOrNull ??
+            allChatIncludingDisabled.where((e) => allowedProviderIds.contains(e.provider.id)).firstOrNull ??
+            candidateLast ??
+            candidateDefault ??
+            allChat.firstOrNull ??
+            allChatIncludingDisabled.firstOrNull)
+      : (candidateLast ?? candidateDefault ?? allChat.firstOrNull ?? allChatIncludingDisabled.firstOrNull);
   if (fallbackModel != null) {
     return canonicalWorkModelRef(settings, fallbackModel.model.id);
   }

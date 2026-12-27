@@ -876,6 +876,10 @@ class MewTheme {
     );
     final text = base.textTheme.apply(bodyColor: scheme.onSurface, displayColor: scheme.onSurface);
     final popupBg = mewRetint(dark ? MewColors.nightRaised : MewColors.cocoa, accent);
+    final overlaySurface = Color.alphaBlend(
+      scheme.primary.withValues(alpha: dark ? 0.045 : 0.028),
+      Color.alphaBlend(mew.cardSurface.withValues(alpha: dark ? 0.90 : 0.72), mew.elevatedSurface),
+    );
     final hairline = BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.85);
     return base.copyWith(
       extensions: [mew],
@@ -1010,7 +1014,7 @@ class MewTheme {
         borderRadius: MewRadius.rPill,
       ),
       bottomSheetTheme: BottomSheetThemeData(
-        backgroundColor: mew.elevatedSurface,
+        backgroundColor: overlaySurface,
         surfaceTintColor: Colors.transparent,
         showDragHandle: true,
         dragHandleColor: scheme.outline.withValues(alpha: 0.45),
@@ -1019,16 +1023,24 @@ class MewTheme {
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MewRadius.sheet))),
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: mew.elevatedSurface,
+        backgroundColor: overlaySurface,
         surfaceTintColor: Colors.transparent,
         elevation: dark ? 10 : 6,
-        shadowColor: mew.shadowColor.withValues(alpha: dark ? 0.48 : 0.16),
+        shadowColor: mew.shadowColor.withValues(alpha: dark ? 0.45 : 0.14),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        actionsPadding: const EdgeInsets.fromLTRB(20, 12, 20, 18),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(30),
-          side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.85 : 0.65), width: 0.85),
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.96), width: 0.95),
         ),
-        titleTextStyle: text.titleLarge?.copyWith(fontWeight: FontWeight.w700, fontSize: 19),
-        contentTextStyle: text.bodyMedium?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+        titleTextStyle: text.titleMedium?.copyWith(
+          fontSize: 17,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.2,
+          height: 1.35,
+          color: scheme.onSurface,
+        ),
+        contentTextStyle: text.bodyMedium?.copyWith(fontSize: 13.8, color: scheme.onSurfaceVariant, height: 1.5),
       ),
       popupMenuTheme: PopupMenuThemeData(
         color: mew.elevatedSurface,

@@ -193,6 +193,132 @@ Future<void> copyText(BuildContext context, String text) async {
   if (context.mounted) toast(context, t('已复制', 'Copied'));
 }
 
+/// Displays a modal dialog using a GPU-friendly scale (`0.95 -> 1.0`) and fade
+/// transition with a theme-tinted scrim, respecting reduced motion.
+Future<T?> showMewDialog<T>({
+  required BuildContext context,
+  required WidgetBuilder builder,
+  bool barrierDismissible = true,
+  Color? barrierColor,
+  String? barrierLabel,
+  bool useSafeArea = true,
+  bool useRootNavigator = true,
+  RouteSettings? routeSettings,
+  Offset? anchorPoint,
+}) {
+  final theme = Theme.of(context);
+  final dark = theme.brightness == Brightness.dark;
+  final mew = MewThemeColors.resolve(theme);
+  final reduce = MewMotion.reduceMotion(context);
+  final scrim =
+      barrierColor ??
+      Color.alphaBlend(
+        mew.shadowColor.withValues(alpha: dark ? 0.20 : 0.08),
+        Colors.black.withValues(alpha: dark ? 0.50 : 0.26),
+      );
+  final label = barrierLabel ?? MaterialLocalizations.of(context).modalBarrierDismissLabel;
+  final navigator = Navigator.of(context, rootNavigator: useRootNavigator);
+  final themes = InheritedTheme.capture(from: context, to: navigator.context);
+
+  return showGeneralDialog<T>(
+    context: context,
+    barrierDismissible: barrierDismissible,
+    barrierLabel: label,
+    barrierColor: scrim,
+    useRootNavigator: useRootNavigator,
+    routeSettings: routeSettings,
+    anchorPoint: anchorPoint,
+    transitionDuration: MewMotion.duration(context, MewMotion.fast),
+    pageBuilder: (dialogContext, animation, secondaryAnimation) {
+      Widget dialog = Builder(builder: builder);
+      if (useSafeArea) {
+        dialog = SafeArea(child: dialog);
+      }
+      return themes.wrap(dialog);
+    },
+    transitionBuilder: (dialogContext, animation, secondaryAnimation, child) {
+      if (reduce) return child;
+      final curve = animation.status == AnimationStatus.reverse ? MewMotion.exit : MewMotion.decelerate;
+      final curved = animation.drive(CurveTween(curve: curve));
+      final scale = curved.drive(Tween<double>(begin: 0.95, end: 1.0));
+      return FadeTransition(
+        opacity: curved,
+        child: ScaleTransition(scale: scale, child: child),
+      );
+    },
+  );
+}
+
+Widget _dialogTitle(BuildContext context, IconData icon, String title, {Color? color}) {
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
+  final tint = color ?? scheme.primary;
+  return Row(
+    crossAxisAlignment: CrossAxisAlignment.center,
+    children: [
+      IconBadge(icon, color: tint, size: 34, iconSize: 18),
+      const SizedBox(width: 12),
+      Expanded(
+        child: Text(
+          title,
+          style:
+              theme.dialogTheme.titleTextStyle ??
+              theme.textTheme.titleMedium?.copyWith(
+                fontSize: 17,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+                height: 1.35,
+                color: scheme.onSurface,
+              ),
+        ),
+      ),
+    ],
+  );
+}
+
+Widget _dialogCancelButton(BuildContext context, VoidCallback onPressed) {
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
+  final mew = MewThemeColors.resolve(theme);
+  final dark = theme.brightness == Brightness.dark;
+  return TextButton(
+    style: TextButton.styleFrom(
+      minimumSize: const Size(0, 42),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+      foregroundColor: scheme.onSurfaceVariant,
+      backgroundColor: mew.cardSurface.withValues(alpha: dark ? 0.65 : 0.78),
+      shape: StadiumBorder(
+        side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.90 : 0.94), width: 0.9),
+      ),
+      textStyle: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+    ),
+    onPressed: onPressed,
+    child: Text(t('取消', 'Cancel')),
+  );
+}
+
+Widget _dialogConfirmButton(
+  BuildContext context, {
+  required String label,
+  required VoidCallback onPressed,
+  bool destructive = false,
+}) {
+  final theme = Theme.of(context);
+  final scheme = theme.colorScheme;
+  return FilledButton(
+    style: FilledButton.styleFrom(
+      minimumSize: const Size(0, 42),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+      backgroundColor: destructive ? scheme.error : scheme.primary,
+      foregroundColor: destructive ? scheme.onError : scheme.onPrimary,
+      shape: const StadiumBorder(),
+      textStyle: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+    ),
+    onPressed: onPressed,
+    child: Text(label),
+  );
+}
+
 Future<bool> confirm(
   BuildContext context,
   String title, {
@@ -200,23 +326,33 @@ Future<bool> confirm(
   String? ok,
   bool destructive = false,
 }) async {
-  final scheme = Theme.of(context).colorScheme;
-  final r = await showDialog<bool>(
+  final r = await showMewDialog<bool>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
-      content: message == null ? null : Text(message),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text(t('取消', 'Cancel'))),
-        FilledButton(
-          style: destructive
-              ? FilledButton.styleFrom(backgroundColor: scheme.error, foregroundColor: scheme.onError)
-              : null,
-          onPressed: () => Navigator.pop(ctx, true),
-          child: Text(ok ?? t('确定', 'OK')),
+    builder: (ctx) {
+      final scheme = Theme.of(ctx).colorScheme;
+      final accent = destructive ? scheme.error : scheme.primary;
+      return AlertDialog(
+        titlePadding: const EdgeInsets.fromLTRB(24, 22, 24, 0),
+        contentPadding: const EdgeInsets.fromLTRB(24, 14, 24, 8),
+        title: _dialogTitle(
+          ctx,
+          destructive ? Icons.delete_outline_rounded : Icons.help_outline_rounded,
+          title,
+          color: accent,
         ),
-      ],
-    ),
+        content: message == null ? null : Text(message),
+        actionsOverflowButtonSpacing: 8,
+        actions: [
+          _dialogCancelButton(ctx, () => Navigator.pop(ctx, false)),
+          _dialogConfirmButton(
+            ctx,
+            label: ok ?? t('确定', 'OK'),
+            destructive: destructive,
+            onPressed: () => Navigator.pop(ctx, true),
+          ),
+        ],
+      );
+    },
   );
   return r ?? false;
 }
@@ -228,28 +364,81 @@ Future<String?> promptText(
   String? hint,
   int maxLines = 1,
   String? ok,
-}) async {
-  final c = TextEditingController(text: initial);
-  final r = await showDialog<String>(
+}) {
+  return showMewDialog<String>(
     context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(title),
-      content: TextField(
-        controller: c,
-        autofocus: false,
-        maxLines: maxLines,
-        minLines: 1,
-        decoration: InputDecoration(hintText: hint),
-        onSubmitted: maxLines == 1 ? (v) => Navigator.pop(ctx, v) : null,
-      ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx), child: Text(t('取消', 'Cancel'))),
-        FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: Text(ok ?? t('确定', 'OK'))),
-      ],
-    ),
+    builder: (_) => _PromptDialog(title: title, initial: initial, hint: hint, maxLines: maxLines, ok: ok),
   );
-  c.dispose();
-  return r;
+}
+
+class _PromptDialog extends StatefulWidget {
+  const _PromptDialog({required this.title, required this.initial, this.hint, this.maxLines = 1, this.ok});
+
+  final String title;
+  final String initial;
+  final String? hint;
+  final int maxLines;
+  final String? ok;
+
+  @override
+  State<_PromptDialog> createState() => _PromptDialogState();
+}
+
+class _PromptDialogState extends State<_PromptDialog> {
+  late final TextEditingController _controller = TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.resolve(theme);
+    const fieldRadius = BorderRadius.all(Radius.circular(14));
+    return AlertDialog(
+      titlePadding: const EdgeInsets.fromLTRB(24, 22, 24, 0),
+      contentPadding: const EdgeInsets.fromLTRB(24, 14, 24, 8),
+      title: _dialogTitle(context, Icons.edit_outlined, widget.title),
+      content: TextField(
+        controller: _controller,
+        autofocus: false,
+        maxLines: widget.maxLines,
+        minLines: 1,
+        decoration: InputDecoration(
+          hintText: widget.hint,
+          filled: true,
+          fillColor: mew.cardSurface,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          border: OutlineInputBorder(
+            borderRadius: fieldRadius,
+            borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: fieldRadius,
+            borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: fieldRadius,
+            borderSide: BorderSide(color: scheme.primary, width: 1.4),
+          ),
+        ),
+        onSubmitted: widget.maxLines == 1 ? (v) => Navigator.pop(context, v) : null,
+      ),
+      actionsOverflowButtonSpacing: 8,
+      actions: [
+        _dialogCancelButton(context, () => Navigator.pop(context)),
+        _dialogConfirmButton(
+          context,
+          label: widget.ok ?? t('确定', 'OK'),
+          onPressed: () => Navigator.pop(context, _controller.text),
+        ),
+      ],
+    );
+  }
 }
 
 /// Elevated hairline card container consistent across chat, settings, providers, and backup views.

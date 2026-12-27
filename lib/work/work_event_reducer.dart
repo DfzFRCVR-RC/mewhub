@@ -129,6 +129,31 @@ abstract final class WorkEventReducer {
       }
     }
 
+    String normalizeNoticeText(String raw) => raw.trim().replaceAll(RegExp(r'\s+'), ' ').toLowerCase();
+
+    bool isLegacyMultiAgentDeprecation(String msg) =>
+        msg.contains('[features].multi_agent') && msg.toLowerCase().contains('deprecated');
+
+    void addNotice(SystemNoticeEntry notice) {
+      final msg = notice.message.trim();
+      if (msg.isEmpty || isLegacyMultiAgentDeprecation(msg)) return;
+      final normMsg = normalizeNoticeText(msg);
+      final normSeverity = notice.severity.trim().toLowerCase();
+      final normTurn = notice.turnId?.trim() ?? '';
+      for (var i = entries.length - 1; i >= 0; i--) {
+        if (suppressedEntryIndices.contains(i)) continue;
+        final prev = entries[i];
+        if (prev is SystemNoticeEntry &&
+            (prev.turnId?.trim() ?? '') == normTurn &&
+            prev.severity.trim().toLowerCase() == normSeverity &&
+            normalizeNoticeText(prev.message) == normMsg) {
+          return;
+        }
+        break;
+      }
+      entries.add(notice);
+    }
+
     void applyToolCallUpdate(String callId, WorkToolCall Function(WorkToolCall existing) transform) {
       final loc = toolLocByCallId[callId];
       if (loc == null) return;
@@ -356,7 +381,7 @@ abstract final class WorkEventReducer {
           if (isFailed) {
             sessionState = WorkSessionState.error;
             if (errMsg.isNotEmpty) {
-              entries.add(
+              addNotice(
                 SystemNoticeEntry(
                   id: 'notice:${ev.eventId}',
                   turnId: ev.turnId,
@@ -379,7 +404,7 @@ abstract final class WorkEventReducer {
           }
           final reason = _extractErrorMessage(p['reason'] ?? p['message']);
           if (reason.isNotEmpty) {
-            entries.add(
+            addNotice(
               SystemNoticeEntry(
                 id: 'notice:${ev.eventId}',
                 turnId: ev.turnId,
@@ -401,7 +426,7 @@ abstract final class WorkEventReducer {
           if (msg.isEmpty) msg = _extractErrorMessage(turnMap['error']);
           if (msg.isEmpty) msg = _extractErrorMessage(turnMap['message']);
           if (msg.isEmpty) msg = 'Turn failed';
-          entries.add(
+          addNotice(
             SystemNoticeEntry(
               id: 'notice:${ev.eventId}',
               turnId: ev.turnId,
@@ -845,7 +870,9 @@ abstract final class WorkEventReducer {
           if (msg.isEmpty) msg = _extractErrorMessage(p['error']);
           if (msg.trim().isEmpty) break;
           final code = asStrOrNull(p['code'])?.trim();
-          if (code == 'worker_idle_sleep' || msg.toLowerCase().contains('entered idle sleep to conserve memory')) {
+          if (code == 'worker_idle_sleep' ||
+              msg.toLowerCase().contains('entered idle sleep to conserve memory') ||
+              isLegacyMultiAgentDeprecation(msg)) {
             break;
           }
           final isRetrying = code == 'codex_retrying' || asBool(p['will_retry']);
@@ -872,7 +899,7 @@ abstract final class WorkEventReducer {
             }
             break;
           }
-          entries.add(
+          addNotice(
             SystemNoticeEntry(
               id: 'notice:${ev.eventId}',
               turnId: ev.turnId,

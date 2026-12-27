@@ -18,6 +18,8 @@ class WorkSlashPalette extends StatefulWidget {
     required this.onSelect,
     this.onHoverIndex,
     this.engineLabel = 'Codex',
+    this.maxHeight = 296.0,
+    this.bottomMargin = 8.0,
   });
 
   final List<WorkSlashCommand> commands;
@@ -25,6 +27,8 @@ class WorkSlashPalette extends StatefulWidget {
   final ValueChanged<WorkSlashCommand> onSelect;
   final ValueChanged<int>? onHoverIndex;
   final String engineLabel;
+  final double maxHeight;
+  final double bottomMargin;
 
   @override
   State<WorkSlashPalette> createState() => _WorkSlashPaletteState();
@@ -32,12 +36,14 @@ class WorkSlashPalette extends StatefulWidget {
 
 class _WorkSlashPaletteState extends State<WorkSlashPalette> {
   final _scrollCtrl = ScrollController();
-  static const double _estimatedRowHeight = 54.0;
+  static const double _estimatedRowHeight = 49.0;
 
   @override
   void didUpdateWidget(covariant WorkSlashPalette oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.activeIndex != widget.activeIndex || oldWidget.commands.length != widget.commands.length) {
+    if (oldWidget.activeIndex != widget.activeIndex ||
+        oldWidget.commands.length != widget.commands.length ||
+        oldWidget.maxHeight != widget.maxHeight) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _scrollActiveIntoView());
     }
   }
@@ -86,95 +92,100 @@ class _WorkSlashPaletteState extends State<WorkSlashPalette> {
     final safeActiveIndex = widget.activeIndex.clamp(0, widget.commands.length - 1);
     const radius = BorderRadius.all(Radius.circular(20));
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 296),
-        child: Container(
-          key: const ValueKey('work-slash-palette'),
-          decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
-          child: Material(
-            color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
-            shape: RoundedRectangleBorder(
-              borderRadius: radius,
-              side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 11, 14, 7),
-                  child: Row(
+    final palette = ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: widget.maxHeight),
+      child: Container(
+        key: const ValueKey('work-slash-palette'),
+        decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
+        child: Material(
+          color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 9, 14, 6),
+                child: Row(
+                  children: [
+                    Text(
+                      'Actions',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontSize: 13.8,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.2,
+                        color: scheme.onSurface,
+                      ),
+                    ),
+                    const SizedBox(width: 7),
+                    Text(
+                      widget.engineLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 11.2,
+                        fontWeight: FontWeight.w600,
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                      ),
+                    ),
+                    const Spacer(),
+                    if (showKeyHint)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.85),
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(color: mew.subtleBorder, width: 0.7),
+                        ),
+                        child: Text(
+                          '↑↓ ⏎',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: 0.6,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  controller: _scrollCtrl,
+                  padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(
-                        'Actions',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontSize: 13.8,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.2,
-                          color: scheme.onSurface,
+                      for (var index = 0; index < widget.commands.length; index++) ...[
+                        if (index > 0) const SizedBox(height: 2),
+                        _SlashCommandRow(
+                          command: widget.commands[index],
+                          active: index == safeActiveIndex,
+                          onHover: () => widget.onHoverIndex?.call(index),
+                          onTap: () {
+                            unawaited(HapticFeedback.selectionClick());
+                            widget.onSelect(widget.commands[index]);
+                          },
                         ),
-                      ),
-                      const SizedBox(width: 7),
-                      Text(
-                        widget.engineLabel,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          fontSize: 11.2,
-                          fontWeight: FontWeight.w600,
-                          color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
-                        ),
-                      ),
-                      const Spacer(),
-                      if (showKeyHint)
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.85),
-                            borderRadius: BorderRadius.circular(7),
-                            border: Border.all(color: mew.subtleBorder, width: 0.7),
-                          ),
-                          child: Text(
-                            '↑↓ ⏎',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                              letterSpacing: 0.6,
-                              color: scheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
+                      ],
                     ],
                   ),
                 ),
-                Flexible(
-                  child: ListView.separated(
-                    controller: _scrollCtrl,
-                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                    shrinkWrap: true,
-                    itemCount: widget.commands.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 2),
-                    itemBuilder: (context, index) {
-                      final cmd = widget.commands[index];
-                      final active = index == safeActiveIndex;
-                      return _SlashCommandRow(
-                        command: cmd,
-                        active: active,
-                        onHover: () => widget.onHoverIndex?.call(index),
-                        onTap: () {
-                          unawaited(HapticFeedback.selectionClick());
-                          widget.onSelect(cmd);
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
+    );
+
+    if (widget.bottomMargin <= 0) return palette;
+    return Padding(
+      padding: EdgeInsets.only(bottom: widget.bottomMargin),
+      child: palette,
     );
   }
 }
@@ -212,22 +223,22 @@ class _SlashCommandRow extends StatelessWidget {
           borderRadius: const BorderRadius.all(Radius.circular(12)),
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
             child: Row(
               children: [
                 Container(
-                  width: 32,
-                  height: 32,
+                  width: 30,
+                  height: 30,
                   decoration: BoxDecoration(
                     color: badgeBg,
-                    borderRadius: const BorderRadius.all(Radius.circular(9)),
+                    borderRadius: const BorderRadius.all(Radius.circular(8)),
                     border: active
                         ? Border.all(color: iconColor.withValues(alpha: dark ? 0.36 : 0.22), width: 0.75)
                         : null,
                   ),
-                  child: Icon(_iconForSlashCommand(command.iconKey), size: 17, color: iconColor),
+                  child: Icon(_iconForSlashCommand(command.iconKey), size: 16, color: iconColor),
                 ),
-                const SizedBox(width: 11),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,

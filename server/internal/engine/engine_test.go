@@ -477,11 +477,14 @@ func TestWriteCodexConfigTOMLPoliciesEffortAndUltra(t *testing.T) {
 		`web_search = "live"`,
 		`model_reasoning_effort = "high"`,
 		`[features]`,
-		`multi_agent = true`,
+		`multi_agent_v2 = true`,
 	} {
 		if !strings.Contains(txtBypass, want) {
 			t.Fatalf("full_bypass config.toml missing %q:\n%s", want, txtBypass)
 		}
+	}
+	if strings.Contains(txtBypass, "\nmulti_agent = true") {
+		t.Fatalf("full_bypass config.toml must not emit deprecated multi_agent = true:\n%s", txtBypass)
 	}
 	if strings.Contains(txtBypass, "network_access = false") {
 		t.Fatalf("full_bypass must NOT disable sandbox network:\n%s", txtBypass)
@@ -662,10 +665,13 @@ func TestMapCodexReasoningEffortAndUltraConfig(t *testing.T) {
 	}
 	ultraRaw, _ := os.ReadFile(ultraPath)
 	ultraTxt := string(ultraRaw)
-	for _, want := range []string{`model_reasoning_effort = "ultra"`, `[features]`, `multi_agent = true`, `web_search = "cached"`, `[sandbox_workspace_write]`, `network_access = false`} {
+	for _, want := range []string{`model_reasoning_effort = "ultra"`, `[features]`, `multi_agent_v2 = true`, `web_search = "cached"`, `[sandbox_workspace_write]`, `network_access = false`} {
 		if !strings.Contains(ultraTxt, want) {
 			t.Fatalf("ultra effort config.toml missing %q:\n%s", want, ultraTxt)
 		}
+	}
+	if strings.Contains(ultraTxt, "\nmulti_agent = true") {
+		t.Fatalf("ultra effort config.toml must use multi_agent_v2 instead of multi_agent:\n%s", ultraTxt)
 	}
 
 	maxHome := t.TempDir()
@@ -704,7 +710,20 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string)
 
 func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 	root := t.TempDir()
-	realRelease := filepath.Join(root, "releases", "2.3.0")
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	goBinDir := filepath.Join(fakeHome, "go", "bin")
+	localBinDir := filepath.Join(fakeHome, ".local", "bin")
+	cargoBinDir := filepath.Join(fakeHome, ".cargo", "bin")
+	nvmOld := filepath.Join(fakeHome, ".nvm", "versions", "node", "v20.9.0", "bin")
+	nvmNew := filepath.Join(fakeHome, ".nvm", "versions", "node", "v22.10.0", "bin")
+	for _, d := range []string{goBinDir, localBinDir, cargoBinDir, nvmOld, nvmNew} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	realRelease := filepath.Join(root, "releases", "2.3.1")
 	realBinDir := filepath.Join(realRelease, "bin")
 	realCodexPath := filepath.Join(realRelease, "codex-path")
 	if err := os.MkdirAll(realBinDir, 0o755); err != nil {
@@ -733,7 +752,8 @@ func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 		t.Fatalf("ResolveCanonicalBinary(%q) = %q, want %q", linkCodex, got, want)
 	}
 
-	// BuildSubprocessEnv must strip CODEX_CLI_PATH and prepend canonical bin + codex-path without duplicates.
+	// BuildSubprocessEnv must strip CODEX_CLI_PATH and prepend canonical bin + codex-path without duplicates,
+	// then append existing standard toolchain dirs (including newest nvm node bin).
 	otherDir := filepath.Join(root, "other-bin")
 	if err := os.MkdirAll(otherDir, 0o755); err != nil {
 		t.Fatalf("mkdir other-bin: %v", err)
@@ -766,12 +786,193 @@ func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 	}
 	wantPrefix := []string{filepath.Dir(want), filepath.Join(filepath.Dir(filepath.Dir(want)), "codex-path"), otherDir}
 	parts := filepath.SplitList(gotPath)
-	if len(parts) != len(wantPrefix) {
-		t.Fatalf("PATH entries = %v, want %v (no duplicates)", parts, wantPrefix)
+	if len(parts) < len(wantPrefix) {
+		t.Fatalf("PATH entries = %v, want prefix %v", parts, wantPrefix)
 	}
 	for i := range wantPrefix {
 		if filepath.Clean(parts[i]) != filepath.Clean(wantPrefix[i]) {
 			t.Fatalf("PATH[%d] = %q, want %q (full=%v)", i, parts[i], wantPrefix[i], parts)
 		}
 	}
+	seen := map[string]bool{}
+	for _, p := range parts {
+		c := filepath.Clean(p)
+		if seen[c] {
+			t.Fatalf("duplicate PATH entry %q in %v", p, parts)
+		}
+		seen[c] = true
+	}
+	for _, wantDir := range []string{goBinDir, localBinDir, cargoBinDir, nvmNew} {
+		if !seen[filepath.Clean(wantDir)] {
+			t.Fatalf("expected toolchain dir %q in PATH %v", wantDir, parts)
+		}
+	}
+	if seen[filepath.Clean(nvmOld)] {
+		t.Fatalf("expected only newest nvm node bin (%q), not %q, in PATH %v", nvmNew, nvmOld, parts)
+	}
 }
+
+func TestV231DefaultAgentsMDChildIsolationCollabAndWarnings(t *testing.T) {
+	// 1. Default CODEX_HOME/AGENTS.md created, updated when managed, preserved when user-authored.
+	home := t.TempDir()
+	if _, err := WriteCodexConfigTOML(LaunchConfig{CodexHome: home, ExecutionTier: "ultra"}); err != nil {
+		t.Fatalf("WriteCodexConfigTOML: %v", err)
+	}
+	agentsPath := filepath.Join(home, "AGENTS.md")
+	rawAgents, err := os.ReadFile(agentsPath)
+	if err != nil {
+		t.Fatalf("read AGENTS.md: %v", err)
+	}
+	agentsTxt := string(rawAgents)
+	if !strings.HasPrefix(agentsTxt, mewhubAgentsMDHeader) || !strings.Contains(agentsTxt, "mewhub_web") {
+		t.Fatalf("unexpected default AGENTS.md:\n%s", agentsTxt)
+	}
+	// Stale managed AGENTS.md gets refreshed.
+	if err := os.WriteFile(agentsPath, []byte(mewhubAgentsMDHeader+"\nold\n"), 0o600); err != nil {
+		t.Fatalf("write stale managed AGENTS.md: %v", err)
+	}
+	if _, err := WriteCodexConfigTOML(LaunchConfig{CodexHome: home}); err != nil {
+		t.Fatalf("WriteCodexConfigTOML refresh: %v", err)
+	}
+	refreshed, _ := os.ReadFile(agentsPath)
+	if string(refreshed) != defaultMewHubAgentsMD {
+		t.Fatalf("expected managed AGENTS.md refreshed, got:\n%s", string(refreshed))
+	}
+	// User-authored AGENTS.md is never overwritten.
+	customAgents := "# Custom Repo Rules\nKeep my instructions.\n"
+	if err := os.WriteFile(agentsPath, []byte(customAgents), 0o600); err != nil {
+		t.Fatalf("write custom AGENTS.md: %v", err)
+	}
+	if _, err := WriteCodexConfigTOML(LaunchConfig{CodexHome: home}); err != nil {
+		t.Fatalf("WriteCodexConfigTOML preserve: %v", err)
+	}
+	kept, _ := os.ReadFile(agentsPath)
+	if string(kept) != customAgents {
+		t.Fatalf("custom AGENTS.md was overwritten: %q", string(kept))
+	}
+
+	// 2. BuildCollabAgentPayload strips /root/ and / prefixes and computes stable canonical agent_id.
+	p1 := BuildCollabAgentPayload("ses_1", "t1", "item_spawn", map[string]any{
+		"name":              "/root/privacy_guidance",
+		"agentPath":         "/root/privacy_guidance",
+		"receiverThreadIds": []any{"thr_child_1"},
+	}, "running")
+	if p1["name"] != "privacy_guidance" || p1["agent_id"] != "thr_child_1" {
+		t.Fatalf("unexpected BuildCollabAgentPayload single receiver: %+v", p1)
+	}
+	p2 := BuildCollabAgentPayload("ses_1", "t1", "item_wait", map[string]any{
+		"agentPath":         "/root/privacy_guidance",
+		"receiverThreadIds": []any{"thr_a", "thr_b"},
+	}, "running")
+	if p2["name"] != "privacy_guidance" || p2["agent_id"] != "collab:root/privacy_guidance" {
+		t.Fatalf("unexpected BuildCollabAgentPayload multi receiver: %+v", p2)
+	}
+
+	// 3. Child-thread notification isolation, collab dedup, warning suppression/dedup, error dedup.
+	var mu sync.Mutex
+	var events []Event
+	w := &codexAppServerWorker{
+		cfg:          LaunchConfig{SessionID: "ses_iso"},
+		threadID:     "thr_main",
+		activeTurnID: "trn_main",
+		cb: Callbacks{
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		},
+	}
+
+	// Spawn + subsequent send_input + wait for same child thread -> 1 spawned + 2 updated.
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_main","turnId":"trn_main","item":{"id":"i1","type":"collabAgentToolCall","tool":"spawn_agent","agentPath":"/root/researcher","receiverThreadIds":["thr_child_1"]}}`))
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_main","turnId":"trn_main","item":{"id":"i2","type":"collabAgentToolCall","tool":"send_input","agentPath":"/root/researcher","receiverThreadIds":["thr_child_1"]}}`))
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_main","turnId":"trn_main","item":{"id":"i3","type":"collabAgentToolCall","tool":"wait","agentPath":"/root/researcher","receiverThreadIds":["thr_child_1"]}}`))
+
+	// Child-thread notifications must route to thr_child_1 agent events and NEVER emit main timeline events.
+	w.handleNotification("item/agentMessage/delta", []byte(`{"threadId":"thr_child_1","turnId":"trn_c1","delta":"Hello "}`))
+	w.handleNotification("item/agentMessage/delta", []byte(`{"threadId":"thr_child_1","turnId":"trn_c1","delta":"child"}`))
+	w.handleNotification("item/completed", []byte(`{"threadId":"thr_child_1","turnId":"trn_c1","item":{"id":"cm1","type":"agentMessage","text":"Hello child final"}}`))
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_child_1","turnId":"trn_c1","item":{"id":"ct1","type":"commandExecution","command":"ls"}}`))
+	w.handleNotification("warning", []byte(`{"threadId":"thr_child_1","message":"child warn"}`))
+	w.handleNotification("configWarning", []byte(`{"threadId":"thr_child_1","message":"child cfg warn"}`))
+	w.handleNotification("deprecationNotice", []byte(`{"threadId":"thr_child_1","message":"child dep"}`))
+	w.handleNotification("error", []byte(`{"threadId":"thr_child_1","error":{"message":"child err"}}`))
+	w.handleNotification("turn/completed", []byte(`{"thread":{"id":"thr_child_1"},"turn":{"id":"trn_c1","status":"failed","error":{"message":"child boom"}}}`))
+
+	// Unmapped child thread falls back to "sub_<threadId>".
+	w.handleNotification("turn/completed", []byte(`{"threadId":"thr_unmapped","turn":{"id":"trn_u1","status":"completed"}}`))
+
+	// Main-thread warnings: deprecationNotice ignored, multi_agent configWarning suppressed, duplicate configWarning deduped.
+	w.handleNotification("deprecationNotice", []byte(`{"threadId":"thr_main","message":"old feature"}`))
+	w.handleNotification("configWarning", []byte(`{"threadId":"thr_main","message":"[features].multi_agent is deprecated; use multi_agent_v2"}`))
+	w.handleNotification("configWarning", []byte(`{"threadId":"thr_main","message":"Custom warning once"}`))
+	w.handleNotification("configWarning", []byte(`{"threadId":"thr_main","message":"Custom warning once"}`))
+
+	// Error followed by turn/completed(failed) on active main turn emits ONLY EventTurnFailed (no duplicate codex_error).
+	w.handleNotification("error", []byte(`{"threadId":"thr_main","turnId":"trn_main","willRetry":false,"error":{"message":"401 Unauthorized"}}`))
+	w.handleNotification("turn/completed", []byte(`{"threadId":"thr_main","turn":{"id":"trn_main","status":"failed","error":{"message":"401 Unauthorized"}}}`))
+	// Trailing identical error after turn/completed(failed) is also suppressed.
+	w.handleNotification("error", []byte(`{"threadId":"thr_main","turnId":"trn_main","willRetry":false,"error":{"message":"401 Unauthorized"}}`))
+
+	mu.Lock()
+	defer mu.Unlock()
+	var spawned, updated, outputs, agCompleted, agFailed, notices, turnFailed, turnCompleted, msgDelta, msgDone, toolStart int
+	var lastOutput string
+	var unmappedCompleted bool
+	for _, ev := range events {
+		switch ev.Type {
+		case protocol.EventAgentSpawned:
+			spawned++
+		case protocol.EventAgentUpdated:
+			updated++
+		case protocol.EventAgentOutput:
+			outputs++
+			if ev.Payload["agent_id"] != "thr_child_1" {
+				t.Fatalf("expected child output routed to thr_child_1, got %+v", ev.Payload)
+			}
+			lastOutput, _ = ev.Payload["output_preview"].(string)
+		case protocol.EventAgentCompleted:
+			agCompleted++
+			if ev.Payload["agent_id"] == "sub_thr_unmapped" {
+				unmappedCompleted = true
+			}
+		case protocol.EventAgentFailed:
+			agFailed++
+			if ev.Payload["agent_id"] != "thr_child_1" {
+				t.Fatalf("expected child failure routed to thr_child_1, got %+v", ev.Payload)
+			}
+		case protocol.EventSystemNotice:
+			notices++
+			if ev.Payload["message"] != "Custom warning once" {
+				t.Fatalf("unexpected system notice: %+v", ev.Payload)
+			}
+		case protocol.EventTurnFailed:
+			turnFailed++
+		case protocol.EventTurnCompleted:
+			turnCompleted++
+		case protocol.EventMessageDelta:
+			msgDelta++
+		case protocol.EventMessageCompleted:
+			msgDone++
+		case protocol.EventToolStarted:
+			toolStart++
+		}
+	}
+	if spawned != 1 || updated != 2 {
+		t.Fatalf("expected 1 spawned and 2 updated, got spawned=%d updated=%d", spawned, updated)
+	}
+	if outputs != 3 || lastOutput != "Hello child final" {
+		t.Fatalf("expected 3 child outputs ending with final text, got count=%d last=%q", outputs, lastOutput)
+	}
+	if agFailed != 1 || agCompleted != 1 || !unmappedCompleted {
+		t.Fatalf("expected 1 child failed + 1 unmapped completed, got failed=%d completed=%d unmapped=%v", agFailed, agCompleted, unmappedCompleted)
+	}
+	if msgDelta != 0 || msgDone != 0 || toolStart != 0 || turnCompleted != 0 {
+		t.Fatalf("child-thread events leaked to main timeline: msgDelta=%d msgDone=%d toolStart=%d turnCompleted=%d", msgDelta, msgDone, toolStart, turnCompleted)
+	}
+	if notices != 1 || turnFailed != 1 {
+		t.Fatalf("expected 1 deduped configWarning notice and 1 turn.failed (no duplicate error card), got notices=%d turnFailed=%d", notices, turnFailed)
+	}
+}
+

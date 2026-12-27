@@ -2,10 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -345,7 +347,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 
 	if IsUltraEffort(cfg.ReasoningEffort) || NormalizeExecutionTier(cfg.ExecutionTier) == "ultra" {
 		b.WriteString("\n[features]\n")
-		b.WriteString("multi_agent = true\n")
+		b.WriteString("multi_agent_v2 = true\n")
 	}
 
 	if !fullBypass {
@@ -367,7 +369,38 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	if err := os.WriteFile(configPath, []byte(b.String()), 0o600); err != nil {
 		return "", fmt.Errorf("write config.toml: %w", err)
 	}
+	if err := writeDefaultAgentsMD(cfg.CodexHome); err != nil {
+		return "", err
+	}
 	return configPath, nil
+}
+
+const mewhubAgentsMDHeader = "<!-- Managed by MewHub Work Daemon -->"
+
+const defaultMewHubAgentsMD = mewhubAgentsMDHeader + `
+# Engineering Workflow
+
+- Read, inspect, and edit workspace files directly when asked to make changes.
+- Run the repository's relevant build, vet, and test commands to verify edits.
+- Use the ` + "`mewhub_web`" + ` MCP tools (` + "`web_search`" + `, ` + "`web_fetch`" + `, ` + "`academic_search`" + `) for web and academic lookup when needed.
+- Keep changes minimal, idiomatic, and grounded in existing repository conventions.
+`
+
+func writeDefaultAgentsMD(codexHome string) error {
+	path := filepath.Join(codexHome, "AGENTS.md")
+	existing, err := os.ReadFile(path)
+	if err == nil {
+		text := string(existing)
+		if !strings.HasPrefix(text, mewhubAgentsMDHeader) || text == defaultMewHubAgentsMD {
+			return nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read AGENTS.md: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(defaultMewHubAgentsMD), 0o600); err != nil {
+		return fmt.Errorf("write AGENTS.md: %w", err)
+	}
+	return nil
 }
 
 // ResolveCanonicalBinary resolves bin via PATH when it has no path separator,
@@ -393,7 +426,8 @@ func ResolveCanonicalBinary(bin string) string {
 
 // BuildSubprocessEnv builds a sanitized environment for Codex subprocesses that enforces
 // NO_PROXY=127.0.0.1,localhost,::1, strips stale CODEX_CLI_PATH overrides, prepends
-// canonical Codex package directories to PATH, and injects CODEX_HOME + MEWHUB_SESSION_TOKEN.
+// canonical Codex package directories to PATH, appends standard toolchain directories
+// when present on disk, and injects CODEX_HOME + MEWHUB_SESSION_TOKEN.
 func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	var env []string
 	// Strip upstream API keys and conflicting proxy/CLI overrides from inherited env.
@@ -440,6 +474,13 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 		pathVal = prependPathEntries(pathVal, prepend...)
 		sawPath = true
 	}
+	if extraDirs := standardToolchainPathDirs(); len(extraDirs) > 0 {
+		if !sawPath {
+			pathKey = "PATH"
+		}
+		pathVal = appendPathEntries(pathVal, extraDirs...)
+		sawPath = true
+	}
 	if sawPath {
 		env = append(env, pathKey+"="+pathVal)
 	}
@@ -455,6 +496,102 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	}
 	env = append(env, cfg.ExtraEnv...)
 	return env
+}
+
+func standardToolchainPathDirs() []string {
+	candidates := []string{
+		"/usr/local/go/bin",
+		"/opt/homebrew/bin",
+	}
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
+	if home != "" {
+		candidates = []string{
+			"/usr/local/go/bin",
+			filepath.Join(home, "go", "bin"),
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			"/opt/homebrew/bin",
+		}
+		if nvmBin := newestNVMNodeBin(home); nvmBin != "" {
+			candidates = append(candidates, nvmBin)
+		}
+	}
+	var out []string
+	for _, dir := range candidates {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			out = append(out, dir)
+		}
+	}
+	return out
+}
+
+func newestNVMNodeBin(home string) string {
+	nodeRoot := filepath.Join(home, ".nvm", "versions", "node")
+	entries, err := os.ReadDir(nodeRoot)
+	if err != nil {
+		return ""
+	}
+	bestVer := ""
+	bestBin := ""
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		binDir := filepath.Join(nodeRoot, e.Name(), "bin")
+		if info, err := os.Stat(binDir); err != nil || !info.IsDir() {
+			continue
+		}
+		if bestBin == "" || compareSemverDir(e.Name(), bestVer) > 0 {
+			bestVer = e.Name()
+			bestBin = binDir
+		}
+	}
+	return bestBin
+}
+
+func compareSemverDir(a, b string) int {
+	parse := func(s string) []int {
+		s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+		parts := strings.Split(s, ".")
+		nums := make([]int, 0, len(parts))
+		for _, p := range parts {
+			n, err := strconv.Atoi(p)
+			if err != nil {
+				return nil
+			}
+			nums = append(nums, n)
+		}
+		return nums
+	}
+	pa, pb := parse(a), parse(b)
+	if len(pa) == 0 || len(pb) == 0 {
+		return strings.Compare(a, b)
+	}
+	maxLen := len(pa)
+	if len(pb) > maxLen {
+		maxLen = len(pb)
+	}
+	for i := 0; i < maxLen; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va = pa[i]
+		}
+		if i < len(pb) {
+			vb = pb[i]
+		}
+		if va != vb {
+			if va < vb {
+				return -1
+			}
+			return 1
+		}
+	}
+	return strings.Compare(a, b)
 }
 
 func prependPathEntries(existing string, entries ...string) string {
@@ -478,6 +615,31 @@ func prependPathEntries(existing string, entries ...string) string {
 		for _, e := range filepath.SplitList(existing) {
 			add(e)
 		}
+	}
+	return strings.Join(out, string(os.PathListSeparator))
+}
+
+func appendPathEntries(existing string, entries ...string) string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		if raw == "" {
+			return
+		}
+		clean := filepath.Clean(raw)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, raw)
+	}
+	if existing != "" {
+		for _, e := range filepath.SplitList(existing) {
+			add(e)
+		}
+	}
+	for _, e := range entries {
+		add(e)
 	}
 	return strings.Join(out, string(os.PathListSeparator))
 }

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
+import 'desktop_layout.dart';
 
 /// Shared timing and easing tokens for MewHub's micro-interactions and transitions.
 class MewMotion {
@@ -206,9 +207,9 @@ class EntranceFx extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (MewMotion.reduceMotion(context)) return child;
-    final delay = baseDelayMs + (index.clamp(0, 10) * 32);
-    final total = durationMs + delay;
+    if (MewMotion.reduceMotion(context) || MewDesktop.isDesktop) return child;
+    final delay = (baseDelayMs.clamp(0, 180) + (index.clamp(0, 6) * 28)).clamp(0, 220);
+    final total = math.max(1, durationMs + delay);
     return TweenAnimationBuilder<double>(
       key: ValueKey('entrance-$index'),
       tween: Tween(begin: 0, end: 1),
@@ -398,48 +399,50 @@ class _MewAnimatedProgressBarState extends State<MewAnimatedProgressBar> with Si
       ),
     );
 
-    return ClipRRect(
-      borderRadius: radius,
-      child: SizedBox(
-        height: widget.height,
-        width: double.infinity,
-        child: ColoredBox(
-          color: track,
-          child: widget.value != null
-              ? TweenAnimationBuilder<double>(
-                  tween: Tween<double>(end: widget.value!.clamp(0.0, 1.0)),
-                  duration: reduce ? Duration.zero : MewMotion.standard,
-                  curve: MewMotion.decelerate,
-                  builder: (context, progress, child) => Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: FractionallySizedBox(widthFactor: progress, heightFactor: 1, child: child),
-                  ),
-                  child: barFill(),
-                )
-              : LayoutBuilder(
-                  builder: (context, constraints) {
-                    final w = constraints.maxWidth;
-                    if (w <= 0) return const SizedBox.shrink();
-                    final segmentWidth = w * 0.34;
-                    if (reduce || _indeterminate == null) {
-                      return Align(
-                        alignment: AlignmentDirectional.centerStart,
-                        child: SizedBox(width: segmentWidth, height: widget.height, child: barFill()),
-                      );
-                    }
-                    return AnimatedBuilder(
-                      animation: _indeterminate!,
-                      builder: (context, child) {
-                        final t = Curves.easeInOutCubic.transform(_indeterminate!.value);
-                        final left = lerpDouble(-segmentWidth, w, t)!;
-                        return Stack(
-                          children: [Positioned(left: left, top: 0, bottom: 0, width: segmentWidth, child: child!)],
+    return RepaintBoundary(
+      child: ClipRRect(
+        borderRadius: radius,
+        child: SizedBox(
+          height: widget.height,
+          width: double.infinity,
+          child: ColoredBox(
+            color: track,
+            child: widget.value != null
+                ? TweenAnimationBuilder<double>(
+                    tween: Tween<double>(end: widget.value!.clamp(0.0, 1.0)),
+                    duration: reduce ? Duration.zero : MewMotion.standard,
+                    curve: MewMotion.decelerate,
+                    builder: (context, progress, child) => Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: FractionallySizedBox(widthFactor: progress, heightFactor: 1, child: child),
+                    ),
+                    child: barFill(),
+                  )
+                : LayoutBuilder(
+                    builder: (context, constraints) {
+                      final w = constraints.maxWidth;
+                      if (w <= 0) return const SizedBox.shrink();
+                      final segmentWidth = w * 0.34;
+                      if (reduce || _indeterminate == null) {
+                        return Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: SizedBox(width: segmentWidth, height: widget.height, child: barFill()),
                         );
-                      },
-                      child: barFill(),
-                    );
-                  },
-                ),
+                      }
+                      return AnimatedBuilder(
+                        animation: _indeterminate!,
+                        builder: (context, child) {
+                          final t = Curves.easeInOutCubic.transform(_indeterminate!.value);
+                          final left = lerpDouble(-segmentWidth, w, t)!;
+                          return Stack(
+                            children: [Positioned(left: left, top: 0, bottom: 0, width: segmentWidth, child: child!)],
+                          );
+                        },
+                        child: barFill(),
+                      );
+                    },
+                  ),
+          ),
         ),
       ),
     );
@@ -459,25 +462,54 @@ class AmbientBackground extends StatelessWidget {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final reduce = MewMotion.reduceMotion(context);
+    final Widget background = reduce
+        ? ColoredBox(color: scheme.surface)
+        : MewDesktop.isDesktop
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Color.alphaBlend(
+                    scheme.primary.withValues(alpha: ((dark ? 0.055 : 0.045) * intensity).clamp(0.0, 1.0)),
+                    scheme.surface,
+                  ),
+                  scheme.surface,
+                  Color.alphaBlend(
+                    mew.ambientCool.withValues(alpha: ((dark ? 0.04 : 0.07) * intensity).clamp(0.0, 1.0)),
+                    Color.alphaBlend(
+                      mew.ambientWarm.withValues(alpha: ((dark ? 0.03 : 0.08) * intensity).clamp(0.0, 1.0)),
+                      scheme.surface,
+                    ),
+                  ),
+                ],
+                stops: const [0.0, 0.52, 1.0],
+              ),
+            ),
+          )
+        : Stack(
+            fit: StackFit.expand,
+            children: [
+              ColoredBox(color: scheme.surface),
+              CustomPaint(
+                isComplex: true,
+                willChange: false,
+                painter: _StaticBlobPainter(
+                  t: 0.08,
+                  colors: [
+                    scheme.primary.withValues(alpha: ((dark ? 0.10 : 0.13) * intensity).clamp(0.0, 1.0)),
+                    mew.ambientWarm.withValues(alpha: ((dark ? 0.05 : 0.22) * intensity).clamp(0.0, 1.0)),
+                    mew.ambientCool.withValues(alpha: ((dark ? 0.05 : 0.20) * intensity).clamp(0.0, 1.0)),
+                  ],
+                ),
+              ),
+            ],
+          );
     return Stack(
       fit: StackFit.expand,
       children: [
-        ColoredBox(color: scheme.surface),
-        if (!reduce)
-          RepaintBoundary(
-            child: CustomPaint(
-              isComplex: true,
-              willChange: false,
-              painter: _StaticBlobPainter(
-                t: 0.08,
-                colors: [
-                  scheme.primary.withValues(alpha: (dark ? 0.10 : 0.13) * intensity),
-                  mew.ambientWarm.withValues(alpha: (dark ? 0.05 : 0.22) * intensity),
-                  mew.ambientCool.withValues(alpha: (dark ? 0.05 : 0.20) * intensity),
-                ],
-              ),
-            ),
-          ),
+        RepaintBoundary(child: background),
         child,
       ],
     );
@@ -544,46 +576,50 @@ class _TypingDotsState extends State<TypingDots> with SingleTickerProviderStateM
     final color = widget.color ?? Theme.of(context).colorScheme.primary;
     final reduce = MewMotion.reduceMotion(context);
     if (reduce) {
-      return Row(
-        mainAxisSize: MainAxisSize.min,
-        children: List.generate(
-          3,
-          (i) => Padding(
-            padding: EdgeInsets.symmetric(horizontal: widget.size * 0.28),
-            child: Container(
-              width: widget.size,
-              height: widget.size,
-              decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.45 + i * 0.2),
-                shape: BoxShape.circle,
+      return RepaintBoundary(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: List.generate(
+            3,
+            (i) => Padding(
+              padding: EdgeInsets.symmetric(horizontal: widget.size * 0.28),
+              child: Container(
+                width: widget.size,
+                height: widget.size,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.45 + i * 0.2),
+                  shape: BoxShape.circle,
+                ),
               ),
             ),
           ),
         ),
       );
     }
-    return AnimatedBuilder(
-      animation: _c,
-      builder: (context, _) => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: List.generate(3, (i) {
-          final phase = (_c.value - i * 0.16) % 1.0;
-          final v = math.sin(phase * math.pi).clamp(0.0, 1.0);
-          return Padding(
-            padding: EdgeInsets.symmetric(horizontal: widget.size * 0.28),
-            child: Transform.translate(
-              offset: Offset(0, -v * widget.size * 0.7),
-              child: Container(
-                width: widget.size,
-                height: widget.size,
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.35 + 0.65 * v),
-                  shape: BoxShape.circle,
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _c,
+        builder: (context, _) => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: List.generate(3, (i) {
+            final phase = (_c.value - i * 0.16) % 1.0;
+            final v = math.sin(phase * math.pi).clamp(0.0, 1.0);
+            return Padding(
+              padding: EdgeInsets.symmetric(horizontal: widget.size * 0.28),
+              child: Transform.translate(
+                offset: Offset(0, -v * widget.size * 0.7),
+                child: Container(
+                  width: widget.size,
+                  height: widget.size,
+                  decoration: BoxDecoration(
+                    color: color.withValues(alpha: 0.35 + 0.65 * v),
+                    shape: BoxShape.circle,
+                  ),
                 ),
               ),
-            ),
-          );
-        }),
+            );
+          }),
+        ),
       ),
     );
   }

@@ -276,7 +276,9 @@ void main() {
       expect(find.text('Prod Seoul'), findsOneWidget);
       expect(find.text('Codex'), findsOneWidget);
       expect(find.text('gpt-5-codex'), findsOneWidget);
-      expect(find.text('✦ Ultra'), findsOneWidget);
+      expect(find.text('Ultra'), findsOneWidget);
+      expect(find.text('✦ Ultra'), findsNothing);
+      expect(find.byIcon(Icons.auto_awesome_rounded), findsWidgets);
       expect(find.textContaining('远端代理'), findsNothing);
       expect(find.textContaining('Remote Agent'), findsNothing);
       expect(tester.takeException(), isNull);

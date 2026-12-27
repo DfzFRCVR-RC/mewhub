@@ -688,7 +688,9 @@ func (s *Server) finishTurnAgents(sessionID, turnID string, succeeded bool, errM
 
 	if ver, ok := s.getAgent(sessionID, "verifier"); ok {
 		ver.Status = "running"
-		ver.TurnID = turnID
+		if ver.TurnID == "" {
+			ver.TurnID = turnID
+		}
 		ver.CurrentAction = "Checking git status and diff"
 		s.upsertAgent(ver, protocol.EventAgentUpdated)
 	}

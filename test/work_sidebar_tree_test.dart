@@ -296,6 +296,7 @@ void main() {
   late AppState app;
 
   setUp(() async {
+    WorkDrawerPanel.resetPersistedStateForTest();
     root = await Directory.systemTemp.createTemp('mewhub_sidebar_tree_');
     AppPaths.support = root;
     AppPaths.cache = root;
@@ -311,6 +312,7 @@ void main() {
   });
 
   tearDown(() async {
+    WorkDrawerPanel.resetPersistedStateForTest();
     app.dispose();
     store.dispose();
     await store.flush();
@@ -758,4 +760,98 @@ void main() {
     expect(find.byType(WorkNodeDetailPage), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'Mobile persists expanded project across close/reopen with single accordion; desktop allows multi-expand',
+    (tester) async {
+      final work = _RecordingWorkState(
+        store: store,
+        db: db,
+        nodes: [WorkNode(id: 'node-1', name: 'Tokyo Node', address: 'tokyo.example.com')],
+        workspaces: const [
+          WorkWorkspaceInfo(id: 'ws-a', name: 'Alpha', path: '/srv/alpha'),
+          WorkWorkspaceInfo(id: 'ws-b', name: 'Beta', path: '/srv/beta'),
+        ],
+        sessions: [...buildSessions('ws-a', 'alpha', 2), ...buildSessions('ws-b', 'beta', 2)],
+      );
+      work.setMode(AppWorkspaceMode.work);
+      addTearDown(work.dispose);
+
+      // 1. Mobile (360x800, embedded: false): single-project accordion + persistence across close/reopen.
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        wrap(
+          Scaffold(
+            body: SizedBox(width: 316, child: WorkDrawerPanel(embedded: false, onClose: () {})),
+          ),
+          work,
+        ),
+      );
+      await _pumpFrames(tester);
+
+      // Expand Alpha -> Alpha visible, Beta collapsed.
+      await tester.tap(find.byKey(const ValueKey('work-folder-ws-a')));
+      await _pumpFrames(tester);
+      expect(find.text('alpha Task 1'), findsOneWidget);
+      expect(find.text('beta Task 1'), findsNothing);
+
+      // Expand Beta -> single-project accordion automatically collapses Alpha!
+      await tester.tap(find.byKey(const ValueKey('work-folder-ws-b')));
+      await _pumpFrames(tester);
+      expect(find.text('beta Task 1'), findsOneWidget);
+      expect(find.text('alpha Task 1'), findsNothing);
+
+      // Simulate closing and reopening the drawer (full unmount & remount).
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpFrames(tester, 4);
+      await tester.pumpWidget(
+        wrap(
+          Scaffold(
+            body: SizedBox(width: 316, child: WorkDrawerPanel(embedded: false, onClose: () {})),
+          ),
+          work,
+        ),
+      );
+      await _pumpFrames(tester);
+      // Persisted expansion survives close/reopen on mobile.
+      expect(find.text('beta Task 1'), findsOneWidget);
+      expect(find.text('alpha Task 1'), findsNothing);
+
+      // 2. Desktop (1280x800, embedded: true): allows multiple projects expanded simultaneously.
+      WorkDrawerPanel.resetPersistedStateForTest();
+      tester.view.physicalSize = const Size(1280, 800);
+      await tester.pumpWidget(
+        wrap(
+          Scaffold(
+            body: Row(
+              children: const [
+                SizedBox(width: 316, child: ChatDrawer(embedded: true)),
+                Expanded(child: Center(child: Text('STAGE'))),
+              ],
+            ),
+          ),
+          work,
+        ),
+      );
+      await _pumpFrames(tester);
+
+      // Desktop starts expanded with both projects visible, and toggling one doesn't collapse the other.
+      expect(find.text('alpha Task 1'), findsOneWidget);
+      expect(find.text('beta Task 1'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('work-folder-ws-a')));
+      await _pumpFrames(tester);
+      expect(find.text('alpha Task 1'), findsNothing);
+      expect(find.text('beta Task 1'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('work-folder-ws-a')));
+      await _pumpFrames(tester);
+      expect(find.text('alpha Task 1'), findsOneWidget);
+      expect(find.text('beta Task 1'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

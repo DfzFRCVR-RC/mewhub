@@ -184,7 +184,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
           final settings = context.watch<SettingsStore>().value;
           final activeNode = widget.work.activeNode;
           final tier = ctrl?.session.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
-          final agents = dedupeWorkAgents(ctrl?.agents ?? const <WorkAgentInfo>[]);
+          final agents = sortWorkAgentsForDisplay(ctrl?.agents ?? const <WorkAgentInfo>[]);
           final runningAgents = agents.where((a) => a.isActive).toList();
           final completedAgents = agents.where((a) => !a.isActive).toList();
           final hasAbnormal = completedAgents.any((a) {
@@ -216,7 +216,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            t('多智能体协作检视', 'Multi-Agent Inspector'),
+                            t('子智能体', 'Sub-agents'),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),

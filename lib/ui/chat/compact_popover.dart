@@ -35,11 +35,21 @@ Rect anchorRectOf(BuildContext context) {
   return Rect.fromCenter(center: Offset(size.width / 2, size.height / 2), width: 48, height: 48);
 }
 
+EdgeInsets _safeInsetsFor(MediaQueryData media) => EdgeInsets.fromLTRB(
+  media.padding.left + 10,
+  media.padding.top + 10,
+  media.padding.right + 10,
+  math.max(media.padding.bottom, media.viewInsets.bottom) + 10,
+);
+
 /// Displays a compact, anchored floating context menu positioned right next to
-/// [anchorRect] and clamped strictly within the viewport safe area.
+/// [anchorRect] and clamped strictly within the viewport safe area. When
+/// [anchorContext] is supplied, tracks anchor movement as the software keyboard
+/// dismisses.
 Future<T?> showAnchoredPopoverMenu<T>(
   BuildContext context, {
   required Rect anchorRect,
+  BuildContext? anchorContext,
   required List<CompactPopoverAction<T>> actions,
   Key? menuKey,
   double? preferredWidth,
@@ -51,10 +61,12 @@ Future<T?> showAnchoredPopoverMenu<T>(
   final dark = theme.brightness == Brightness.dark;
   final disableAnim = MewMotion.reduceMotion(context);
   final media = MediaQuery.of(context);
-  final availableBelow =
-      media.size.height - math.max(media.padding.bottom, media.viewInsets.bottom) - anchorRect.bottom;
+  final safeInsets = _safeInsetsFor(media);
+  const gap = 6.0;
+  final spaceAbove = math.max(0.0, anchorRect.top - safeInsets.top - gap);
+  final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - anchorRect.bottom - gap);
   final estimatedHeight = actions.length * 42.0 + 24.0;
-  final openUpward = availableBelow < estimatedHeight && anchorRect.top > availableBelow;
+  final openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
 
   return showGeneralDialog<T>(
     context: context,
@@ -64,6 +76,7 @@ Future<T?> showAnchoredPopoverMenu<T>(
     transitionDuration: disableAnim ? Duration.zero : MewMotion.fast,
     pageBuilder: (dialogContext, _, _) => _AnchoredPopoverScaffold<T>(
       anchorRect: anchorRect,
+      anchorContext: anchorContext,
       actions: actions,
       menuKey: menuKey,
       preferredWidth: preferredWidth,
@@ -84,9 +97,10 @@ Future<T?> showAnchoredPopoverMenu<T>(
   );
 }
 
-class _AnchoredPopoverScaffold<T> extends StatelessWidget {
+class _AnchoredPopoverScaffold<T> extends StatefulWidget {
   const _AnchoredPopoverScaffold({
     required this.anchorRect,
+    required this.anchorContext,
     required this.actions,
     this.menuKey,
     this.preferredWidth,
@@ -94,51 +108,165 @@ class _AnchoredPopoverScaffold<T> extends StatelessWidget {
   });
 
   final Rect anchorRect;
+  final BuildContext? anchorContext;
   final List<CompactPopoverAction<T>> actions;
   final Key? menuKey;
   final double? preferredWidth;
   final bool alignRight;
 
   @override
+  State<_AnchoredPopoverScaffold<T>> createState() => _AnchoredPopoverScaffoldState<T>();
+}
+
+class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>> with WidgetsBindingObserver {
+  Rect? _liveAnchorRect;
+  double _initialViewInsetsBottom = 0;
+  double _initialViewportHeight = 0;
+  double _lastViewInsetsBottom = 0;
+  bool _capturedInitialMetrics = false;
+  bool _postFrameScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final media = MediaQuery.of(context);
+    if (!_capturedInitialMetrics) {
+      _capturedInitialMetrics = true;
+      _initialViewInsetsBottom = media.viewInsets.bottom;
+      _initialViewportHeight = media.size.height;
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      if (widget.anchorContext != null) {
+        _schedulePostFrameMeasure();
+      }
+    } else if (media.viewInsets.bottom != _lastViewInsetsBottom) {
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      _schedulePostFrameMeasure();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _schedulePostFrameMeasure();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Rect? _measureAnchorContext() {
+    final anchorContext = widget.anchorContext;
+    if (anchorContext == null || !anchorContext.mounted) return null;
+    final render = anchorContext.findRenderObject();
+    if (render is RenderBox && render.hasSize && render.attached) {
+      return anchorRectOf(anchorContext);
+    }
+    return null;
+  }
+
+  void _schedulePostFrameMeasure() {
+    if (_postFrameScheduled) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      if (!mounted) return;
+      final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
+      final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
+      final anchorChanged = measured != null && measured != (_liveAnchorRect ?? widget.anchorRect);
+      final insetsChanged = currentInsetsBottom != _lastViewInsetsBottom;
+      if (anchorChanged || insetsChanged) {
+        setState(() {
+          if (measured != null) _liveAnchorRect = measured;
+          _lastViewInsetsBottom = currentInsetsBottom;
+        });
+      }
+    });
+  }
+
+  Rect _resolveEffectiveAnchor(MediaQueryData media) {
+    if (widget.anchorContext != null) {
+      return _liveAnchorRect ?? widget.anchorRect;
+    }
+    final initial = widget.anchorRect;
+    if (_initialViewInsetsBottom > 0 && initial.bottom >= _initialViewportHeight - _initialViewInsetsBottom - 160) {
+      final delta = (_initialViewInsetsBottom - media.viewInsets.bottom).clamp(0.0, _initialViewInsetsBottom);
+      if (delta > 0) {
+        final visibleBottom = math.max(
+          0.0,
+          media.size.height - math.max(media.padding.bottom, media.viewInsets.bottom),
+        );
+        final maxTop = math.max(0.0, visibleBottom - initial.height);
+        final minTop = math.min(media.padding.top, maxTop);
+        final clampedTop = (initial.top + delta).clamp(minTop, maxTop);
+        return Rect.fromLTWH(initial.left, clampedTop, initial.width, initial.height);
+      }
+    }
+    return initial;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
-    final safeInsets = EdgeInsets.fromLTRB(
-      media.padding.left + 10,
-      media.padding.top + 10,
-      media.padding.right + 10,
-      math.max(media.padding.bottom, media.viewInsets.bottom) + 10,
-    );
+    final effectiveAnchor = _resolveEffectiveAnchor(media);
+    final safeInsets = _safeInsetsFor(media);
+    const gap = 6.0;
+    final spaceAbove = math.max(0.0, effectiveAnchor.top - safeInsets.top - gap);
+    final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - effectiveAnchor.bottom - gap);
+    final estimatedHeight = widget.actions.length * 42.0 + 24.0;
+    final openUpward = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
+    final availableVerticalSpace = openUpward ? spaceAbove : spaceBelow;
     final maxWidth = math.max(176.0, media.size.width - safeInsets.horizontal);
-    final width = (preferredWidth ?? (96 + media.textScaler.scale(112))).clamp(176.0, maxWidth);
+    final width = (widget.preferredWidth ?? (96 + media.textScaler.scale(112))).clamp(176.0, maxWidth);
 
     return Material(
       type: MaterialType.transparency,
       child: CustomSingleChildLayout(
         delegate: _AnchoredPopoverLayoutDelegate(
-          anchorRect: anchorRect,
+          anchorRect: effectiveAnchor,
           safeInsets: safeInsets,
-          alignRight: alignRight,
+          openUpward: openUpward,
+          maxPopoverHeight: availableVerticalSpace,
+          alignRight: widget.alignRight,
         ),
-        child: _CompactPopoverCard<T>(key: menuKey, width: width, actions: actions),
+        child: _CompactPopoverCard<T>(key: widget.menuKey, width: width, actions: widget.actions),
       ),
     );
   }
 }
 
 class _AnchoredPopoverLayoutDelegate extends SingleChildLayoutDelegate {
-  const _AnchoredPopoverLayoutDelegate({required this.anchorRect, required this.safeInsets, required this.alignRight});
+  const _AnchoredPopoverLayoutDelegate({
+    required this.anchorRect,
+    required this.safeInsets,
+    required this.openUpward,
+    required this.maxPopoverHeight,
+    required this.alignRight,
+  });
 
   final Rect anchorRect;
   final EdgeInsets safeInsets;
+  final bool openUpward;
+  final double maxPopoverHeight;
   final bool alignRight;
 
   static const _gap = 6.0;
 
   @override
-  BoxConstraints getConstraintsForChild(BoxConstraints constraints) => BoxConstraints(
-    maxWidth: math.max(0, constraints.maxWidth - safeInsets.horizontal),
-    maxHeight: math.max(0, constraints.maxHeight - safeInsets.vertical),
-  );
+  BoxConstraints getConstraintsForChild(BoxConstraints constraints) {
+    final safeHeight = math.max(0.0, constraints.maxHeight - safeInsets.vertical);
+    return BoxConstraints(
+      maxWidth: math.max(0.0, constraints.maxWidth - safeInsets.horizontal),
+      maxHeight: math.min(maxPopoverHeight, safeHeight),
+    );
+  }
 
   @override
   Offset getPositionForChild(Size size, Size childSize) {
@@ -149,17 +277,8 @@ class _AnchoredPopoverLayoutDelegate extends SingleChildLayoutDelegate {
 
     final minY = safeInsets.top;
     final maxY = math.max(minY, size.height - safeInsets.bottom - childSize.height);
-    final belowY = anchorRect.bottom + _gap;
-    final aboveY = anchorRect.top - _gap - childSize.height;
-
-    final double y;
-    if (belowY <= maxY) {
-      y = belowY.clamp(minY, maxY);
-    } else if (aboveY >= minY) {
-      y = aboveY.clamp(minY, maxY);
-    } else {
-      y = (belowY - maxY).abs() <= (minY - aboveY).abs() ? maxY : minY;
-    }
+    final targetY = openUpward ? anchorRect.top - _gap - childSize.height : anchorRect.bottom + _gap;
+    final y = targetY.clamp(minY, maxY);
     return Offset(x, y);
   }
 
@@ -167,6 +286,8 @@ class _AnchoredPopoverLayoutDelegate extends SingleChildLayoutDelegate {
   bool shouldRelayout(_AnchoredPopoverLayoutDelegate oldDelegate) =>
       oldDelegate.anchorRect != anchorRect ||
       oldDelegate.safeInsets != safeInsets ||
+      oldDelegate.openUpward != openUpward ||
+      oldDelegate.maxPopoverHeight != maxPopoverHeight ||
       oldDelegate.alignRight != alignRight;
 }
 

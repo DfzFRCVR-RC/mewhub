@@ -152,7 +152,7 @@ void main() {
       expect(cardShape.borderRadius, BorderRadius.circular(24));
 
       final dialogShape = theme.dialogTheme.shape! as RoundedRectangleBorder;
-      expect(dialogShape.borderRadius, BorderRadius.circular(30));
+      expect(dialogShape.borderRadius, BorderRadius.circular(24));
 
       final sheetShape = theme.bottomSheetTheme.shape! as RoundedRectangleBorder;
       expect(sheetShape.borderRadius, const BorderRadius.vertical(top: Radius.circular(34)));

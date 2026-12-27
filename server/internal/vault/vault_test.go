@@ -895,3 +895,45 @@ func TestV1ToV2VaultMigration(t *testing.T) {
 		t.Fatalf("unexpected merge report after v1 migration: %+v", rep)
 	}
 }
+
+func TestProviderInventoryModels(t *testing.T) {
+	store, err := NewStore("", ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const secretKey = "sk-inv-models-secret-1234"
+	pJSON, _ := json.Marshal(ProviderEntry{
+		ID:      "p-models",
+		Kind:    "openai",
+		Name:    "Model Inv",
+		BaseURL: "https://api.example.com/v1",
+		Keys:    []string{secretKey},
+		Models: []ModelEntry{
+			{ID: "gpt-5.3-codex", DisplayName: "GPT 5.3"},
+			{ID: "claude-sonnet-4", DisplayName: "Sonnet"},
+			{ID: "gpt-5.3-codex", DisplayName: "Dup"},
+			{ID: "   "},
+		},
+	})
+	if _, err := store.ApplySnapshot([]SyncEntity{
+		{EntityID: "provider:p-models", Kind: "provider", Payload: pJSON},
+	}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	inv := store.ProviderInventory()
+	if len(inv) != 1 {
+		t.Fatalf("expected 1 provider in inventory, got %+v", inv)
+	}
+	wantModels := []string{"gpt-5.3-codex", "claude-sonnet-4"}
+	if !slices.Equal(inv[0].Models, wantModels) {
+		t.Fatalf("inv[0].Models = %v, want %v", inv[0].Models, wantModels)
+	}
+	if inv[0].ModelCount != 4 {
+		t.Fatalf("expected ModelCount=4 (raw slice length), got %d", inv[0].ModelCount)
+	}
+	raw, _ := json.Marshal(inv)
+	if strings.Contains(string(raw), secretKey) {
+		t.Fatalf("ProviderInventory leaked secret: %s", string(raw))
+	}
+}
+

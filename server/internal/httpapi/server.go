@@ -59,6 +59,7 @@ type workerLaunchSig struct {
 	sandboxClass    string
 	executionTier   string
 	reasoningEffort string
+	sessionToken    string
 }
 
 // Server is the complete HTTP/WSS/SSE control plane for mewhubd.
@@ -126,7 +127,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.3.0"
+		opts.PackVersion = "2.3.1"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -987,7 +988,18 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	sameConfig := prevSig.sandboxClass == wantSig.sandboxClass &&
 		prevSig.executionTier == wantSig.executionTier &&
 		prevSig.reasoningEffort == wantSig.reasoningEffort
-	if hasExisting && sameProvider && sameConfig {
+	tokenValid := true
+	if s.tokens != nil {
+		tokenValid = false
+		if prevSig.sessionToken != "" {
+			if scope, ok := s.tokens.Validate(prevSig.sessionToken); ok && time.Until(scope.ExpiresAt) >= 10*time.Minute {
+				if providerID == "" || len(scope.AllowedProviders) == 0 || slices.Contains(scope.AllowedProviders, providerID) {
+					tokenValid = true
+				}
+			}
+		}
+	}
+	if hasExisting && sameProvider && sameConfig && tokenValid {
 		s.workMu.Unlock()
 		return existing, nil
 	}
@@ -1033,8 +1045,10 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 		}
 		sessionToken = tok
 	}
+	wantSig.sessionToken = sessionToken
 
 	var mcps []engine.MCPProxyTarget
+	seenMCPIDs := make(map[string]struct{})
 	if s.vault != nil && s.proxyAddr != "" {
 		for _, m := range s.vault.ListMCPs() {
 			if m.Enabled {
@@ -1043,7 +1057,22 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 					Name: m.Name,
 					URL:  fmt.Sprintf("http://%s/mcp/%s", s.proxyAddr, m.ID),
 				})
+				seenMCPIDs[m.ID] = struct{}{}
 			}
+		}
+	}
+	hasSearchCfg := false
+	if s.vault != nil {
+		_, hasSearchCfg = s.vault.GetSearch()
+	}
+	sandboxNet := ws.SandboxNetwork || sandbox.IsFullBypassPolicy(effectivePolicy)
+	if s.proxyAddr != "" && (sandboxNet || hasSearchCfg) {
+		if _, dup := seenMCPIDs["mewhub_web"]; !dup {
+			mcps = append(mcps, engine.MCPProxyTarget{
+				ID:   "mewhub_web",
+				Name: "MewHub Web & Research",
+				URL:  fmt.Sprintf("http://%s/mcp/mewhub_web", s.proxyAddr),
+			})
 		}
 	}
 
@@ -1069,7 +1098,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 		SessionToken:     sessionToken,
 		ApprovalPolicy:   effectivePolicy,
 		SandboxMode:      sandboxClass,
-		SandboxNetwork:   ws.SandboxNetwork || sandbox.IsFullBypassPolicy(effectivePolicy),
+		SandboxNetwork:   sandboxNet,
 		MCPServers:       mcps,
 		SkillsDirs:       []string{s.paths.SkillsDir},
 		ApprovalTimeout:  time.Duration(s.cfg.ApprovalTimeoutSec) * time.Second,
@@ -1734,6 +1763,18 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 		if ev.Type == protocol.EventTurnFailed {
 			nextState = protocol.SessionStateError
 			errMsg, _ = ev.Payload["error"].(string)
+			lowerErr := strings.ToLower(errMsg)
+			if strings.Contains(lowerErr, "invalid or expired mewhub session token") ||
+				(strings.Contains(lowerErr, "401 unauthorized") && strings.Contains(lowerErr, "session token")) {
+				s.workMu.Lock()
+				stale := s.workers[sessionID]
+				delete(s.workers, sessionID)
+				delete(s.workerSigs, sessionID)
+				s.workMu.Unlock()
+				if stale != nil {
+					go func(w engine.Worker) { _ = w.Close() }(stale)
+				}
+			}
 		} else if ev.Type == protocol.EventTurnInterrupted {
 			errMsg = "Interrupted"
 		}

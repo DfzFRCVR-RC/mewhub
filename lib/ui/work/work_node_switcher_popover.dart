@@ -62,16 +62,20 @@ final class _ManageNodesRequested extends _NodePopoverResult {
 /// computers, plus quick actions for SSH deployment and node management.
 ///
 /// Mirrors [assistant_popover.dart]'s elevated surface styling, auto-flips
-/// upward or downward depending on available space, clamps strictly within the
-/// viewport safe area, unfocuses active inputs, and respects reduce-motion.
+/// upward or downward depending on available space, tracks anchor movement as
+/// the software keyboard dismisses when [anchorContext] is supplied, clamps
+/// strictly within the viewport safe area, unfocuses active inputs, and
+/// respects reduce-motion.
 Future<void> showWorkNodeSwitcherPopover(
   BuildContext context, {
   required Rect anchorRect,
+  BuildContext? anchorContext,
   required WorkAppState work,
   bool switchToWorkModeOnSelect = false,
 }) => _showWorkNodeSwitcherPopoverImpl(
   context,
   anchorRect: anchorRect,
+  anchorContext: anchorContext,
   work: work,
   switchToWorkModeOnSelect: switchToWorkModeOnSelect,
 );
@@ -79,6 +83,7 @@ Future<void> showWorkNodeSwitcherPopover(
 Future<void> _showWorkNodeSwitcherPopoverImpl(
   BuildContext context, {
   required Rect anchorRect,
+  BuildContext? anchorContext,
   required WorkAppState work,
   bool switchToWorkModeOnSelect = false,
   VoidCallback? onBeforeNavigate,
@@ -95,7 +100,6 @@ Future<void> _showWorkNodeSwitcherPopoverImpl(
   final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - anchorRect.bottom - gap);
   final estimatedHeight = 46.0 + math.max(1, work.nodes.length) * 60.0 + 104.0;
   final openUpward = spaceBelow < math.min(380.0, estimatedHeight) && spaceAbove > spaceBelow;
-  final availableVerticalSpace = openUpward ? spaceAbove : spaceBelow;
 
   final result = await showGeneralDialog<_NodePopoverResult>(
     context: context,
@@ -103,13 +107,8 @@ Future<void> _showWorkNodeSwitcherPopoverImpl(
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
     barrierColor: Colors.black.withValues(alpha: dark ? 0.30 : 0.10),
     transitionDuration: disableAnim ? Duration.zero : MewMotion.fast,
-    pageBuilder: (dialogContext, _, _) => _WorkNodePopoverScaffold(
-      anchorRect: anchorRect,
-      safeInsets: safeInsets,
-      openUpward: openUpward,
-      availableVerticalSpace: availableVerticalSpace,
-      work: work,
-    ),
+    pageBuilder: (dialogContext, _, _) =>
+        _WorkNodePopoverScaffold(anchorRect: anchorRect, anchorContext: anchorContext, work: work),
     transitionBuilder: (dialogContext, animation, _, child) {
       if (disableAnim) return child;
       final progress = animation.drive(CurveTween(curve: MewMotion.decelerate));
@@ -155,35 +154,134 @@ EdgeInsets _safeInsetsFor(MediaQueryData media) => EdgeInsets.fromLTRB(
   math.max(media.padding.bottom, media.viewInsets.bottom) + 10,
 );
 
-class _WorkNodePopoverScaffold extends StatelessWidget {
-  const _WorkNodePopoverScaffold({
-    required this.anchorRect,
-    required this.safeInsets,
-    required this.openUpward,
-    required this.availableVerticalSpace,
-    required this.work,
-  });
+class _WorkNodePopoverScaffold extends StatefulWidget {
+  const _WorkNodePopoverScaffold({required this.anchorRect, required this.anchorContext, required this.work});
 
   final Rect anchorRect;
-  final EdgeInsets safeInsets;
-  final bool openUpward;
-  final double availableVerticalSpace;
+  final BuildContext? anchorContext;
   final WorkAppState work;
+
+  @override
+  State<_WorkNodePopoverScaffold> createState() => _WorkNodePopoverScaffoldState();
+}
+
+class _WorkNodePopoverScaffoldState extends State<_WorkNodePopoverScaffold> with WidgetsBindingObserver {
+  Rect? _liveAnchorRect;
+  double _initialViewInsetsBottom = 0;
+  double _initialViewportHeight = 0;
+  double _lastViewInsetsBottom = 0;
+  bool _capturedInitialMetrics = false;
+  bool _postFrameScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final media = MediaQuery.of(context);
+    if (!_capturedInitialMetrics) {
+      _capturedInitialMetrics = true;
+      _initialViewInsetsBottom = media.viewInsets.bottom;
+      _initialViewportHeight = media.size.height;
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      if (widget.anchorContext != null) {
+        _schedulePostFrameMeasure();
+      }
+    } else if (media.viewInsets.bottom != _lastViewInsetsBottom) {
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      _schedulePostFrameMeasure();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _schedulePostFrameMeasure();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Rect? _measureAnchorContext() {
+    final anchorContext = widget.anchorContext;
+    if (anchorContext == null || !anchorContext.mounted) return null;
+    final render = anchorContext.findRenderObject();
+    if (render is RenderBox && render.hasSize && render.attached) {
+      return anchorRectOf(anchorContext);
+    }
+    return null;
+  }
+
+  void _schedulePostFrameMeasure() {
+    if (_postFrameScheduled) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      if (!mounted) return;
+      final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
+      final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
+      final anchorChanged = measured != null && measured != (_liveAnchorRect ?? widget.anchorRect);
+      final insetsChanged = currentInsetsBottom != _lastViewInsetsBottom;
+      if (anchorChanged || insetsChanged) {
+        setState(() {
+          if (measured != null) _liveAnchorRect = measured;
+          _lastViewInsetsBottom = currentInsetsBottom;
+        });
+      }
+    });
+  }
+
+  Rect _resolveEffectiveAnchor(MediaQueryData media) {
+    if (widget.anchorContext != null) {
+      return _liveAnchorRect ?? widget.anchorRect;
+    }
+    final initial = widget.anchorRect;
+    if (_initialViewInsetsBottom > 0 && initial.bottom >= _initialViewportHeight - _initialViewInsetsBottom - 160) {
+      final delta = (_initialViewInsetsBottom - media.viewInsets.bottom).clamp(0.0, _initialViewInsetsBottom);
+      if (delta > 0) {
+        final visibleBottom = math.max(
+          0.0,
+          media.size.height - math.max(media.padding.bottom, media.viewInsets.bottom),
+        );
+        final maxTop = math.max(0.0, visibleBottom - initial.height);
+        final minTop = math.min(media.padding.top, maxTop);
+        final clampedTop = (initial.top + delta).clamp(minTop, maxTop);
+        return Rect.fromLTWH(initial.left, clampedTop, initial.width, initial.height);
+      }
+    }
+    return initial;
+  }
 
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final effectiveAnchor = _resolveEffectiveAnchor(media);
+    final safeInsets = _safeInsetsFor(media);
+    const gap = 8.0;
+    final spaceAbove = math.max(0.0, effectiveAnchor.top - safeInsets.top - gap);
+    final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - effectiveAnchor.bottom - gap);
+    final estimatedHeight = 46.0 + math.max(1, widget.work.nodes.length) * 60.0 + 104.0;
+    final openUpward = spaceBelow < math.min(380.0, estimatedHeight) && spaceAbove > spaceBelow;
+    final availableVerticalSpace = openUpward ? spaceAbove : spaceBelow;
+
     final safeWidth = math.max(0.0, media.size.width - safeInsets.horizontal);
     final minWidth = math.min(264.0, safeWidth);
     final maxWidth = math.min(320.0, safeWidth);
-    final width = anchorRect.width.clamp(minWidth, maxWidth);
+    final width = effectiveAnchor.width.clamp(minWidth, maxWidth);
     final maxHeight = math.max(0.0, math.min(400.0, availableVerticalSpace));
 
     return Material(
       type: MaterialType.transparency,
       child: CustomSingleChildLayout(
         delegate: _WorkNodePopoverLayoutDelegate(
-          anchorRect: anchorRect,
+          anchorRect: effectiveAnchor,
           safeInsets: safeInsets,
           openUpward: openUpward,
           maxPopoverHeight: maxHeight,
@@ -192,7 +290,7 @@ class _WorkNodePopoverScaffold extends StatelessWidget {
           key: const ValueKey('work-node-switcher-popover'),
           width: width,
           maxHeight: maxHeight,
-          work: work,
+          work: widget.work,
         ),
       ),
     );
@@ -706,6 +804,7 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
       await _showWorkNodeSwitcherPopoverImpl(
         context,
         anchorRect: anchorRect,
+        anchorContext: triggerContext,
         work: widget.work,
         onBeforeNavigate: widget.onClose,
       );

@@ -62,7 +62,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('imagegen-model-picker')));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ListTile, 'Test Image Model'));
+    await tester.tap(
+      find.descendant(of: find.byType(BottomSheet), matching: find.widgetWithText(InkWell, 'Test Image Model')),
+    );
     await tester.pumpAndSettle();
     expect(store.value.lastImageGenModelId, imageModel.id);
 

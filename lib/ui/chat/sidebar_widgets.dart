@@ -698,6 +698,8 @@ class SidebarModeToggle extends StatelessWidget {
     final dark = theme.brightness == Brightness.dark;
     final isWork = mode == AppWorkspaceMode.work;
 
+    final animDuration = MewMotion.duration(context, MewMotion.fast);
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
       child: Container(
@@ -714,29 +716,53 @@ class SidebarModeToggle extends StatelessWidget {
           borderRadius: MewRadius.rPill,
           border: Border.all(color: mew.cardBorder.withValues(alpha: 0.82), width: 0.85),
         ),
-        child: Row(
+        child: Stack(
           children: [
-            Expanded(
-              child: _ModeSegment(
-                key: const ValueKey('sidebar-mode-chat'),
-                selected: !isWork,
-                icon: Icons.chat_bubble_outline_rounded,
-                label: t('聊天', 'Chat'),
-                onTap: () => onChanged(AppWorkspaceMode.chat),
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedAlign(
+                  alignment: isWork ? Alignment.centerRight : Alignment.centerLeft,
+                  duration: animDuration,
+                  curve: MewMotion.decelerate,
+                  child: FractionallySizedBox(
+                    widthFactor: 0.5,
+                    heightFactor: 1.0,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: mew.elevatedSurface,
+                        borderRadius: MewRadius.rPill,
+                        border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.80 : 0.72), width: 0.7),
+                        boxShadow: MewShadows.soft(context),
+                      ),
+                    ),
+                  ),
+                ),
               ),
             ),
-            const SizedBox(width: 4),
-            Expanded(
-              child: _ModeSegment(
-                key: const ValueKey('sidebar-mode-work'),
-                selected: isWork,
-                icon: Icons.bolt_rounded,
-                label: t('工作', 'Work'),
-                badgeCount: pendingApprovals,
-                unreadCompletedCount: pendingApprovals == 0 ? unreadCompletedCount : 0,
-                runningDot: pendingApprovals == 0 && unreadCompletedCount == 0 && runningCount > 0,
-                onTap: () => onChanged(AppWorkspaceMode.work),
-              ),
+            Row(
+              children: [
+                Expanded(
+                  child: _ModeSegment(
+                    key: const ValueKey('sidebar-mode-chat'),
+                    selected: !isWork,
+                    icon: Icons.chat_bubble_outline_rounded,
+                    label: t('聊天', 'Chat'),
+                    onTap: () => onChanged(AppWorkspaceMode.chat),
+                  ),
+                ),
+                Expanded(
+                  child: _ModeSegment(
+                    key: const ValueKey('sidebar-mode-work'),
+                    selected: isWork,
+                    icon: Icons.bolt_rounded,
+                    label: t('工作', 'Work'),
+                    badgeCount: pendingApprovals,
+                    unreadCompletedCount: pendingApprovals == 0 ? unreadCompletedCount : 0,
+                    runningDot: pendingApprovals == 0 && unreadCompletedCount == 0 && runningCount > 0,
+                    onTap: () => onChanged(AppWorkspaceMode.work),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -771,25 +797,16 @@ class _ModeSegment extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
+    final animDuration = MewMotion.duration(context, MewMotion.fast);
 
     return Material(
       color: Colors.transparent,
       child: InkWell(
         borderRadius: MewRadius.rPill,
-        hoverColor: scheme.primary.withValues(alpha: dark ? 0.12 : 0.06),
+        hoverColor: selected ? Colors.transparent : scheme.primary.withValues(alpha: dark ? 0.12 : 0.06),
         onTap: onTap,
-        child: AnimatedContainer(
-          duration: MewMotion.duration(context, MewMotion.fast),
-          curve: MewMotion.decelerate,
+        child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-          decoration: BoxDecoration(
-            color: selected ? mew.elevatedSurface : Colors.transparent,
-            borderRadius: MewRadius.rPill,
-            border: selected
-                ? Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.80 : 0.72), width: 0.7)
-                : null,
-            boxShadow: selected ? MewShadows.soft(context) : null,
-          ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.center,
             mainAxisSize: MainAxisSize.min,
@@ -797,15 +814,15 @@ class _ModeSegment extends StatelessWidget {
               Icon(icon, size: 15.5, color: selected ? scheme.primary : scheme.onSurfaceVariant),
               const SizedBox(width: 5),
               Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelLarge?.copyWith(
+                child: AnimatedDefaultTextStyle(
+                  duration: animDuration,
+                  curve: MewMotion.decelerate,
+                  style: (theme.textTheme.labelLarge ?? const TextStyle()).copyWith(
                     fontSize: 13,
                     fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
                     color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
                   ),
+                  child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
               ),
               if (badgeCount > 0) ...[

@@ -115,15 +115,34 @@ class WorkComposer extends StatefulWidget {
   State<WorkComposer> createState() => WorkComposerState();
 }
 
-class WorkComposerState extends State<WorkComposer> {
+class WorkComposerState extends State<WorkComposer> with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final _text = TextEditingController();
   late final FocusNode _focus = FocusNode(onKeyEvent: _handleKeyEvent);
+  final LayerLink _composerLayerLink = LayerLink();
+  final GlobalKey _composerCardKey = GlobalKey();
+  final OverlayPortalController _paletteOverlayCtrl = OverlayPortalController();
+  late final AnimationController _paletteAnimCtrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 130),
+  );
+  late final CurvedAnimation _paletteCurve = CurvedAnimation(parent: _paletteAnimCtrl, curve: MewMotion.decelerate);
+  late final Animation<Offset> _paletteSlide = Tween<Offset>(
+    begin: const Offset(0, 0.03),
+    end: Offset.zero,
+  ).animate(_paletteCurve);
   bool _sending = false;
   bool _paletteDismissed = false;
   bool _mentionDismissed = false;
   bool _skillDismissed = false;
   bool _paletteManualOpen = false;
   bool _workspaceFilesRequested = false;
+  bool _hasOverlay = false;
+  bool _wasAnyPaletteOpen = false;
+  bool _overlayShowScheduled = false;
+  bool _metricsRefreshScheduled = false;
+  double _topPadding = 0.0;
+  double _cachedComposerWidth = 0.0;
+  double _cachedMaxPaletteHeight = 296.0;
   int _activeSlashIndex = 0;
   int _activeMentionIndex = 0;
   int _activeSkillIndex = 0;
@@ -132,8 +151,26 @@ class WorkComposerState extends State<WorkComposer> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _text.addListener(_onChanged);
     _focus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _topPadding = MediaQuery.paddingOf(context).top;
+    final hasOverlay = Overlay.maybeOf(context) != null;
+    _hasOverlay = hasOverlay;
+    if (hasOverlay) {
+      _ensureOverlayShown();
+    }
+    _scheduleMetricsRefresh();
+  }
+
+  @override
+  void didChangeMetrics() {
+    _scheduleMetricsRefresh();
   }
 
   @override
@@ -149,11 +186,70 @@ class WorkComposerState extends State<WorkComposer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _text.removeListener(_onChanged);
     _focus.removeListener(_onFocusChanged);
     _text.dispose();
     _focus.dispose();
+    _paletteCurve.dispose();
+    _paletteAnimCtrl.dispose();
     super.dispose();
+  }
+
+  void _ensureOverlayShown() {
+    if (_overlayShowScheduled || _paletteOverlayCtrl.isShowing) return;
+    _overlayShowScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _overlayShowScheduled = false;
+      if (!mounted || _paletteOverlayCtrl.isShowing) return;
+      if (Overlay.maybeOf(context) != null) {
+        _paletteOverlayCtrl.show();
+        _refreshOverlayMetrics();
+      }
+    });
+  }
+
+  void _scheduleMetricsRefresh() {
+    if (_metricsRefreshScheduled) return;
+    _metricsRefreshScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _metricsRefreshScheduled = false;
+      _refreshOverlayMetrics();
+    });
+  }
+
+  void _refreshOverlayMetrics() {
+    if (!mounted) return;
+    final box = _composerCardKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return;
+    final composerTop = box.localToGlobal(Offset.zero).dy;
+    final composerWidth = box.size.width;
+    final topLimit = _topPadding + kToolbarHeight + 52;
+    final nextMaxHeight = (composerTop - topLimit - 12).clamp(112.0, 296.0);
+    if ((composerWidth - _cachedComposerWidth).abs() > 0.5 || (nextMaxHeight - _cachedMaxPaletteHeight).abs() > 0.5) {
+      setState(() {
+        _cachedComposerWidth = composerWidth;
+        _cachedMaxPaletteHeight = nextMaxHeight;
+      });
+    }
+  }
+
+  void _syncPaletteTransition(bool anyOpen, bool reduceMotion) {
+    if (anyOpen && !_wasAnyPaletteOpen) {
+      _wasAnyPaletteOpen = true;
+      if (reduceMotion) {
+        _paletteAnimCtrl.value = 1.0;
+      } else {
+        _paletteAnimCtrl.forward(from: 0.0);
+      }
+      _scheduleMetricsRefresh();
+    } else if (!anyOpen && _wasAnyPaletteOpen) {
+      _wasAnyPaletteOpen = false;
+      _paletteAnimCtrl.stop();
+      _paletteAnimCtrl.value = 0.0;
+    } else if (anyOpen && reduceMotion && _paletteAnimCtrl.value < 1.0) {
+      _paletteAnimCtrl.value = 1.0;
+    }
   }
 
   void _onFocusChanged() {
@@ -554,6 +650,70 @@ class WorkComposerState extends State<WorkComposer> {
       ),
   ];
 
+  Widget? _buildActivePalette({
+    required bool paletteOpen,
+    required List<WorkSlashCommand> slashCommands,
+    required _ActiveToken? mentionToken,
+    required List<String> mentionMatches,
+    required _ActiveToken? skillToken,
+    required List<WorkSkillInfo> skillMatches,
+    required double maxHeight,
+    required double bottomMargin,
+  }) {
+    if (paletteOpen) {
+      return WorkSlashPalette(
+        commands: slashCommands,
+        activeIndex: _activeSlashIndex,
+        engineLabel: widget.engineLabel,
+        maxHeight: maxHeight,
+        bottomMargin: bottomMargin,
+        onHoverIndex: (idx) {
+          if (_activeSlashIndex != idx) setState(() => _activeSlashIndex = idx);
+        },
+        onSelect: (cmd) => _acceptSlashCommand(cmd, allowImmediateExecute: true),
+      );
+    }
+    if (mentionToken != null && mentionMatches.isNotEmpty) {
+      return _MentionAutocompletePalette<String>(
+        paletteKey: const ValueKey('work-mention-palette'),
+        title: t('引用文件', 'Mention file'),
+        items: mentionMatches,
+        activeIndex: _activeMentionIndex,
+        maxHeight: maxHeight,
+        bottomMargin: bottomMargin,
+        onHoverIndex: (idx) {
+          if (_activeMentionIndex != idx) setState(() => _activeMentionIndex = idx);
+        },
+        onSelect: (path) => _acceptMention(mentionToken, path),
+        itemBuilder: (ctx, path, active) => (
+          icon: Icons.insert_drive_file_outlined,
+          label: path.split('/').lastOrNull ?? path,
+          subtitle: path.contains('/') ? path : null,
+        ),
+      );
+    }
+    if (skillToken != null && skillMatches.isNotEmpty) {
+      return _MentionAutocompletePalette<WorkSkillInfo>(
+        paletteKey: const ValueKey('work-skill-palette'),
+        title: t('调用技能', 'Use skill'),
+        items: skillMatches,
+        activeIndex: _activeSkillIndex,
+        maxHeight: maxHeight,
+        bottomMargin: bottomMargin,
+        onHoverIndex: (idx) {
+          if (_activeSkillIndex != idx) setState(() => _activeSkillIndex = idx);
+        },
+        onSelect: (skill) => _acceptSkill(skillToken, skill),
+        itemBuilder: (ctx, skill, active) => (
+          icon: Icons.auto_fix_high_rounded,
+          label: '\$${skill.slug}',
+          subtitle: skill.description.trim().isNotEmpty ? skill.description.trim() : skill.name,
+        ),
+      );
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -561,15 +721,271 @@ class WorkComposerState extends State<WorkComposer> {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final focused = _focus.hasFocus;
+    final reduceMotion = MewMotion.reduceMotion(context);
     final effectiveEffort = WorkReasoningEffort.effective(widget.reasoningEffort, widget.executionTier);
     final isUltra = effectiveEffort.isUltra;
     final slashCommands = _slashCommands;
     final paletteOpen = slashCommands.isNotEmpty;
     final mentionToken = (!paletteOpen && !_mentionDismissed) ? _tokenBeforeCursor('@') : null;
     final mentionMatches = mentionToken == null ? const <String>[] : _filterWorkspaceFiles(mentionToken.query);
+    final showMention = mentionToken != null && mentionMatches.isNotEmpty;
     final skillToken = (!paletteOpen && mentionToken == null && !_skillDismissed) ? _tokenBeforeCursor(r'$') : null;
     final skillMatches = skillToken == null ? const <WorkSkillInfo>[] : _filterSkills(skillToken.query);
+    final showSkill = skillToken != null && skillMatches.isNotEmpty;
+    final anyPaletteOpen = paletteOpen || showMention || showSkill;
     final canSend = _canSend;
+
+    _syncPaletteTransition(anyPaletteOpen, reduceMotion);
+    if (_hasOverlay && anyPaletteOpen) {
+      _scheduleMetricsRefresh();
+    }
+
+    final Widget composerCard = AnimatedContainer(
+      key: const ValueKey('work-composer-card'),
+      duration: MewMotion.duration(context, MewMotion.fast),
+      curve: MewMotion.decelerate,
+      decoration: BoxDecoration(
+        color: mew.elevatedSurface.withValues(alpha: dark ? 0.96 : 0.98),
+        borderRadius: MewRadius.rLg,
+        border: Border.all(
+          color: focused
+              ? scheme.primary.withValues(alpha: 0.55)
+              : widget.approvalPolicy == WorkApprovalPolicy.fullBypass
+              ? _kBypassTint.withValues(alpha: 0.48)
+              : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.96),
+          width: focused ? 1.25 : 0.9,
+        ),
+        boxShadow: MewShadows.floating(context),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (widget.pendingAttachments.isNotEmpty)
+            SizedBox(
+              height: 46,
+              child: ListView.separated(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                scrollDirection: Axis.horizontal,
+                itemCount: widget.pendingAttachments.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (ctx, idx) => _AttachmentChip(
+                  attachment: widget.pendingAttachments[idx],
+                  onRemove: widget.onRemoveAttachment == null
+                      ? null
+                      : () => widget.onRemoveAttachment!(widget.pendingAttachments[idx].id),
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 12, 0),
+            child: TextField(
+              key: const ValueKey('work-composer-input'),
+              controller: _text,
+              focusNode: _focus,
+              autofocus: false,
+              minLines: 1,
+              maxLines: 6,
+              textInputAction: (widget.sendOnEnter && !MewDesktop.isDesktop)
+                  ? TextInputAction.send
+                  : TextInputAction.newline,
+              onSubmitted: (widget.sendOnEnter && !MewDesktop.isDesktop) ? (_) => _submit() : null,
+              style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.45),
+              decoration: InputDecoration(
+                hintText: widget.isRunning
+                    ? t('输入纠偏指令，或 / 调用命令…', 'Steer mid-turn, or type / for actions…')
+                    : (widget.isOnline
+                          ? t('布置任务，或输入 / 查看命令…', 'Assign a task, or type / for actions…')
+                          : t('离线中：发送后将自动加入待发队列…', 'Offline: messages queue automatically…')),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                filled: false,
+                contentPadding: const EdgeInsets.symmetric(vertical: 11),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      _SlashToggleButton(
+                        key: const ValueKey('work-composer-slash'),
+                        active: paletteOpen,
+                        onTap: _toggleSlashPalette,
+                      ),
+                      if (widget.onPickAttachment != null) ...[
+                        const SizedBox(width: 6),
+                        _AttachIconButton(
+                          key: const ValueKey('work-composer-attach'),
+                          onTap: () {
+                            unfocus();
+                            widget.onPickAttachment!();
+                          },
+                        ),
+                      ],
+                      const SizedBox(width: 6),
+                      MewDropdownButton<WorkReasoningEffort>(
+                        key: const ValueKey('work-composer-reasoning'),
+                        value: effectiveEffort,
+                        options: _reasoningOptions(),
+                        compact: true,
+                        leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                        tint: isUltra ? _kUltraAccent : scheme.tertiary,
+                        title: null,
+                        maxPopoverWidth: 268,
+                        onChanged: (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
+                            ? null
+                            : (effort) {
+                                widget.onReasoningChanged?.call(effort);
+                                widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
+                              },
+                      ),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: _CompactChip(
+                          key: const ValueKey('work-composer-model'),
+                          icon: Icons.auto_awesome_rounded,
+                          label: widget.modelLabel.isEmpty ? t('选择模型', 'Select model') : widget.modelLabel,
+                          onTap: () {
+                            unfocus();
+                            widget.onPickModel();
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (widget.isRunning) ...[
+                  if (_hasText) ...[
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('work-composer-steer'),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+                        visualDensity: VisualDensity.compact,
+                        shape: const StadiumBorder(),
+                      ),
+                      onPressed: _sending ? null : _submit,
+                      icon: const Icon(Icons.alt_route_rounded, size: 15),
+                      label: Text(t('纠偏', 'Steer')),
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Tooltip(
+                    message: t('停止 / 紧急急停', 'Stop / Kill Switch'),
+                    child: MewPressScale(
+                      onTap: () {
+                        unfocus();
+                        widget.onKillSwitch();
+                      },
+                      scale: 0.9,
+                      child: Container(
+                        key: const ValueKey('work-composer-kill'),
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: scheme.error,
+                          shape: BoxShape.circle,
+                          boxShadow: MewShadows.soft(context),
+                        ),
+                        child: Icon(Icons.stop_rounded, size: 20, color: scheme.onError),
+                      ),
+                    ),
+                  ),
+                ] else
+                  Tooltip(
+                    message: widget.isOnline ? t('发送任务', 'Send task') : t('加入离线待发队列', 'Queue offline'),
+                    child: MewPressScale(
+                      onTap: canSend && !_sending ? _submit : null,
+                      scale: 0.9,
+                      child: AnimatedContainer(
+                        key: const ValueKey('work-composer-send'),
+                        duration: MewMotion.duration(context, MewMotion.fast),
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: canSend ? scheme.primary : scheme.surfaceContainerHigh,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Icon(
+                          widget.isOnline ? Icons.arrow_upward_rounded : Icons.schedule_send_rounded,
+                          size: 20,
+                          color: canSend ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final Widget anchoredComposerCard = _hasOverlay
+        ? OverlayPortal(
+            controller: _paletteOverlayCtrl,
+            overlayChildBuilder: (overlayContext) {
+              if (!anyPaletteOpen) return const SizedBox.shrink();
+              final media = MediaQuery.of(overlayContext);
+              final composerWidth = _cachedComposerWidth > 0
+                  ? _cachedComposerWidth
+                  : (media.size.width - 24).clamp(0.0, double.infinity);
+              final maxPaletteHeight = _cachedMaxPaletteHeight;
+              final palette = _buildActivePalette(
+                paletteOpen: paletteOpen,
+                slashCommands: slashCommands,
+                mentionToken: showMention ? mentionToken : null,
+                mentionMatches: mentionMatches,
+                skillToken: showSkill ? skillToken : null,
+                skillMatches: skillMatches,
+                maxHeight: maxPaletteHeight,
+                bottomMargin: 0,
+              );
+              if (palette == null) return const SizedBox.shrink();
+              final reduce = MewMotion.reduceMotion(overlayContext);
+              return CompositedTransformFollower(
+                link: _composerLayerLink,
+                showWhenUnlinked: false,
+                targetAnchor: Alignment.topLeft,
+                followerAnchor: Alignment.bottomLeft,
+                offset: const Offset(0, -8),
+                child: UnconstrainedBox(
+                  alignment: Alignment.bottomLeft,
+                  child: SizedBox(
+                    width: composerWidth,
+                    child: RepaintBoundary(
+                      child: reduce
+                          ? palette
+                          : FadeTransition(
+                              opacity: _paletteCurve,
+                              child: SlideTransition(position: _paletteSlide, child: palette),
+                            ),
+                    ),
+                  ),
+                ),
+              );
+            },
+            child: CompositedTransformTarget(key: _composerCardKey, link: _composerLayerLink, child: composerCard),
+          )
+        : composerCard;
+
+    final Widget? inlineFallbackPalette = (!_hasOverlay && anyPaletteOpen)
+        ? _buildActivePalette(
+            paletteOpen: paletteOpen,
+            slashCommands: slashCommands,
+            mentionToken: showMention ? mentionToken : null,
+            mentionMatches: mentionMatches,
+            skillToken: showSkill ? skillToken : null,
+            skillMatches: skillMatches,
+            maxHeight: 296.0,
+            bottomMargin: 8.0,
+          )
+        : null;
 
     return SafeArea(
       top: false,
@@ -579,48 +995,7 @@ class WorkComposerState extends State<WorkComposer> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (paletteOpen)
-              WorkSlashPalette(
-                commands: slashCommands,
-                activeIndex: _activeSlashIndex,
-                engineLabel: widget.engineLabel,
-                onHoverIndex: (idx) {
-                  if (_activeSlashIndex != idx) setState(() => _activeSlashIndex = idx);
-                },
-                onSelect: (cmd) => _acceptSlashCommand(cmd, allowImmediateExecute: true),
-              )
-            else if (mentionToken != null && mentionMatches.isNotEmpty)
-              _MentionAutocompletePalette<String>(
-                paletteKey: const ValueKey('work-mention-palette'),
-                title: t('引用文件', 'Mention file'),
-                items: mentionMatches,
-                activeIndex: _activeMentionIndex,
-                onHoverIndex: (idx) {
-                  if (_activeMentionIndex != idx) setState(() => _activeMentionIndex = idx);
-                },
-                onSelect: (path) => _acceptMention(mentionToken, path),
-                itemBuilder: (ctx, path, active) => (
-                  icon: Icons.insert_drive_file_outlined,
-                  label: path.split('/').lastOrNull ?? path,
-                  subtitle: path.contains('/') ? path : null,
-                ),
-              )
-            else if (skillToken != null && skillMatches.isNotEmpty)
-              _MentionAutocompletePalette<WorkSkillInfo>(
-                paletteKey: const ValueKey('work-skill-palette'),
-                title: t('调用技能', 'Use skill'),
-                items: skillMatches,
-                activeIndex: _activeSkillIndex,
-                onHoverIndex: (idx) {
-                  if (_activeSkillIndex != idx) setState(() => _activeSkillIndex = idx);
-                },
-                onSelect: (skill) => _acceptSkill(skillToken, skill),
-                itemBuilder: (ctx, skill, active) => (
-                  icon: Icons.auto_fix_high_rounded,
-                  label: '\$${skill.slug}',
-                  subtitle: skill.description.trim().isNotEmpty ? skill.description.trim() : skill.name,
-                ),
-              ),
+            ?inlineFallbackPalette,
             if (widget.pendingOutbox.isNotEmpty)
               _OutboxQueueStrip(
                 items: widget.pendingOutbox,
@@ -628,191 +1003,7 @@ class WorkComposerState extends State<WorkComposer> {
                 onFlush: widget.onFlushOutbox,
                 onCancel: widget.onCancelOutbox,
               ),
-            AnimatedContainer(
-              key: const ValueKey('work-composer-card'),
-              duration: MewMotion.duration(context, MewMotion.fast),
-              curve: MewMotion.decelerate,
-              decoration: BoxDecoration(
-                color: mew.elevatedSurface.withValues(alpha: dark ? 0.96 : 0.98),
-                borderRadius: MewRadius.rLg,
-                border: Border.all(
-                  color: focused
-                      ? scheme.primary.withValues(alpha: 0.55)
-                      : widget.approvalPolicy == WorkApprovalPolicy.fullBypass
-                      ? _kBypassTint.withValues(alpha: 0.48)
-                      : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.96),
-                  width: focused ? 1.25 : 0.9,
-                ),
-                boxShadow: MewShadows.floating(context),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (widget.pendingAttachments.isNotEmpty)
-                    SizedBox(
-                      height: 46,
-                      child: ListView.separated(
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-                        scrollDirection: Axis.horizontal,
-                        itemCount: widget.pendingAttachments.length,
-                        separatorBuilder: (_, _) => const SizedBox(width: 8),
-                        itemBuilder: (ctx, idx) => _AttachmentChip(
-                          attachment: widget.pendingAttachments[idx],
-                          onRemove: widget.onRemoveAttachment == null
-                              ? null
-                              : () => widget.onRemoveAttachment!(widget.pendingAttachments[idx].id),
-                        ),
-                      ),
-                    ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 12, 0),
-                    child: TextField(
-                      key: const ValueKey('work-composer-input'),
-                      controller: _text,
-                      focusNode: _focus,
-                      autofocus: false,
-                      minLines: 1,
-                      maxLines: 6,
-                      textInputAction: (widget.sendOnEnter && !MewDesktop.isDesktop)
-                          ? TextInputAction.send
-                          : TextInputAction.newline,
-                      onSubmitted: (widget.sendOnEnter && !MewDesktop.isDesktop) ? (_) => _submit() : null,
-                      style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.45),
-                      decoration: InputDecoration(
-                        hintText: widget.isRunning
-                            ? t('输入纠偏指令，或 / 调用命令…', 'Steer mid-turn, or type / for actions…')
-                            : (widget.isOnline
-                                  ? t('布置任务，或输入 / 查看命令…', 'Assign a task, or type / for actions…')
-                                  : t('离线中：发送后将自动加入待发队列…', 'Offline: messages queue automatically…')),
-                        border: InputBorder.none,
-                        enabledBorder: InputBorder.none,
-                        focusedBorder: InputBorder.none,
-                        filled: false,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 11),
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Row(
-                            children: [
-                              _SlashToggleButton(
-                                key: const ValueKey('work-composer-slash'),
-                                active: paletteOpen,
-                                onTap: _toggleSlashPalette,
-                              ),
-                              if (widget.onPickAttachment != null) ...[
-                                const SizedBox(width: 6),
-                                _AttachIconButton(
-                                  key: const ValueKey('work-composer-attach'),
-                                  onTap: () {
-                                    unfocus();
-                                    widget.onPickAttachment!();
-                                  },
-                                ),
-                              ],
-                              const SizedBox(width: 6),
-                              MewDropdownButton<WorkReasoningEffort>(
-                                key: const ValueKey('work-composer-reasoning'),
-                                value: effectiveEffort,
-                                options: _reasoningOptions(),
-                                compact: true,
-                                leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                                tint: isUltra ? _kUltraAccent : scheme.tertiary,
-                                title: null,
-                                maxPopoverWidth: 268,
-                                onChanged: (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
-                                    ? null
-                                    : (effort) {
-                                        widget.onReasoningChanged?.call(effort);
-                                        widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
-                                      },
-                              ),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: _CompactChip(
-                                  key: const ValueKey('work-composer-model'),
-                                  icon: Icons.auto_awesome_rounded,
-                                  label: widget.modelLabel.isEmpty ? t('选择模型', 'Select model') : widget.modelLabel,
-                                  onTap: () {
-                                    unfocus();
-                                    widget.onPickModel();
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        if (widget.isRunning) ...[
-                          if (_hasText) ...[
-                            FilledButton.tonalIcon(
-                              key: const ValueKey('work-composer-steer'),
-                              style: FilledButton.styleFrom(
-                                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                                visualDensity: VisualDensity.compact,
-                                shape: const StadiumBorder(),
-                              ),
-                              onPressed: _sending ? null : _submit,
-                              icon: const Icon(Icons.alt_route_rounded, size: 15),
-                              label: Text(t('纠偏', 'Steer')),
-                            ),
-                            const SizedBox(width: 6),
-                          ],
-                          Tooltip(
-                            message: t('停止 / 紧急急停', 'Stop / Kill Switch'),
-                            child: MewPressScale(
-                              onTap: () {
-                                unfocus();
-                                widget.onKillSwitch();
-                              },
-                              scale: 0.9,
-                              child: Container(
-                                key: const ValueKey('work-composer-kill'),
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  color: scheme.error,
-                                  shape: BoxShape.circle,
-                                  boxShadow: MewShadows.soft(context),
-                                ),
-                                child: Icon(Icons.stop_rounded, size: 20, color: scheme.onError),
-                              ),
-                            ),
-                          ),
-                        ] else
-                          Tooltip(
-                            message: widget.isOnline ? t('发送任务', 'Send task') : t('加入离线待发队列', 'Queue offline'),
-                            child: MewPressScale(
-                              onTap: canSend && !_sending ? _submit : null,
-                              scale: 0.9,
-                              child: AnimatedContainer(
-                                key: const ValueKey('work-composer-send'),
-                                duration: MewMotion.duration(context, MewMotion.fast),
-                                width: 38,
-                                height: 38,
-                                decoration: BoxDecoration(
-                                  color: canSend ? scheme.primary : scheme.surfaceContainerHigh,
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  widget.isOnline ? Icons.arrow_upward_rounded : Icons.schedule_send_rounded,
-                                  size: 20,
-                                  color: canSend ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
+            anchoredComposerCard,
           ],
         ),
       ),
@@ -955,6 +1146,8 @@ class _MentionAutocompletePalette<T> extends StatelessWidget {
     required this.onSelect,
     required this.itemBuilder,
     this.onHoverIndex,
+    this.maxHeight = 296.0,
+    this.bottomMargin = 8.0,
   });
 
   final Key paletteKey;
@@ -963,6 +1156,8 @@ class _MentionAutocompletePalette<T> extends StatelessWidget {
   final int activeIndex;
   final ValueChanged<T> onSelect;
   final ValueChanged<int>? onHoverIndex;
+  final double maxHeight;
+  final double bottomMargin;
   final ({IconData icon, String label, String? subtitle}) Function(BuildContext context, T item, bool active)
   itemBuilder;
 
@@ -975,107 +1170,122 @@ class _MentionAutocompletePalette<T> extends StatelessWidget {
     final safeIdx = activeIndex.clamp(0, items.length - 1);
     const radius = BorderRadius.all(Radius.circular(18));
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 260),
-        child: Container(
-          key: paletteKey,
-          decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
-          child: Material(
-            color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
-            shape: RoundedRectangleBorder(
-              borderRadius: radius,
-              side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 9, 14, 5),
-                  child: Text(
-                    title,
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      fontWeight: FontWeight.w700,
-                      color: scheme.onSurfaceVariant,
-                    ),
+    final palette = ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Container(
+        key: paletteKey,
+        decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
+        child: Material(
+          color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 9, 14, 5),
+                child: Text(
+                  title,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
-                Flexible(
-                  child: ListView.separated(
-                    padding: const EdgeInsets.fromLTRB(6, 0, 6, 6),
-                    shrinkWrap: true,
-                    itemCount: items.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 2),
-                    itemBuilder: (ctx, idx) {
-                      final item = items[idx];
-                      final active = idx == safeIdx;
-                      final meta = itemBuilder(ctx, item, active);
-                      final rowBg = active
-                          ? (dark
-                                ? scheme.surfaceContainerHigh.withValues(alpha: 0.92)
-                                : mew.accentSoft.withValues(alpha: 0.92))
-                          : Colors.transparent;
-                      return MouseRegion(
-                        onEnter: (_) => onHoverIndex?.call(idx),
-                        child: Material(
-                          color: rowBg,
-                          borderRadius: const BorderRadius.all(Radius.circular(10)),
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: () {
-                              unawaited(HapticFeedback.selectionClick());
-                              onSelect(item);
-                            },
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                              child: Row(
-                                children: [
-                                  Icon(meta.icon, size: 16, color: active ? scheme.primary : scheme.onSurfaceVariant),
-                                  const SizedBox(width: 9),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      mainAxisSize: MainAxisSize.min,
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(6, 0, 6, 6),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var idx = 0; idx < items.length; idx++) ...[
+                        if (idx > 0) const SizedBox(height: 2),
+                        Builder(
+                          builder: (ctx) {
+                            final item = items[idx];
+                            final active = idx == safeIdx;
+                            final meta = itemBuilder(ctx, item, active);
+                            final rowBg = active
+                                ? (dark
+                                      ? scheme.surfaceContainerHigh.withValues(alpha: 0.92)
+                                      : mew.accentSoft.withValues(alpha: 0.92))
+                                : Colors.transparent;
+                            return MouseRegion(
+                              onEnter: (_) => onHoverIndex?.call(idx),
+                              child: Material(
+                                color: rowBg,
+                                borderRadius: const BorderRadius.all(Radius.circular(10)),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: () {
+                                    unawaited(HapticFeedback.selectionClick());
+                                    onSelect(item);
+                                  },
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                    child: Row(
                                       children: [
-                                        Text(
-                                          meta.label,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: theme.textTheme.bodySmall?.copyWith(
-                                            fontWeight: FontWeight.w700,
-                                            color: scheme.onSurface,
+                                        Icon(
+                                          meta.icon,
+                                          size: 16,
+                                          color: active ? scheme.primary : scheme.onSurfaceVariant,
+                                        ),
+                                        const SizedBox(width: 9),
+                                        Expanded(
+                                          child: Column(
+                                            crossAxisAlignment: CrossAxisAlignment.start,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Text(
+                                                meta.label,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme.textTheme.bodySmall?.copyWith(
+                                                  fontWeight: FontWeight.w700,
+                                                  color: scheme.onSurface,
+                                                ),
+                                              ),
+                                              if (meta.subtitle != null && meta.subtitle!.isNotEmpty)
+                                                Text(
+                                                  meta.subtitle!,
+                                                  maxLines: 1,
+                                                  overflow: TextOverflow.ellipsis,
+                                                  style: theme.textTheme.labelSmall?.copyWith(
+                                                    fontSize: 11,
+                                                    color: scheme.onSurfaceVariant,
+                                                  ),
+                                                ),
+                                            ],
                                           ),
                                         ),
-                                        if (meta.subtitle != null && meta.subtitle!.isNotEmpty)
-                                          Text(
-                                            meta.subtitle!,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: theme.textTheme.labelSmall?.copyWith(
-                                              fontSize: 11,
-                                              color: scheme.onSurfaceVariant,
-                                            ),
-                                          ),
                                       ],
                                     ),
                                   ),
-                                ],
+                                ),
                               ),
-                            ),
-                          ),
+                            );
+                          },
                         ),
-                      );
-                    },
+                      ],
+                    ],
                   ),
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
+    );
+
+    if (bottomMargin <= 0) return palette;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomMargin),
+      child: palette,
     );
   }
 }

@@ -106,18 +106,22 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         key: const ValueKey('workspace-shell-stack'),
         index: isWork ? 1 : 0,
         children: [
-          TickerMode(
-            enabled: !isWork,
-            child: ExcludeFocus(
-              excluding: isWork,
-              child: const ChatPage(key: ValueKey('chat-stage')),
+          RepaintBoundary(
+            child: TickerMode(
+              enabled: !isWork,
+              child: ExcludeFocus(
+                excluding: isWork,
+                child: const ChatPage(key: ValueKey('chat-stage')),
+              ),
             ),
           ),
-          TickerMode(
-            enabled: isWork,
-            child: ExcludeFocus(
-              excluding: !isWork,
-              child: const WorkPage(key: ValueKey('work-stage')),
+          RepaintBoundary(
+            child: TickerMode(
+              enabled: isWork,
+              child: ExcludeFocus(
+                excluding: !isWork,
+                child: const WorkPage(key: ValueKey('work-stage')),
+              ),
             ),
           ),
         ],

@@ -278,6 +278,22 @@ func (s *Store) ProviderInventory() []VaultProviderInventory {
 		if src := s.providerSources[id]; len(src) > 0 {
 			sources = append([]string(nil), src...)
 		}
+		var models []string
+		if len(p.Models) > 0 {
+			seenModels := make(map[string]struct{}, len(p.Models))
+			models = make([]string, 0, len(p.Models))
+			for _, m := range p.Models {
+				mid := strings.TrimSpace(m.ID)
+				if mid == "" {
+					continue
+				}
+				if _, dup := seenModels[mid]; dup {
+					continue
+				}
+				seenModels[mid] = struct{}{}
+				models = append(models, mid)
+			}
+		}
 		out = append(out, VaultProviderInventory{
 			ID:              p.ID,
 			AliasIDs:        aliasesByCanon[id],
@@ -289,6 +305,7 @@ func (s *Store) ProviderInventory() []VaultProviderInventory {
 			KeyFingerprints: fps,
 			SourceDevices:   sources,
 			ModelCount:      len(p.Models),
+			Models:          models,
 		})
 	}
 	return out

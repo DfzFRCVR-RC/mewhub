@@ -402,23 +402,10 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
 
   Future<void> _showMenu(BuildContext context) async {
     final menu = <(String, IconData, String, bool)>[
-      if (hasSession) ...[
-        ('export', Icons.ios_share_rounded, t('导出记录 (Markdown)', 'Export transcript (Markdown)'), false),
-        ('fork', Icons.call_split_rounded, t('分叉任务 (Fork)', 'Fork task'), false),
-      ],
-      (
-        'inspector',
-        inInspector ? Icons.view_stream_outlined : Icons.difference_outlined,
-        inInspector
-            ? t('返回时间轴', 'Back to timeline')
-            : (diffCount > 0 ? t('检视器（$diffCount 处变更）', 'Inspector ($diffCount diffs)') : t('检视器', 'Inspector')),
-        false,
-      ),
-      ('metrics', Icons.analytics_outlined, t('节点监控', 'Node metrics'), false),
-      ('storage', Icons.storage_rounded, t('存储管理', 'Storage manager'), false),
+      ('agents', Icons.hub_outlined, t('子智能体', 'Sub-agents'), false),
+      if (hasSession) ('fork', Icons.call_split_rounded, t('分叉任务 (Fork)', 'Fork task'), false),
       ('sync', Icons.sync_rounded, t('刷新同步', 'Refresh sync'), false),
       if (hasSession) ('checkpoints', Icons.history_rounded, t('回滚检查点', 'Rollback checkpoint'), false),
-      ('node_detail', Icons.dns_outlined, t('节点详情', 'Node details'), false),
       if (hasSession || isRunning) ('kill_switch', Icons.gpp_maybe_rounded, t('紧急急停', 'Kill Switch'), true),
     ];
 
@@ -428,7 +415,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
       barrierColor: Colors.transparent,
       transitionDuration: MewMotion.duration(context, MewMotion.fast),
-      pageBuilder: (ctx, _, _) => _WorkHeaderMenu(items: menu),
+      pageBuilder: (ctx, _, _) => _WorkHeaderMenu(items: menu, activeAgentCount: activeAgentCount),
       transitionBuilder: (ctx, animation, _, child) {
         final progress = animation.drive(CurveTween(curve: MewMotion.decelerate));
         return SafeArea(
@@ -450,9 +437,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       },
     );
     if (!context.mounted || action == null) return;
-    if (action == 'export' && onExport != null) {
-      onExport!();
-    } else if (action == 'fork' && onFork != null) {
+    if (action == 'fork' && onFork != null) {
       onFork!();
     } else {
       onMenu(action);
@@ -500,9 +485,10 @@ class _WorkHeaderActionButton extends StatelessWidget {
 }
 
 class _WorkHeaderMenu extends StatelessWidget {
-  const _WorkHeaderMenu({required this.items});
+  const _WorkHeaderMenu({required this.items, required this.activeAgentCount});
 
   final List<(String, IconData, String, bool)> items;
+  final int activeAgentCount;
 
   @override
   Widget build(BuildContext context) {
@@ -533,12 +519,12 @@ class _WorkHeaderMenu extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (final (action, icon, label, destructive) in items) ...[
-                  if (destructive)
+                for (var i = 0; i < items.length; i++) ...[
+                  if (items[i].$4 && i > 0 && items[i - 1].$1 != 'agents')
                     Divider(height: 9, indent: 10, endIndent: 10, color: mew.cardBorder.withValues(alpha: 0.8)),
                   InkWell(
                     borderRadius: MewRadius.rSm,
-                    onTap: () => Navigator.pop(context, action),
+                    onTap: () => Navigator.pop(context, items[i].$1),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(minHeight: 42),
                       child: Padding(
@@ -549,27 +535,54 @@ class _WorkHeaderMenu extends StatelessWidget {
                               width: 30,
                               height: 30,
                               decoration: BoxDecoration(
-                                color: (destructive ? colors.error : colors.primary).withValues(alpha: 0.11),
+                                color: (items[i].$4 ? colors.error : colors.primary).withValues(alpha: 0.11),
                                 shape: BoxShape.circle,
                               ),
-                              child: Icon(icon, size: 16.5, color: destructive ? colors.error : colors.primary),
+                              child: Icon(items[i].$2, size: 16.5, color: items[i].$4 ? colors.error : colors.primary),
                             ),
                             const SizedBox(width: 11),
                             Expanded(
                               child: Text(
-                                label,
+                                items[i].$3,
                                 style: theme.textTheme.bodyMedium?.copyWith(
                                   fontSize: 13.5,
-                                  color: destructive ? colors.error : colors.onSurface,
-                                  fontWeight: FontWeight.w500,
+                                  color: items[i].$4 ? colors.error : colors.onSurface,
+                                  fontWeight: items[i].$1 == 'agents' ? FontWeight.w600 : FontWeight.w500,
                                 ),
                               ),
                             ),
+                            if (items[i].$1 == 'agents' && activeAgentCount > 0) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                key: const ValueKey('work-menu-agents-count'),
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: mew.success.withValues(alpha: dark ? 0.22 : 0.14),
+                                  borderRadius: MewRadius.rPill,
+                                  border: Border.all(
+                                    color: mew.success.withValues(alpha: dark ? 0.45 : 0.30),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: Text(
+                                  '$activeAgentCount',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: mew.success,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    height: 1.15,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ],
                         ),
                       ),
                     ),
                   ),
+                  if (items[i].$1 == 'agents' && i < items.length - 1)
+                    _DashedMenuDivider(color: mew.cardBorder.withValues(alpha: dark ? 0.90 : 0.95)),
                 ],
               ],
             ),
@@ -578,4 +591,46 @@ class _WorkHeaderMenu extends StatelessWidget {
       ),
     );
   }
+}
+
+class _DashedMenuDivider extends StatelessWidget {
+  const _DashedMenuDivider({required this.color});
+
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+    child: SizedBox(
+      height: 1,
+      width: double.infinity,
+      child: CustomPaint(painter: _DashedLinePainter(color: color)),
+    ),
+  );
+}
+
+class _DashedLinePainter extends CustomPainter {
+  const _DashedLinePainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round;
+    const dash = 4.0;
+    const gap = 3.0;
+    final y = size.height / 2;
+    var x = 0.0;
+    while (x < size.width) {
+      final end = (x + dash).clamp(0.0, size.width);
+      canvas.drawLine(Offset(x, y), Offset(end, y), paint);
+      x += dash + gap;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedLinePainter oldDelegate) => oldDelegate.color != color;
 }

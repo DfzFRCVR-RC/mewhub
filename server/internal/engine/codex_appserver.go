@@ -78,13 +78,20 @@ func (a *CodexAppServerAdapter) StartWorker(ctx context.Context, cfg LaunchConfi
 	}
 
 	w := &codexAppServerWorker{
-		cfg:             cfg,
-		cb:              cb,
-		pendingCalls:    make(map[int64]chan rpcResponseMsg),
-		pendingApproval: make(map[string]*activeApproval),
-		pendingTurns:    make(map[string]*pendingTurnMeta),
-		lastActivity:    time.Now(),
-		stopIdleCh:      make(chan struct{}),
+		cfg:              cfg,
+		cb:               cb,
+		pendingCalls:     make(map[int64]chan rpcResponseMsg),
+		pendingApproval:  make(map[string]*activeApproval),
+		pendingTurns:     make(map[string]*pendingTurnMeta),
+		seenCollabAgents: make(map[string]struct{}),
+		threadToAgentID:  make(map[string]string),
+		subagentOutputs:  make(map[string]string),
+		seenWarnings:     make(map[string]struct{}),
+		failedTurnErrors: make(map[string]string),
+		pendingTurnError: make(map[string]string),
+		emittedFatalErr:  make(map[string]string),
+		lastActivity:     time.Now(),
+		stopIdleCh:       make(chan struct{}),
 	}
 	if err := w.ensureStarted(ctx); err != nil {
 		return nil, err
@@ -139,23 +146,30 @@ type codexAppServerWorker struct {
 	cfg LaunchConfig
 	cb  Callbacks
 
-	procMu          sync.Mutex
-	cmd             *exec.Cmd
-	stdin           io.WriteCloser
-	writeMu         sync.Mutex
-	running         bool
-	initializing    bool
-	closed          bool
-	threadID        string
-	activeTurnID    string
-	inPlanMode      bool
-	turnHistory     []string
-	pendingTurns    map[string]*pendingTurnMeta
-	lastPendingTurn *pendingTurnMeta
-	lastActivity    time.Time
-	nextReqID       atomic.Int64
-	stopIdleCh      chan struct{}
-	stopIdleOnce    sync.Once
+	procMu           sync.Mutex
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	writeMu          sync.Mutex
+	running          bool
+	initializing     bool
+	closed           bool
+	threadID         string
+	activeTurnID     string
+	inPlanMode       bool
+	turnHistory      []string
+	pendingTurns     map[string]*pendingTurnMeta
+	lastPendingTurn  *pendingTurnMeta
+	seenCollabAgents map[string]struct{}
+	threadToAgentID  map[string]string
+	subagentOutputs  map[string]string
+	seenWarnings     map[string]struct{}
+	failedTurnErrors map[string]string
+	pendingTurnError map[string]string
+	emittedFatalErr  map[string]string
+	lastActivity     time.Time
+	nextReqID        atomic.Int64
+	stopIdleCh       chan struct{}
+	stopIdleOnce     sync.Once
 
 	callsMu      sync.Mutex
 	pendingCalls map[int64]chan rpcResponseMsg
@@ -264,7 +278,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.3.0",
+			"version": "2.3.1",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -1166,8 +1180,15 @@ func (w *codexAppServerWorker) readStdoutLoop(r io.Reader, ownerCmd *exec.Cmd) {
 	}
 
 	// Process exited; mark not running if this was still the active process.
+	var flushedErrs []struct{ turnID, msg string }
 	w.procMu.Lock()
 	if w.cmd == ownerCmd {
+		for tid, emsg := range w.pendingTurnError {
+			if emsg != "" {
+				flushedErrs = append(flushedErrs, struct{ turnID, msg string }{tid, emsg})
+			}
+		}
+		w.pendingTurnError = nil
 		w.running = false
 		w.cmd = nil
 		w.stdin = nil
@@ -1176,6 +1197,13 @@ func (w *codexAppServerWorker) readStdoutLoop(r io.Reader, ownerCmd *exec.Cmd) {
 		w.lastPendingTurn = nil
 	}
 	w.procMu.Unlock()
+	for _, fe := range flushedErrs {
+		w.emit(protocol.EventSystemNotice, fe.turnID, "", map[string]any{
+			"severity": "error",
+			"code":     "codex_error",
+			"message":  fe.msg,
+		})
+	}
 }
 
 func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
@@ -1383,6 +1411,180 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	w.emit(protocol.EventApprovalRequested, turnID, "", evPayload)
 }
 
+func (w *codexAppServerWorker) subagentIDForThread(threadID string) string {
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if id := w.threadToAgentID[threadID]; id != "" {
+		return id
+	}
+	return "sub_" + threadID
+}
+
+func (w *codexAppServerWorker) recordCollabMapping(item map[string]any, canonicalID string) {
+	if canonicalID == "" {
+		return
+	}
+	recv := extractReceiverThreadIDs(item)
+	if len(recv) == 0 {
+		return
+	}
+	w.procMu.Lock()
+	if w.threadToAgentID == nil {
+		w.threadToAgentID = make(map[string]string)
+	}
+	for _, tid := range recv {
+		w.threadToAgentID[tid] = canonicalID
+	}
+	w.procMu.Unlock()
+}
+
+func (w *codexAppServerWorker) markCollabSeen(canonicalID string) bool {
+	if canonicalID == "" {
+		return true
+	}
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if w.seenCollabAgents == nil {
+		w.seenCollabAgents = make(map[string]struct{})
+	}
+	if _, ok := w.seenCollabAgents[canonicalID]; ok {
+		return false
+	}
+	w.seenCollabAgents[canonicalID] = struct{}{}
+	return true
+}
+
+func (w *codexAppServerWorker) markWarningSeen(msg string) bool {
+	key := strings.TrimSpace(msg)
+	if key == "" {
+		return false
+	}
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if w.seenWarnings == nil {
+		w.seenWarnings = make(map[string]struct{})
+	}
+	if _, ok := w.seenWarnings[key]; ok {
+		return false
+	}
+	w.seenWarnings[key] = struct{}{}
+	return true
+}
+
+func (w *codexAppServerWorker) appendSubagentOutput(agentID, delta string) string {
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if w.subagentOutputs == nil {
+		w.subagentOutputs = make(map[string]string)
+	}
+	combined := w.subagentOutputs[agentID] + delta
+	if runes := []rune(combined); len(runes) > 8000 {
+		combined = string(runes[:8000]) + "…"
+	}
+	w.subagentOutputs[agentID] = combined
+	return combined
+}
+
+func (w *codexAppServerWorker) setSubagentOutput(agentID, text string) string {
+	if runes := []rune(text); len(runes) > 8000 {
+		text = string(runes[:8000]) + "…"
+	}
+	w.procMu.Lock()
+	if w.subagentOutputs == nil {
+		w.subagentOutputs = make(map[string]string)
+	}
+	w.subagentOutputs[agentID] = text
+	w.procMu.Unlock()
+	return text
+}
+
+func extractNotifThreadID(p map[string]any) string {
+	if id := firstString(p, "threadId", "thread_id"); id != "" {
+		return id
+	}
+	if thObj, ok := p["thread"].(map[string]any); ok {
+		return firstString(thObj, "id", "threadId", "thread_id")
+	}
+	return ""
+}
+
+func normalizeErrKey(msg string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(msg))), " ")
+}
+
+func (w *codexAppServerWorker) handleChildThreadNotification(method, childThreadID, turnID string, p map[string]any) {
+	agentID := w.subagentIDForThread(childThreadID)
+	switch method {
+	case "item/agentMessage/delta", "item/plan/delta":
+		delta := firstString(p, "delta", "text")
+		if delta == "" {
+			return
+		}
+		preview := w.appendSubagentOutput(agentID, delta)
+		w.emit(protocol.EventAgentOutput, turnID, agentID, map[string]any{
+			"agent_id":       agentID,
+			"thread_id":      childThreadID,
+			"delta":          delta,
+			"output_preview": preview,
+		})
+	case "item/completed":
+		item, _ := p["item"].(map[string]any)
+		if item == nil {
+			item = p
+		}
+		it := strings.ToLower(firstString(item, "type"))
+		if it == "agentmessage" || it == "agent_message" {
+			text := extractNestedText(item, "text", "content")
+			if text == "" {
+				return
+			}
+			preview := w.setSubagentOutput(agentID, text)
+			w.emit(protocol.EventAgentOutput, turnID, agentID, map[string]any{
+				"agent_id":       agentID,
+				"thread_id":      childThreadID,
+				"text":           text,
+				"output_preview": preview,
+			})
+		}
+	case "turn/completed":
+		status := strings.ToLower(strings.TrimSpace(firstString(p, "status")))
+		if status == "" {
+			if turnObj, ok := p["turn"].(map[string]any); ok {
+				status = strings.ToLower(strings.TrimSpace(firstString(turnObj, "status")))
+			}
+		}
+		errMsg := extractCodexErrorMessage(p)
+		if status == "failed" || errMsg != "" {
+			payload := map[string]any{
+				"agent_id":  agentID,
+				"thread_id": childThreadID,
+				"status":    "failed",
+			}
+			if errMsg != "" {
+				payload["error"] = errMsg
+				payload["output_preview"] = errMsg
+				payload["current_action"] = errMsg
+			}
+			w.emit(protocol.EventAgentFailed, turnID, agentID, payload)
+		} else if status == "interrupted" || status == "cancelled" {
+			w.emit(protocol.EventAgentFailed, turnID, agentID, map[string]any{
+				"agent_id":  agentID,
+				"thread_id": childThreadID,
+				"status":    "cancelled",
+			})
+		} else {
+			w.emit(protocol.EventAgentCompleted, turnID, agentID, map[string]any{
+				"agent_id":  agentID,
+				"thread_id": childThreadID,
+				"status":    "completed",
+			})
+		}
+	default:
+		// Ignore child-thread warnings, deprecations, errors, tools, and turn lifecycle events.
+		return
+	}
+}
+
 func (w *codexAppServerWorker) handleNotification(method string, rawParams json.RawMessage) {
 	var p map[string]any
 	_ = json.Unmarshal(rawParams, &p)
@@ -1390,10 +1592,17 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		p = map[string]any{}
 	}
 	turnID := extractTurnID(p)
-	if turnID == "" {
-		w.procMu.Lock()
+	notifThreadID := extractNotifThreadID(p)
+	w.procMu.Lock()
+	mainThreadID := w.threadID
+	if turnID == "" && (notifThreadID == "" || mainThreadID == "" || notifThreadID == mainThreadID) {
 		turnID = w.activeTurnID
-		w.procMu.Unlock()
+	}
+	w.procMu.Unlock()
+
+	if notifThreadID != "" && mainThreadID != "" && notifThreadID != mainThreadID {
+		w.handleChildThreadNotification(method, notifThreadID, turnID, p)
+		return
 	}
 	itemID := firstString(p, "itemId", "item_id")
 
@@ -1448,6 +1657,11 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		if w.activeTurnID == turnID {
 			w.activeTurnID = ""
 		}
+		pendingErr := ""
+		if w.pendingTurnError != nil {
+			pendingErr = w.pendingTurnError[turnID]
+			delete(w.pendingTurnError, turnID)
+		}
 		w.procMu.Unlock()
 		status := strings.ToLower(strings.TrimSpace(firstString(p, "status")))
 		if status == "" {
@@ -1457,6 +1671,17 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		}
 		errMsg := extractCodexErrorMessage(p)
 		if status == "failed" || errMsg != "" {
+			if errMsg == "" {
+				errMsg = pendingErr
+			}
+			w.procMu.Lock()
+			if w.failedTurnErrors == nil {
+				w.failedTurnErrors = make(map[string]string)
+			}
+			if norm := normalizeErrKey(errMsg); norm != "" && turnID != "" {
+				w.failedTurnErrors[turnID] = norm
+			}
+			w.procMu.Unlock()
 			payload := make(map[string]any, len(p)+3)
 			for k, v := range p {
 				payload[k] = v
@@ -1468,6 +1693,13 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		} else if status == "interrupted" {
 			w.emit(protocol.EventTurnInterrupted, turnID, "", p)
 		} else {
+			if pendingErr != "" {
+				w.emit(protocol.EventSystemNotice, turnID, "", map[string]any{
+					"severity": "error",
+					"code":     "codex_error",
+					"message":  pendingErr,
+				})
+			}
 			w.emit(protocol.EventTurnCompleted, turnID, "", p)
 		}
 
@@ -1530,9 +1762,20 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			"reason":     reason,
 		})
 
-	case "warning", "configWarning", "deprecationNotice":
+	case "deprecationNotice":
+		return
+
+	case "warning", "configWarning":
 		msg := strings.TrimSpace(firstString(p, "message", "summary", "text"))
 		if msg == "" {
+			return
+		}
+		lowerMsg := strings.ToLower(msg)
+		if method == "configWarning" && strings.Contains(lowerMsg, "multi_agent") &&
+			(strings.Contains(lowerMsg, "deprecat") || strings.Contains(lowerMsg, "multi_agent_v2") || strings.Contains(lowerMsg, "features")) {
+			return
+		}
+		if method == "configWarning" && !w.markWarningSeen(msg) {
 			return
 		}
 		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
@@ -1561,7 +1804,14 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		}
 		itemType := firstString(item, "type")
 		if IsCollabItemType(itemType) {
-			w.emit(protocol.EventAgentSpawned, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "running"))
+			payload := BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "running")
+			canonicalID, _ := payload["agent_id"].(string)
+			w.recordCollabMapping(item, canonicalID)
+			evType := protocol.EventAgentSpawned
+			if !w.markCollabSeen(canonicalID) {
+				evType = protocol.EventAgentUpdated
+			}
+			w.emit(evType, turnID, iid, payload)
 			return
 		}
 		switch strings.ToLower(itemType) {
@@ -1597,11 +1847,17 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		itemType := firstString(item, "type")
 		if IsCollabItemType(itemType) {
 			st := strings.ToLower(firstString(item, "status"))
+			terminalStatus := "completed"
+			evType := protocol.EventAgentCompleted
 			if st == "failed" || st == "error" || st == "cancelled" {
-				w.emit(protocol.EventAgentFailed, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, st))
-			} else {
-				w.emit(protocol.EventAgentCompleted, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "completed"))
+				terminalStatus = st
+				evType = protocol.EventAgentFailed
 			}
+			payload := BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, terminalStatus)
+			canonicalID, _ := payload["agent_id"].(string)
+			w.recordCollabMapping(item, canonicalID)
+			w.markCollabSeen(canonicalID)
+			w.emit(evType, turnID, iid, payload)
 			return
 		}
 		switch strings.ToLower(itemType) {
@@ -1700,13 +1956,38 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				"will_retry": true,
 				"message":    msg,
 			})
-		} else {
-			w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
-				"severity": "error",
-				"code":     "codex_error",
-				"message":  msg,
-			})
+			return
 		}
+		norm := normalizeErrKey(msg)
+		w.procMu.Lock()
+		if turnID != "" && w.failedTurnErrors != nil && w.failedTurnErrors[turnID] == norm {
+			w.procMu.Unlock()
+			return
+		}
+		if turnID != "" && w.activeTurnID == turnID {
+			if w.pendingTurnError == nil {
+				w.pendingTurnError = make(map[string]string)
+			}
+			w.pendingTurnError[turnID] = msg
+			w.procMu.Unlock()
+			return
+		}
+		if turnID != "" && w.emittedFatalErr != nil && w.emittedFatalErr[turnID] == norm {
+			w.procMu.Unlock()
+			return
+		}
+		if turnID != "" {
+			if w.emittedFatalErr == nil {
+				w.emittedFatalErr = make(map[string]string)
+			}
+			w.emittedFatalErr[turnID] = norm
+		}
+		w.procMu.Unlock()
+		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+			"severity": "error",
+			"code":     "codex_error",
+			"message":  msg,
+		})
 	}
 }
 

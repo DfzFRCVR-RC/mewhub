@@ -397,6 +397,86 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     if (mounted) toast(context, t('已保存节点供应商覆写', 'Saved provider override'));
   }
 
+  WorkVaultProviderInventory? _findRemoteProviderInventory(WorkVaultSyncStatus? syncStatus, ProviderConfig provider) {
+    if (syncStatus == null) return null;
+    for (final inv in syncStatus.providers) {
+      if (inv.id == provider.id || inv.aliasIds.contains(provider.id)) return inv;
+    }
+    return null;
+  }
+
+  ({String? badge, bool highlight}) _providerSyncDelta(
+    ProviderConfig provider,
+    bool isSynced,
+    WorkVaultSyncStatus? syncStatus,
+    WorkVaultProviderInventory? remoteInv,
+  ) {
+    if (!isSynced || syncStatus == null) return (badge: null, highlight: false);
+    final localKeys = provider.keys;
+    if (remoteInv == null) {
+      if (localKeys.isNotEmpty) {
+        return (badge: t('本地密钥已更新 · 待同步', 'Local key ready · pending sync'), highlight: true);
+      }
+      return (badge: t('已勾选 · 待同步', 'Enabled · pending sync'), highlight: false);
+    }
+
+    final cloudFps = remoteInv.keyFingerprints.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet();
+    if (cloudFps.isNotEmpty) {
+      final localFps = localKeys.map(workKeyFingerprint).where((e) => e.isNotEmpty).toSet();
+      if (localFps.any((fp) => !cloudFps.contains(fp))) {
+        return (badge: t('本地密钥已更新 · 待同步', 'Local key updated · pending sync'), highlight: true);
+      }
+      if (localKeys.length != remoteInv.keyCount) {
+        return (badge: t('已同步 · 可更新密钥', 'Synced · update key'), highlight: true);
+      }
+      return (badge: t('已同步', 'Synced'), highlight: false);
+    }
+
+    if (localKeys.length != remoteInv.keyCount) {
+      return (
+        badge: localKeys.length > remoteInv.keyCount
+            ? t('本地密钥已更新 · 待同步', 'Local key updated · pending sync')
+            : t('已同步 · 可更新密钥', 'Synced · update key'),
+        highlight: true,
+      );
+    }
+    return (badge: t('已同步', 'Synced'), highlight: false);
+  }
+
+  Future<void> _editAndSyncProviderApiKey(
+    WorkAppState work,
+    SettingsStore store,
+    WorkNode node,
+    ProviderConfig provider,
+    WorkVaultProviderInventory? remoteInventory,
+  ) async {
+    final result = await showDialog<({String apiKey, bool syncNow})>(
+      context: context,
+      builder: (_) => _ProviderApiKeyDialog(provider: provider, remoteInventory: remoteInventory),
+    );
+    if (result == null || !mounted) return;
+    final nextApiKey = result.apiKey.trim();
+    store.update((s) {
+      final nextProviders = [
+        for (final p in s.providers)
+          if (p.id == provider.id) p.copyWith(apiKey: nextApiKey) else p,
+      ];
+      final map = Map<String, List<String>>.from(s.work.syncedProvidersByNode);
+      final current = List<String>.from(map[node.id] ?? const <String>[]);
+      if (!current.contains(provider.id)) current.add(provider.id);
+      map[node.id] = current;
+      return s.copyWith(
+        providers: nextProviders,
+        work: s.work.copyWith(syncedProvidersByNode: map),
+      );
+    });
+    if (result.syncNow) {
+      await _syncNow(work, node);
+    } else if (mounted) {
+      toast(context, t('已更新本地密钥并开启此节点同步', 'API key saved & sync enabled'));
+    }
+  }
+
   Future<void> _syncNow(WorkAppState work, WorkNode node) async {
     if (_syncing) return;
     setState(() => _syncing = true);
@@ -1615,37 +1695,62 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                   onTap: () => _showConflictResolutionSheet(work, node, conflicts),
                 ),
               for (final provider in settings.providers)
-                ListTile(
-                  leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
-                  title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(
-                    _providerSyncSubtitle(provider, node.providerOverrides[provider.id]),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        key: ValueKey('node-provider-override-${provider.id}'),
-                        tooltip: t('覆写 Base URL / 代理', 'Override Base URL / proxy'),
-                        visualDensity: VisualDensity.compact,
-                        icon: Icon(
-                          Icons.tune_rounded,
-                          size: 19,
-                          color: node.providerOverrides.containsKey(provider.id)
-                              ? scheme.primary
-                              : scheme.onSurfaceVariant,
-                        ),
-                        onPressed: () => _editProviderOverride(work, node, provider),
+                Builder(
+                  builder: (context) {
+                    final isSynced = syncedProviderIds.contains(provider.id);
+                    final remoteInv = _findRemoteProviderInventory(syncStatus, provider);
+                    final delta = _providerSyncDelta(provider, isSynced, syncStatus, remoteInv);
+                    return ListTile(
+                      leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
+                      title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: _buildProviderSyncSubtitle(
+                        context,
+                        provider,
+                        node.providerOverrides[provider.id],
+                        deltaBadge: delta.badge,
+                        highlight: delta.highlight,
                       ),
-                      Switch(
-                        key: ValueKey('node-provider-switch-${provider.id}'),
-                        value: syncedProviderIds.contains(provider.id),
-                        onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            key: ValueKey('node-provider-update-key-${provider.id}'),
+                            tooltip: t('更新 API 密钥并同步', 'Update API key & sync'),
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.all(6),
+                            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                            icon: Icon(
+                              Icons.key_rounded,
+                              size: 19,
+                              color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                            ),
+                            onPressed: () =>
+                                unawaited(_editAndSyncProviderApiKey(work, store, node, provider, remoteInv)),
+                          ),
+                          IconButton(
+                            key: ValueKey('node-provider-override-${provider.id}'),
+                            tooltip: t('覆写 Base URL / 代理', 'Override Base URL / proxy'),
+                            visualDensity: VisualDensity.compact,
+                            padding: const EdgeInsets.all(6),
+                            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                            icon: Icon(
+                              Icons.tune_rounded,
+                              size: 19,
+                              color: node.providerOverrides.containsKey(provider.id)
+                                  ? scheme.primary
+                                  : scheme.onSurfaceVariant,
+                            ),
+                            onPressed: () => _editProviderOverride(work, node, provider),
+                          ),
+                          Switch(
+                            key: ValueKey('node-provider-switch-${provider.id}'),
+                            value: isSynced,
+                            onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               for (final mcp in settings.mcpServers)
                 SwitchListTile(
@@ -1687,7 +1792,11 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                     icon: _syncing
                         ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.lock_reset_rounded, size: 18),
-                    label: Text(_syncing ? t('正在加密同步…', 'Encrypting & syncing…') : t('立即加密同步', 'Encrypt & sync now')),
+                    label: Text(
+                      _syncing
+                          ? t('正在加密同步…', 'Encrypting & syncing…')
+                          : t('更新密钥并立即加密同步', 'Update keys & encrypt-sync now'),
+                    ),
                   ),
                 ),
               ),
@@ -2015,6 +2124,37 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     );
   }
 
+  Widget _buildProviderSyncSubtitle(
+    BuildContext context,
+    ProviderConfig provider,
+    WorkProviderOverride? override, {
+    String? deltaBadge,
+    bool highlight = false,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final base = _providerSyncSubtitle(provider, override);
+    if (deltaBadge == null || deltaBadge.isEmpty) {
+      return Text(base, maxLines: 1, overflow: TextOverflow.ellipsis);
+    }
+    final accent = highlight ? mew.warning : mew.success;
+    return Text.rich(
+      TextSpan(
+        children: [
+          TextSpan(text: '$base · '),
+          TextSpan(
+            text: deltaBadge,
+            style: theme.textTheme.bodySmall?.copyWith(color: accent, fontWeight: FontWeight.w600),
+          ),
+        ],
+      ),
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+    );
+  }
+
   String _providerSyncSubtitle(ProviderConfig provider, WorkProviderOverride? override) {
     final parts = <String>[
       provider.keys.isEmpty
@@ -2054,6 +2194,215 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       'failed' || 'error' => t('更新失败', 'Update failed'),
       _ => progress.stage,
     };
+  }
+}
+
+class _ProviderApiKeyDialog extends StatefulWidget {
+  const _ProviderApiKeyDialog({required this.provider, this.remoteInventory});
+
+  final ProviderConfig provider;
+  final WorkVaultProviderInventory? remoteInventory;
+
+  @override
+  State<_ProviderApiKeyDialog> createState() => _ProviderApiKeyDialogState();
+}
+
+class _ProviderApiKeyDialogState extends State<_ProviderApiKeyDialog> {
+  late final TextEditingController _keyCtrl = TextEditingController(text: widget.provider.apiKey);
+  late bool _multiLine = widget.provider.keys.length > 1 || widget.provider.apiKey.contains('\n');
+  bool _obscure = true;
+  bool _syncImmediately = true;
+
+  @override
+  void dispose() {
+    _keyCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final remote = widget.remoteInventory;
+    final hasCloudInfo = remote != null && (remote.maskedKeys.isNotEmpty || remote.keyCount > 0);
+
+    return AlertDialog(
+      key: ValueKey('node-update-key-dialog-${widget.provider.id}'),
+      title: Row(
+        children: [
+          ProviderLogo(provider: widget.provider, size: 32),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  widget.provider.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  t('更新 API 密钥', 'Update API key'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (hasCloudInfo) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: mew.cardSurface,
+                  borderRadius: MewRadius.rSm,
+                  border: Border.all(color: mew.cardBorder, width: 0.8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('云端当前已存密钥', 'Current cloud key(s)'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    if (remote.maskedKeys.isNotEmpty)
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          for (final mask in remote.maskedKeys)
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                              decoration: BoxDecoration(
+                                color: scheme.surfaceContainerHigh.withValues(alpha: 0.72),
+                                borderRadius: MewRadius.rPill,
+                              ),
+                              child: Text(
+                                mask,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontFamily: 'monospace',
+                                  fontSize: 10.5,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                        ],
+                      )
+                    else
+                      Text(
+                        t('${remote.keyCount} 个唯一密钥', '${remote.keyCount} unique key(s)'),
+                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    t('新 API 密钥', 'API key'),
+                    style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  icon: Icon(_multiLine ? Icons.short_text_rounded : Icons.notes_rounded, size: 15),
+                  label: Text(
+                    _multiLine ? t('单密钥输入', 'Single line') : t('多密钥池', 'Key pool'),
+                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: () => setState(() => _multiLine = !_multiLine),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            TextField(
+              key: const ValueKey('node-update-key-field'),
+              controller: _keyCtrl,
+              autocorrect: false,
+              enableSuggestions: false,
+              obscureText: !_multiLine && _obscure,
+              minLines: _multiLine ? 3 : 1,
+              maxLines: _multiLine ? 6 : 1,
+              style: theme.textTheme.bodyMedium?.copyWith(fontFamily: 'monospace', fontSize: 13),
+              decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: mew.cardSurface,
+                hintText: _multiLine ? t('每行或逗号分隔一个 API Key', 'One API key per line or comma-separated') : 'sk-...',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(color: mew.cardBorder, width: 0.85),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(color: mew.cardBorder, width: 0.85),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide(color: scheme.primary, width: 1.3),
+                ),
+                suffixIcon: _multiLine
+                    ? null
+                    : IconButton(
+                        tooltip: _obscure ? t('显示密钥', 'Show key') : t('隐藏密钥', 'Hide key'),
+                        icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 19),
+                        onPressed: () => setState(() => _obscure = !_obscure),
+                      ),
+              ),
+            ),
+            if (_multiLine) ...[
+              const SizedBox(height: 4),
+              Text(
+                t(
+                  '支持换行或逗号分隔多个密钥，同步时会自动去重。',
+                  'Separate multiple keys by newline or comma; duplicates are removed automatically.',
+                ),
+                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+              ),
+            ],
+            const SizedBox(height: 8),
+            SwitchListTile(
+              key: const ValueKey('node-update-key-sync-toggle'),
+              contentPadding: EdgeInsets.zero,
+              title: Text(
+                t('保存后立即加密更新到此云电脑', 'Encrypt & sync to this cloud server after saving'),
+                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600, color: scheme.onSurface),
+              ),
+              value: _syncImmediately,
+              onChanged: (v) => setState(() => _syncImmediately = v),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: Text(t('取消', 'Cancel'))),
+        FilledButton(
+          key: const ValueKey('node-update-key-save-btn'),
+          onPressed: () => Navigator.pop(context, (apiKey: _keyCtrl.text, syncNow: _syncImmediately)),
+          child: Text(_syncImmediately ? t('保存并加密同步', 'Save & sync') : t('仅保存密钥', 'Save key')),
+        ),
+      ],
+    );
   }
 }
 

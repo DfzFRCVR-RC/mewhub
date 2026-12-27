@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -8,12 +10,14 @@ import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/markdown_view.dart';
 import '../widgets/motion.dart';
 import 'work_tool_cards.dart';
 
-/// Dedicated read-only view displaying a single sub-agent's assigned prompt,
-/// timestamped progress milestones, fetched execution events, and final output.
+/// Dedicated read-only chat view displaying a single sub-agent's conversation
+/// stream (prompt bubble, collapsible execution steps, Markdown replies, and
+/// live working status) without sibling switcher chips.
 class WorkSubagentChatPage extends StatefulWidget {
   const WorkSubagentChatPage({super.key, required this.work, required this.controller, required this.initialAgent});
 
@@ -27,12 +31,13 @@ class WorkSubagentChatPage extends StatefulWidget {
 
 class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
   final _scrollCtrl = ScrollController();
-  late String _activeAgentId = widget.initialAgent.agentId;
+  late final String _activeAgentId = widget.initialAgent.agentId;
   WorkAgentInfo? _fetchedAgent;
   List<WorkEvent> _fetchedEvents = const [];
   bool _loading = false;
   String? _loadError;
   int _fetchToken = 0;
+  bool _stepsExpanded = false;
   final Set<String> _expandedCardIds = <String>{};
 
   @override
@@ -92,38 +97,15 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
     }
   }
 
-  void _selectAgent(WorkAgentInfo agent) {
-    if (agent.agentId == _activeAgentId) return;
-    setState(() {
-      _activeAgentId = agent.agentId;
-      _fetchedAgent = null;
-      _fetchedEvents = const [];
-      _loadError = null;
-      _expandedCardIds.clear();
-    });
-    unawaited(_fetchEvents());
-  }
-
-  List<WorkAgentInfo> _resolveSiblings() {
-    final all = <WorkAgentInfo>[...(widget.controller?.agents ?? const <WorkAgentInfo>[]), widget.initialAgent];
-    final fetched = _fetchedAgent;
-    if (fetched != null) all.add(fetched);
-    final deduped = dedupeWorkAgents(all);
-    final running = deduped.where((a) => a.isActive).toList();
-    final ended = deduped.where((a) => !a.isActive).toList();
-    return [...running, ...ended];
-  }
-
-  WorkAgentInfo _resolveActiveAgent(List<WorkAgentInfo> siblings) {
-    final candidates = <WorkAgentInfo>[];
-    for (final a in siblings) {
+  WorkAgentInfo _resolveActiveAgent() {
+    final candidates = <WorkAgentInfo>[widget.initialAgent];
+    for (final a in widget.controller?.agents ?? const <WorkAgentInfo>[]) {
       if (a.agentId == _activeAgentId) candidates.add(a);
     }
     final fetched = _fetchedAgent;
     if (fetched != null && fetched.agentId == _activeAgentId) {
       candidates.add(fetched);
     }
-    if (candidates.isEmpty) return widget.initialAgent;
     return dedupeWorkAgents(candidates).first;
   }
 
@@ -165,14 +147,14 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
         final mew = MewThemeColors.of(context);
         final dark = theme.brightness == Brightness.dark;
         final settings = context.watch<SettingsStore>().value;
-        final siblings = _resolveSiblings();
-        final agent = _resolveActiveAgent(siblings);
+        final agent = _resolveActiveAgent();
         final (roleLabel, roleIcon, roleColor) = workAgentRoleMeta(agent.role, scheme, mew);
         final (statusLabel, statusColor) = workAgentStatusMeta(agent.status, agent.isActive, scheme, mew);
+        final agentDisplayName = agent.name.trim().isNotEmpty ? agent.name.trim() : roleLabel;
         final modelLabel = agent.modelRef.trim().isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef);
         final effortLabel = agent.reasoningEffort.trim().isEmpty
             ? ''
-            : WorkReasoningEffort.fromWire(agent.reasoningEffort).label;
+            : WorkReasoningEffort.fromWire(agent.reasoningEffort).label.replaceFirst(RegExp(r'^✦\s*'), '');
         final canRefresh = _connectedTransport != null && _sessionId.isNotEmpty;
 
         final reduced = _fetchedEvents.isEmpty ? const WorkReducedState() : WorkEventReducer.reduce(_fetchedEvents);
@@ -181,16 +163,96 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
         final mergedLogs = _mergeLogs(localLogs, remoteLogs);
 
         final detailEntries = reduced.entries
-            .where(
-              (e) =>
-                  e is ReasoningEntry || e is ExplorationGroupEntry || e is ToolCallEntry || e is AssistantMessageEntry,
-            )
+            .where((e) => e is ReasoningEntry || e is ExplorationGroupEntry || e is ToolCallEntry)
+            .toList();
+        final assistantMessages = reduced.entries
+            .whereType<AssistantMessageEntry>()
+            .map((e) => (entry: e, text: _stripUltraContextEcho(e.text)))
+            .where((pair) => pair.text.isNotEmpty)
             .toList();
 
-        final assignedPrompt = agent.prompt.trim().isNotEmpty ? agent.prompt.trim() : agent.taskSummary.trim();
-        final outputPreview = agent.outputPreview.trim();
-        final lastAssistantText = detailEntries.whereType<AssistantMessageEntry>().map((e) => e.text.trim()).lastOrNull;
-        final showOutputBubble = outputPreview.isNotEmpty && outputPreview != (lastAssistantText ?? '');
+        final rawPrompt = agent.prompt.trim().isNotEmpty ? agent.prompt.trim() : agent.taskSummary.trim();
+        final assignedPrompt = _stripUltraContextEcho(rawPrompt);
+        final outputPreview = _stripUltraContextEcho(agent.outputPreview);
+        final lastAssistantText = assistantMessages.lastOrNull?.text ?? '';
+        final showOutputBubble = outputPreview.isNotEmpty && outputPreview != lastAssistantText;
+
+        final stepCount = detailEntries.isNotEmpty ? detailEntries.length : mergedLogs.length;
+        final hasSteps = detailEntries.isNotEmpty || mergedLogs.isNotEmpty;
+        final metadataParts = <String>[
+          if (modelLabel.isNotEmpty) modelLabel,
+          if (effortLabel.isNotEmpty) effortLabel,
+          if (agent.tokensUsed > 0) '${_formatTokenCount(agent.tokensUsed)} tok',
+        ];
+
+        final isDesktop =
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux ||
+            defaultTargetPlatform == TargetPlatform.macOS;
+        final skipBlur = isDesktop || MewMotion.reduceMotion(context);
+
+        Widget footerContent = Container(
+          key: const ValueKey('subagent-readonly-bar'),
+          decoration: BoxDecoration(
+            color: mew.glassSurface.withValues(alpha: dark ? (skipBlur ? 0.94 : 0.84) : (skipBlur ? 0.96 : 0.88)),
+            border: Border(top: BorderSide(color: mew.cardBorder.withValues(alpha: 0.85), width: 0.75)),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Center(
+              heightFactor: 1.0,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: kReadableWorkMaxWidth),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 14, 10),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: mew.codeSurface.withValues(alpha: dark ? 0.85 : 0.95),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: mew.cardBorder.withValues(alpha: 0.75), width: 0.7),
+                        ),
+                        child: Icon(Icons.visibility_outlined, size: 14.5, color: scheme.onSurfaceVariant),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          t('只读视图 · 仅展示子智能体对话记录', 'Read-only · Sub-agent transcript'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 11.8,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      FilledButton.tonal(
+                        key: const ValueKey('subagent-readonly-back'),
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          shape: const StadiumBorder(),
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                        ),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        child: Text(t('返回', 'Back')),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        if (!skipBlur) {
+          footerContent = ClipRect(
+            child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: footerContent),
+          );
+        }
 
         return AmbientBackground(
           child: Scaffold(
@@ -198,6 +260,7 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
             appBar: AppBar(
               backgroundColor: Colors.transparent,
               surfaceTintColor: Colors.transparent,
+              scrolledUnderElevation: 0,
               leading: IconButton(
                 key: const ValueKey('subagent-back-btn'),
                 tooltip: t('返回', 'Back'),
@@ -205,43 +268,98 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                 icon: const Icon(Icons.arrow_back_rounded),
               ),
               titleSpacing: 0,
-              title: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
+              title: Row(
                 children: [
-                  Text(
-                    agent.name.trim().isNotEmpty ? agent.name.trim() : roleLabel,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700, fontSize: 15.5),
+                  Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      color: roleColor.withValues(alpha: dark ? 0.20 : 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: roleColor.withValues(alpha: 0.24), width: 0.7),
+                    ),
+                    child: Icon(roleIcon, size: 16, color: roleColor),
                   ),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (agent.isActive) ...[
-                        SizedBox(
-                          width: 9.5,
-                          height: 9.5,
-                          child: CircularProgressIndicator(strokeWidth: 1.5, color: statusColor),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                agentDisplayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 15,
+                                  letterSpacing: -0.2,
+                                ),
+                              ),
+                            ),
+                            if (modelLabel.isNotEmpty) ...[
+                              const SizedBox(width: 7),
+                              Flexible(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                                  decoration: BoxDecoration(
+                                    color: mew.cardSurface.withValues(alpha: dark ? 0.85 : 0.92),
+                                    borderRadius: MewRadius.rPill,
+                                    border: Border.all(color: mew.cardBorder.withValues(alpha: 0.85), width: 0.65),
+                                  ),
+                                  child: Text(
+                                    modelLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: scheme.onSurfaceVariant,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                        const SizedBox(width: 5),
-                      ] else ...[
-                        Container(
-                          width: 6,
-                          height: 6,
-                          decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
+                        const SizedBox(height: 1),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (agent.isActive) ...[
+                              SizedBox(
+                                width: 9,
+                                height: 9,
+                                child: CircularProgressIndicator(strokeWidth: 1.4, color: statusColor),
+                              ),
+                              const SizedBox(width: 5),
+                            ] else ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
+                              ),
+                              const SizedBox(width: 5),
+                            ],
+                            Flexible(
+                              child: Text(
+                                '$roleLabel · $statusLabel',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: statusColor,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 11,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                        const SizedBox(width: 5),
                       ],
-                      Flexible(
-                        child: Text(
-                          '$roleLabel · $statusLabel',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelSmall?.copyWith(color: statusColor, fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
                 ],
               ),
@@ -255,403 +373,340 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                         ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.refresh_rounded, size: 20),
                   ),
+                const SizedBox(width: 4),
               ],
             ),
             body: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (siblings.length > 1)
-                  SizedBox(
-                    height: 44,
-                    child: ListView.separated(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
-                      itemCount: siblings.length,
-                      separatorBuilder: (_, _) => const SizedBox(width: 6),
-                      itemBuilder: (context, index) {
-                        final sib = siblings[index];
-                        final selected = sib.agentId == _activeAgentId;
-                        final (_, sibIcon, sibColor) = workAgentRoleMeta(sib.role, scheme, mew);
-                        final (_, sibStatusColor) = workAgentStatusMeta(sib.status, sib.isActive, scheme, mew);
-                        return Material(
-                          key: ValueKey('subagent-chip-${sib.agentId}'),
-                          color: selected
-                              ? scheme.primary.withValues(alpha: dark ? 0.24 : 0.14)
-                              : mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.85),
-                          shape: StadiumBorder(
-                            side: BorderSide(
-                              color: selected ? scheme.primary.withValues(alpha: 0.55) : mew.cardBorder,
-                              width: selected ? 1.0 : 0.75,
-                            ),
-                          ),
-                          clipBehavior: Clip.antiAlias,
-                          child: InkWell(
-                            onTap: () => _selectAgent(sib),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  if (sib.isActive)
-                                    SizedBox(
-                                      width: 10,
-                                      height: 10,
-                                      child: CircularProgressIndicator(strokeWidth: 1.5, color: sibStatusColor),
-                                    )
-                                  else
-                                    Icon(sibIcon, size: 13.5, color: selected ? scheme.primary : sibColor),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    sib.name.trim().isNotEmpty ? sib.name.trim() : sib.role,
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
-                                      color: selected ? scheme.primary : scheme.onSurface,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                const Divider(height: 1),
+                Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.72)),
                 Expanded(
-                  child: ListView(
-                    key: ValueKey('subagent-timeline-$_activeAgentId'),
-                    controller: _scrollCtrl,
-                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
-                    children: [
-                      // Identity & telemetry metadata strip.
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                        decoration: BoxDecoration(
-                          color: mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.90),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: mew.cardBorder, width: 0.75),
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 34,
-                              height: 34,
-                              decoration: BoxDecoration(
-                                color: roleColor.withValues(alpha: 0.13),
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                              child: Icon(roleIcon, size: 18, color: roleColor),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Wrap(
-                                    spacing: 6,
-                                    runSpacing: 4,
-                                    crossAxisAlignment: WrapCrossAlignment.center,
-                                    children: [
-                                      MewPillBadge(label: roleLabel, color: roleColor, compact: true),
-                                      MewPillBadge(
-                                        label: statusLabel,
-                                        color: statusColor,
-                                        dot: agent.isActive,
-                                        compact: true,
-                                      ),
-                                      if (modelLabel.isNotEmpty)
-                                        MewPillBadge(
-                                          label: modelLabel,
-                                          icon: Icons.auto_awesome_rounded,
-                                          compact: true,
-                                        ),
-                                      if (effortLabel.isNotEmpty)
-                                        MewPillBadge(
-                                          label: effortLabel,
-                                          icon: Icons.psychology_outlined,
-                                          color: scheme.tertiary,
-                                          compact: true,
-                                        ),
-                                    ],
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: kReadableWorkMaxWidth),
+                      child: ListView(
+                        key: ValueKey('subagent-timeline-$_activeAgentId'),
+                        controller: _scrollCtrl,
+                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 24),
+                        children: [
+                          if (metadataParts.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 14),
+                              child: Center(
+                                child: Container(
+                                  key: const ValueKey('subagent-metadata-pill'),
+                                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 4.5),
+                                  decoration: BoxDecoration(
+                                    color: mew.cardSurface.withValues(alpha: dark ? 0.62 : 0.78),
+                                    borderRadius: MewRadius.rPill,
+                                    border: Border.all(color: mew.cardBorder.withValues(alpha: 0.68), width: 0.65),
                                   ),
-                                  if (agent.tokensUsed > 0 || agent.currentAction.trim().isNotEmpty) ...[
-                                    const SizedBox(height: 5),
-                                    Text(
-                                      [
-                                        if (agent.currentAction.trim().isNotEmpty) agent.currentAction.trim(),
-                                        if (agent.tokensUsed > 0) '${agent.tokensUsed} tok',
-                                      ].join(' · '),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: theme.textTheme.labelSmall?.copyWith(
-                                        color: scheme.onSurfaceVariant,
-                                        fontFeatures: const [FontFeature.tabularFigures()],
-                                      ),
+                                  child: Text(
+                                    metadataParts.join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      color: scheme.onSurfaceVariant.withValues(alpha: 0.85),
+                                      fontSize: 10.6,
+                                      fontWeight: FontWeight.w500,
+                                      fontFeatures: const [FontFeature.tabularFigures()],
                                     ),
-                                  ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (_loading)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  SizedBox(
+                                    width: 12,
+                                    height: 12,
+                                    child: CircularProgressIndicator(strokeWidth: 1.6, color: scheme.primary),
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    t('正在同步对话记录…', 'Syncing transcript…'),
+                                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                                  ),
                                 ],
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (_loading) ...[
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            SizedBox(
-                              width: 12,
-                              height: 12,
-                              child: CircularProgressIndicator(strokeWidth: 1.7, color: scheme.primary),
-                            ),
-                            const SizedBox(width: 7),
-                            Text(
-                              t('正在同步子智能体完整记录…', 'Syncing sub-agent transcript…'),
-                              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                          ],
-                        ),
-                      ] else if (_loadError != null && canRefresh) ...[
-                        const SizedBox(height: 8),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
-                          decoration: BoxDecoration(
-                            color: mew.warning.withValues(alpha: 0.09),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(color: mew.warning.withValues(alpha: 0.3), width: 0.75),
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(Icons.info_outline_rounded, size: 15, color: mew.warning),
-                              const SizedBox(width: 7),
-                              Expanded(
-                                child: Text(
-                                  t('远端记录拉取失败，当前显示本地实时日志', 'Remote history unavailable; showing live local steps'),
-                                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                            )
+                          else if (_loadError != null && canRefresh)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 12),
+                              child: Container(
+                                padding: const EdgeInsets.fromLTRB(12, 7, 8, 7),
+                                decoration: BoxDecoration(
+                                  color: mew.warning.withValues(alpha: 0.09),
+                                  borderRadius: BorderRadius.circular(14),
+                                  border: Border.all(color: mew.warning.withValues(alpha: 0.30), width: 0.75),
                                 ),
-                              ),
-                              TextButton(
-                                style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                                onPressed: () => unawaited(_fetchEvents()),
-                                child: Text(t('重试', 'Retry')),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                      // Assigned prompt bubble.
-                      if (assignedPrompt.isNotEmpty) ...[
-                        const SizedBox(height: 14),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 540),
-                            child: Container(
-                              padding: const EdgeInsets.fromLTRB(14, 10, 14, 11),
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: [
-                                    scheme.primaryContainer,
-                                    Color.alphaBlend(
-                                      mew.accentGlow.withValues(alpha: dark ? 0.14 : 0.24),
-                                      scheme.primaryContainer,
+                                child: Row(
+                                  children: [
+                                    Icon(Icons.info_outline_rounded, size: 15, color: mew.warning),
+                                    const SizedBox(width: 7),
+                                    Expanded(
+                                      child: Text(
+                                        t('远端记录拉取失败，当前显示本地快照', 'Remote history unavailable; showing local snapshot'),
+                                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                                      ),
+                                    ),
+                                    TextButton(
+                                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                                      onPressed: () => unawaited(_fetchEvents()),
+                                      child: Text(t('重试', 'Retry')),
                                     ),
                                   ],
                                 ),
-                                borderRadius: const BorderRadius.only(
-                                  topLeft: Radius.circular(18),
-                                  topRight: Radius.circular(18),
-                                  bottomLeft: Radius.circular(18),
-                                  bottomRight: Radius.circular(6),
-                                ),
-                                border: Border.all(
-                                  color: scheme.primary.withValues(alpha: dark ? 0.25 : 0.18),
-                                  width: 0.85,
-                                ),
                               ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    t('任务指令', 'Assigned prompt'),
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      color: scheme.primary,
-                                      fontWeight: FontWeight.w700,
-                                      fontSize: 10.5,
+                            ),
+                          // Right-aligned user / assigned prompt chat bubble.
+                          if (assignedPrompt.isNotEmpty) ...[
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(maxWidth: _bubbleMaxWidth(context)),
+                                child: Container(
+                                  key: const ValueKey('subagent-prompt-bubble'),
+                                  padding: const EdgeInsets.fromLTRB(15, 11, 15, 12),
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topLeft,
+                                      end: Alignment.bottomRight,
+                                      colors: [
+                                        scheme.primaryContainer,
+                                        Color.alphaBlend(
+                                          mew.accentGlow.withValues(alpha: dark ? 0.14 : 0.24),
+                                          scheme.primaryContainer,
+                                        ),
+                                      ],
+                                    ),
+                                    borderRadius: const BorderRadius.only(
+                                      topLeft: Radius.circular(20),
+                                      topRight: Radius.circular(20),
+                                      bottomLeft: Radius.circular(20),
+                                      bottomRight: Radius.circular(6),
+                                    ),
+                                    border: Border.all(
+                                      color: scheme.primary.withValues(alpha: dark ? 0.24 : 0.18),
+                                      width: 0.85,
                                     ),
                                   ),
-                                  const SizedBox(height: 4),
-                                  SelectableText(
+                                  child: SelectableText(
                                     assignedPrompt,
                                     style: theme.textTheme.bodyMedium?.copyWith(
                                       color: scheme.onPrimaryContainer,
-                                      height: 1.45,
+                                      height: 1.48,
                                     ),
                                   ),
-                                ],
+                                ),
                               ),
                             ),
-                          ),
-                        ),
-                      ],
-                      // Timestamped progress milestones.
-                      if (mergedLogs.isNotEmpty) ...[
-                        const SizedBox(height: 16),
-                        _SectionCaption(label: t('执行进度 (${mergedLogs.length})', 'Progress (${mergedLogs.length})')),
-                        const SizedBox(height: 6),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                          decoration: BoxDecoration(
-                            color: mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.84),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(color: mew.cardBorder, width: 0.75),
-                          ),
-                          child: Column(
-                            children: [
-                              for (var i = 0; i < mergedLogs.length; i++)
-                                _LogMilestoneRow(step: mergedLogs[i], isLast: i == mergedLogs.length - 1),
-                            ],
-                          ),
-                        ),
-                      ],
-                      // Rich fetched events for primary/coder/collab agents.
-                      if (detailEntries.isNotEmpty) ...[
-                        const SizedBox(height: 16),
-                        _SectionCaption(label: t('执行详情', 'Execution trace')),
-                        const SizedBox(height: 6),
-                        for (final entry in detailEntries)
-                          switch (entry) {
-                            ReasoningEntry() => WorkReasoningTile(
-                              entry: entry,
-                              expanded: _expandedCardIds.contains(entry.id),
-                              onToggleExpanded: () => _toggleCard(entry.id),
-                            ),
-                            ExplorationGroupEntry() => ExplorationGroupCard(
-                              group: entry.group,
-                              expanded: _expandedCardIds.contains(entry.id),
-                              onToggleExpanded: () => _toggleCard(entry.id),
-                            ),
-                            ToolCallEntry() => WorkShellCard(
-                              call: entry.call,
-                              expanded: _expandedCardIds.contains(entry.id),
-                              onToggleExpanded: () => _toggleCard(entry.id),
-                            ),
-                            AssistantMessageEntry() => WorkAssistantMessageCard(
-                              entry: entry,
-                              nodeName: agent.name.trim().isNotEmpty ? agent.name.trim() : roleLabel,
-                              engineId: widget.work.activeNode?.defaultEngineId ?? 'codex-appserver',
-                            ),
-                            _ => const SizedBox.shrink(),
-                          },
-                      ],
-                      // Final / live output bubble.
-                      if (showOutputBubble) ...[
-                        const SizedBox(height: 16),
-                        _SectionCaption(label: t('输出内容', 'Output')),
-                        const SizedBox(height: 6),
-                        Container(
-                          padding: const EdgeInsets.fromLTRB(13, 10, 10, 12),
-                          decoration: BoxDecoration(
-                            color: mew.cardSurface,
-                            borderRadius: BorderRadius.circular(18),
-                            border: Border.all(color: mew.cardBorder, width: 0.8),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Row(
-                                children: [
-                                  Icon(roleIcon, size: 15, color: roleColor),
-                                  const SizedBox(width: 6),
-                                  Expanded(
-                                    child: Text(
-                                      agent.name.trim().isNotEmpty ? agent.name.trim() : roleLabel,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700),
+                            const SizedBox(height: 12),
+                          ],
+                          // Collapsed-by-default activity disclosure pill + native step cards.
+                          if (hasSteps) ...[
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: Material(
+                                key: const ValueKey('subagent-steps-toggle'),
+                                color: mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.88),
+                                shape: StadiumBorder(
+                                  side: BorderSide(
+                                    color: _stepsExpanded
+                                        ? scheme.primary.withValues(alpha: 0.36)
+                                        : mew.cardBorder.withValues(alpha: 0.85),
+                                    width: 0.75,
+                                  ),
+                                ),
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  onTap: () => setState(() => _stepsExpanded = !_stepsExpanded),
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(11, 6, 8, 6),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.layers_outlined,
+                                          size: 14,
+                                          color: _stepsExpanded ? scheme.primary : scheme.onSurfaceVariant,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          t('执行步骤 · $stepCount 步', 'Steps · $stepCount'),
+                                          style: theme.textTheme.labelSmall?.copyWith(
+                                            color: _stepsExpanded
+                                                ? scheme.primary
+                                                : scheme.onSurface.withValues(alpha: 0.84),
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 11.6,
+                                            fontFeatures: const [FontFeature.tabularFigures()],
+                                          ),
+                                        ),
+                                        const SizedBox(width: 2),
+                                        AnimatedRotation(
+                                          turns: _stepsExpanded ? 0.5 : 0,
+                                          duration: MewMotion.duration(context, MewMotion.fast),
+                                          curve: MewMotion.decelerate,
+                                          child: Icon(
+                                            Icons.expand_more_rounded,
+                                            size: 16,
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
-                                  IconButton(
-                                    tooltip: t('复制输出', 'Copy output'),
-                                    visualDensity: VisualDensity.compact,
-                                    constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-                                    padding: EdgeInsets.zero,
-                                    iconSize: 15.5,
-                                    onPressed: () => unawaited(copyText(context, outputPreview)),
-                                    icon: Icon(Icons.copy_rounded, color: scheme.onSurfaceVariant),
+                                ),
+                              ),
+                            ),
+                            _wrapAnimatedSteps(
+                              context,
+                              _stepsExpanded
+                                  ? Padding(
+                                      padding: const EdgeInsets.only(top: 10),
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                                        children: [
+                                          if (detailEntries.isNotEmpty)
+                                            for (final entry in detailEntries)
+                                              switch (entry) {
+                                                ReasoningEntry() => WorkReasoningTile(
+                                                  entry: entry,
+                                                  expanded: _expandedCardIds.contains(entry.id),
+                                                  onToggleExpanded: () => _toggleCard(entry.id),
+                                                ),
+                                                ExplorationGroupEntry() => ExplorationGroupCard(
+                                                  group: entry.group,
+                                                  expanded: _expandedCardIds.contains(entry.id),
+                                                  onToggleExpanded: () => _toggleCard(entry.id),
+                                                ),
+                                                ToolCallEntry() => WorkShellCard(
+                                                  call: entry.call,
+                                                  expanded: _expandedCardIds.contains(entry.id),
+                                                  onToggleExpanded: () => _toggleCard(entry.id),
+                                                ),
+                                                _ => const SizedBox.shrink(),
+                                              }
+                                          else if (mergedLogs.isNotEmpty)
+                                            Container(
+                                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                                              decoration: BoxDecoration(
+                                                color: mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.86),
+                                                borderRadius: BorderRadius.circular(16),
+                                                border: Border.all(color: mew.cardBorder, width: 0.75),
+                                              ),
+                                              child: Column(
+                                                children: [
+                                                  for (var i = 0; i < mergedLogs.length; i++)
+                                                    _LogMilestoneRow(
+                                                      step: mergedLogs[i],
+                                                      isLast: i == mergedLogs.length - 1,
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    )
+                                  : const SizedBox(width: double.infinity),
+                            ),
+                            const SizedBox(height: 12),
+                          ],
+                          // Left-aligned Markdown assistant reply bubbles.
+                          for (final pair in assistantMessages) ...[
+                            _AssistantReplyBubble(
+                              agentName: agentDisplayName,
+                              roleIcon: roleIcon,
+                              roleColor: roleColor,
+                              text: pair.text,
+                              streaming: !pair.entry.completed,
+                            ),
+                            const SizedBox(height: 10),
+                          ],
+                          if (showOutputBubble) ...[
+                            _AssistantReplyBubble(
+                              key: const ValueKey('subagent-output-bubble'),
+                              agentName: agentDisplayName,
+                              roleIcon: roleIcon,
+                              roleColor: roleColor,
+                              text: outputPreview,
+                              streaming: false,
+                            ),
+                            const SizedBox(height: 10),
+                          ],
+                          // Live working bubble while active.
+                          if (agent.isActive)
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(maxWidth: _bubbleMaxWidth(context)),
+                                child: Container(
+                                  key: const ValueKey('subagent-working-bubble'),
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                  decoration: BoxDecoration(
+                                    color: mew.cardSurface.withValues(alpha: dark ? 0.82 : 0.94),
+                                    borderRadius: const BorderRadius.only(
+                                      topLeft: Radius.circular(20),
+                                      topRight: Radius.circular(20),
+                                      bottomLeft: Radius.circular(6),
+                                      bottomRight: Radius.circular(20),
+                                    ),
+                                    border: Border.all(
+                                      color: statusColor.withValues(alpha: dark ? 0.34 : 0.24),
+                                      width: 0.8,
+                                    ),
                                   ),
-                                ],
-                              ),
-                              const SizedBox(height: 4),
-                              MarkdownView(data: outputPreview, selectable: true, codeWrap: true),
-                            ],
-                          ),
-                        ),
-                      ],
-                      if (assignedPrompt.isEmpty &&
-                          mergedLogs.isEmpty &&
-                          detailEntries.isEmpty &&
-                          !showOutputBubble &&
-                          !_loading)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 36),
-                          child: EmptyState(
-                            icon: Icons.chat_bubble_outline_rounded,
-                            title: t('暂无更多对话内容', 'No detailed messages yet'),
-                            subtitle: t(
-                              '子智能体启动并产生步骤后，将在此实时显示。',
-                              'Progress steps and output appear here live as the sub-agent runs.',
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                // Pinned read-only footer bar.
-                Container(
-                  key: const ValueKey('subagent-readonly-bar'),
-                  decoration: BoxDecoration(
-                    color: mew.glassSurface.withValues(alpha: dark ? 0.90 : 0.94),
-                    border: Border(top: BorderSide(color: mew.cardBorder, width: 0.8)),
-                  ),
-                  child: SafeArea(
-                    top: false,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 9, 12, 9),
-                      child: Row(
-                        children: [
-                          Icon(Icons.visibility_outlined, size: 16, color: scheme.onSurfaceVariant),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              t('只读视图 · 实时查看子智能体执行过程', 'Read-only · Live sub-agent execution'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: scheme.onSurfaceVariant,
-                                fontWeight: FontWeight.w600,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      TypingDots(size: 4.5, color: statusColor),
+                                      const SizedBox(width: 9),
+                                      Flexible(
+                                        child: Text(
+                                          agent.currentAction.trim().isNotEmpty
+                                              ? agent.currentAction.trim()
+                                              : t('正在执行任务…', 'Working on task…'),
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.bodySmall?.copyWith(
+                                            color: scheme.onSurface.withValues(alpha: 0.84),
+                                            height: 1.38,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          FilledButton.tonal(
-                            key: const ValueKey('subagent-readonly-back'),
-                            style: FilledButton.styleFrom(
-                              visualDensity: VisualDensity.compact,
-                              shape: const StadiumBorder(),
-                              padding: const EdgeInsets.symmetric(horizontal: 14),
+                          if (assignedPrompt.isEmpty &&
+                              !hasSteps &&
+                              assistantMessages.isEmpty &&
+                              !showOutputBubble &&
+                              !agent.isActive &&
+                              !_loading)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 42),
+                              child: EmptyState(
+                                icon: Icons.chat_bubble_outline_rounded,
+                                title: t('暂无更多对话内容', 'No detailed messages yet'),
+                                subtitle: t(
+                                  '子智能体启动并产生步骤后，将在此实时显示。',
+                                  'Progress steps and output appear here live as the sub-agent runs.',
+                                ),
+                              ),
                             ),
-                            onPressed: () => Navigator.of(context).maybePop(),
-                            child: Text(t('返回', 'Back')),
-                          ),
                         ],
                       ),
                     ),
                   ),
                 ),
+                footerContent,
               ],
             ),
           ),
@@ -661,23 +716,86 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
   }
 }
 
-class _SectionCaption extends StatelessWidget {
-  const _SectionCaption({required this.label});
+class _AssistantReplyBubble extends StatelessWidget {
+  const _AssistantReplyBubble({
+    super.key,
+    required this.agentName,
+    required this.roleIcon,
+    required this.roleColor,
+    required this.text,
+    required this.streaming,
+  });
 
-  final String label;
+  final String agentName;
+  final IconData roleIcon;
+  final Color roleColor;
+  final String text;
+  final bool streaming;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.only(left: 2),
-    child: Text(
-      label,
-      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-        color: Theme.of(context).colorScheme.onSurfaceVariant,
-        fontWeight: FontWeight.w700,
-        fontFeatures: const [FontFeature.tabularFigures()],
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: _bubbleMaxWidth(context)),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(14, 9, 10, 12),
+          decoration: BoxDecoration(
+            color: mew.cardSurface.withValues(alpha: dark ? 0.90 : 0.96),
+            borderRadius: const BorderRadius.only(
+              topLeft: Radius.circular(20),
+              topRight: Radius.circular(20),
+              bottomLeft: Radius.circular(6),
+              bottomRight: Radius.circular(20),
+            ),
+            border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.85 : 0.90), width: 0.8),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(roleIcon, size: 14, color: roleColor),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      agentName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurface.withValues(alpha: 0.82),
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  if (streaming) ...[TypingDots(size: 4, color: scheme.primary), const SizedBox(width: 6)],
+                  IconButton(
+                    tooltip: t('复制内容', 'Copy'),
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+                    padding: EdgeInsets.zero,
+                    iconSize: 15,
+                    onPressed: () => unawaited(copyText(context, text)),
+                    icon: Icon(Icons.copy_rounded, color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 3),
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: MarkdownView(data: text, selectable: true, codeWrap: true),
+              ),
+            ],
+          ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _LogMilestoneRow extends StatelessWidget {
@@ -759,7 +877,7 @@ class _LogMilestoneRow extends StatelessWidget {
                   if (detail.isNotEmpty) ...[
                     const SizedBox(height: 2),
                     SelectableText(
-                      detail,
+                      _stripUltraContextEcho(detail),
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: scheme.onSurface.withValues(alpha: 0.86),
                         height: 1.38,
@@ -774,6 +892,44 @@ class _LogMilestoneRow extends StatelessWidget {
       ),
     );
   }
+}
+
+Widget _wrapAnimatedSteps(BuildContext context, Widget child) {
+  if (MewMotion.reduceMotion(context)) return child;
+  return AnimatedSize(
+    duration: MewMotion.standard,
+    curve: MewMotion.decelerate,
+    alignment: Alignment.topCenter,
+    child: child,
+  );
+}
+
+double _bubbleMaxWidth(BuildContext context) {
+  final screenW = MediaQuery.sizeOf(context).width;
+  final capped = screenW < kReadableWorkMaxWidth ? screenW : kReadableWorkMaxWidth;
+  return (capped * 0.86).clamp(240.0, 620.0);
+}
+
+String _stripUltraContextEcho(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  const contextHeader = '[MewHub Ultra Multi-Agent Context]';
+  const requestMarker = '[User Request]';
+  final headerIdx = trimmed.indexOf(contextHeader);
+  if (headerIdx < 0) return trimmed;
+  final reqIdx = trimmed.indexOf(requestMarker, headerIdx);
+  if (reqIdx < 0) return trimmed;
+  final prefix = trimmed.substring(0, headerIdx).trim();
+  final after = trimmed.substring(reqIdx + requestMarker.length).trim();
+  if (prefix.isEmpty && after.isNotEmpty) return after;
+  if (prefix.isNotEmpty && after.isNotEmpty) return '$prefix\n\n$after';
+  return prefix.isNotEmpty ? prefix : trimmed;
+}
+
+String _formatTokenCount(int tokens) {
+  if (tokens >= 1000000) return '${(tokens / 1000000).toStringAsFixed(1)}M';
+  if (tokens >= 1000) return '${(tokens / 1000).toStringAsFixed(1)}k';
+  return '$tokens';
 }
 
 String _formatClock(int tsMs) {

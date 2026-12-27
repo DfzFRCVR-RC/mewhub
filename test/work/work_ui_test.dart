@@ -19,8 +19,6 @@ import 'package:mewhub/ui/work/diff_reviewer_sheet.dart';
 import 'package:mewhub/ui/work/file_tree_pane.dart';
 import 'package:mewhub/ui/work/mission_plan_pill.dart';
 import 'package:mewhub/ui/work/work_composer.dart';
-import 'package:mewhub/ui/work/work_install_guide_card.dart';
-import 'package:mewhub/ui/work/work_onboarding_card.dart';
 import 'package:mewhub/ui/work/work_page.dart';
 import 'package:mewhub/ui/work/work_tool_cards.dart';
 import 'package:mewhub/ui/work/workspace_shell.dart';
@@ -144,7 +142,7 @@ void main() {
     expect(find.byKey(const ValueKey('chat-header-work-switch')), findsNothing);
     expect(find.byKey(const ValueKey('chat-header-work-node-picker')), findsNothing);
 
-    // Open drawer, verify prominent 新建聊天 CTA, and switch to Work Mode via sidebar pill.
+    // Open drawer, verify prominent 新建聊天 CTA, and browse Work Mode via sidebar pill.
     await tester.tap(find.byKey(const ValueKey('chat-header-drawer')));
     await _frames(tester, 10);
     expect(find.byKey(const ValueKey('chat-drawer-new-chat')), findsOneWidget);
@@ -158,16 +156,34 @@ void main() {
         .closeDrawer();
     await _frames(tester, 20);
 
+    // Closing the drawer without picking a work session/project leaves main page in Chat mode.
+    expect(work.isWorkMode, isFalse);
+    expect(find.text('Draft survives mode switch'), findsOneWidget);
+
+    // Reopening starts back on the main page's mode (Chat).
+    await tester.tap(find.byKey(const ValueKey('chat-header-drawer')));
+    await _frames(tester, 12);
+    expect(find.byKey(const ValueKey('chat-drawer-new-chat')), findsOneWidget);
+
+    // Browsing Work and explicitly tapping 新建工作 (with a paired node) switches the main page to Work mode.
+    await tester.runAsync(() => work.saveNode(WorkNode(id: 'node-toggle', name: 'Tokyo VPS', address: '203.0.113.10')));
+    await tester.tap(find.byKey(const ValueKey('sidebar-mode-work')));
+    await _frames(tester, 8);
+    await tester.tap(find.byKey(const ValueKey('work-drawer-new-session')));
+    await tester.runAsync(() async {
+      for (var i = 0; i < 40 && !work.isWorkMode; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+    });
+    await _frames(tester, 20);
+
     expect(work.isWorkMode, isTrue);
-    expect(find.byType(WorkOnboardingCard), findsOneWidget);
-    expect(find.byType(WorkInstallGuideCard), findsOneWidget);
-    expect(find.byKey(const ValueKey('work-onboarding-connect')), findsOneWidget);
 
     // WorkHeader has cloud-computer picker instead of Chat switch button.
     expect(find.byKey(const ValueKey('work-header-chat-switch')), findsNothing);
     expect(find.byKey(const ValueKey('work-header-node-picker')), findsOneWidget);
 
-    // Switch back to Chat Mode via sidebar pill.
+    // Browsing Chat and closing drawer leaves main page in Work mode.
     await tester.tap(find.byKey(const ValueKey('work-header-drawer')));
     await _frames(tester, 15);
     await tester.tap(find.byKey(const ValueKey('sidebar-mode-chat')));
@@ -178,9 +194,18 @@ void main() {
         )
         .closeDrawer();
     await _frames(tester, 20);
+    expect(work.isWorkMode, isTrue);
+
+    // Reopening starts on Work; toggling Chat and tapping 新建聊天 switches back to Chat mode.
+    await tester.tap(find.byKey(const ValueKey('work-header-drawer')));
+    await _frames(tester, 15);
+    expect(find.byKey(const ValueKey('work-drawer-new-session')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('sidebar-mode-chat')));
+    await _frames(tester, 10);
+    await tester.tap(find.byKey(const ValueKey('chat-drawer-new-chat')));
+    await _frames(tester, 20);
 
     expect(work.isWorkMode, isFalse);
-    expect(find.text('Draft survives mode switch'), findsOneWidget);
     await tester.runAsync(() => db.listWorkSessions());
     await _frames(tester, 2);
     expect(tester.takeException(), isNull);

@@ -77,6 +77,37 @@ List<WorkAgentInfo> dedupeWorkAgents(List<WorkAgentInfo> agents) {
   return [for (final key in order) byId[key]!];
 }
 
+/// Returns true when [agent] represents the primary root session thread rather than a sub-agent.
+bool isPrimarySessionAgent(WorkAgentInfo agent) {
+  if (agent.parentAgentId.trim().isNotEmpty) return false;
+  final id = agent.agentId.trim().toLowerCase();
+  return id == 'agent_main' || id == 'primary' || id == 'main';
+}
+
+/// Deduplicates and sorts sub-agents for display: active/running first (sorted by
+/// `updatedAtMs` desc then `startedAtMs` desc), followed by ended agents sorted
+/// by completion timestamp desc (later completions higher).
+List<WorkAgentInfo> sortWorkAgentsForDisplay(List<WorkAgentInfo> agents) {
+  final deduped = [...dedupeWorkAgents(agents)];
+  deduped.sort((a, b) {
+    if (a.isActive != b.isActive) {
+      return a.isActive ? -1 : 1;
+    }
+    if (!a.isActive) {
+      final aDone = a.completedAtMs ?? a.updatedAtMs;
+      final bDone = b.completedAtMs ?? b.updatedAtMs;
+      final doneCmp = bDone.compareTo(aDone);
+      if (doneCmp != 0) return doneCmp;
+    }
+    final updCmp = b.updatedAtMs.compareTo(a.updatedAtMs);
+    if (updCmp != 0) return updCmp;
+    final startCmp = b.startedAtMs.compareTo(a.startedAtMs);
+    if (startCmp != 0) return startCmp;
+    return a.agentId.compareTo(b.agentId);
+  });
+  return deduped;
+}
+
 /// Concise single-line summary for a [WorkToolCall] header or sticky collapse bar.
 String workShellSummary(WorkToolCall call) {
   final rawTitle = call.title.trim();
@@ -406,6 +437,7 @@ class _WorkReasoningTileState extends State<WorkReasoningTile> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Container(
           key: ValueKey('work-reasoning-${entry.id}'),
+          width: double.infinity,
           decoration: BoxDecoration(
             color: bg,
             borderRadius: radius,
@@ -572,7 +604,7 @@ class WorkAssistantMessageCard extends StatelessWidget {
               if (effortLabel != null) ...[
                 const SizedBox(width: 6),
                 MewPillBadge(
-                  label: effortLabel,
+                  label: isUltraEffort ? effortLabel.replaceFirst(RegExp(r'^✦\s*'), '') : effortLabel,
                   icon: isUltraEffort ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
                   color: effortColor,
                   compact: true,
@@ -792,6 +824,7 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Container(
           key: ValueKey('exploration-group-${g.id}'),
+          width: double.infinity,
           decoration: BoxDecoration(
             color: bg,
             borderRadius: radius,
@@ -1078,6 +1111,7 @@ class _WorkShellCardState extends State<WorkShellCard> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Container(
           key: ValueKey('work-shell-card-${c.callId}'),
+          width: double.infinity,
           decoration: BoxDecoration(
             color: mew.codeSurface,
             borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
@@ -1294,7 +1328,7 @@ class _WorkAgentGroupCardState extends State<WorkAgentGroupCard> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final deduped = dedupeWorkAgents(widget.agents);
+    final deduped = sortWorkAgentsForDisplay(widget.agents);
     if (deduped.isEmpty) return const SizedBox.shrink();
 
     final running = deduped.where((a) => a.isActive).toList();
@@ -1314,6 +1348,7 @@ class _WorkAgentGroupCardState extends State<WorkAgentGroupCard> {
         padding: const EdgeInsets.only(bottom: 8),
         child: Container(
           key: ValueKey('agent-group-$keyId'),
+          width: double.infinity,
           decoration: BoxDecoration(
             color: mew.cardSurface.withValues(alpha: dark ? 0.84 : 0.92),
             borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
@@ -1324,7 +1359,7 @@ class _WorkAgentGroupCardState extends State<WorkAgentGroupCard> {
             ),
           ),
           clipBehavior: Clip.antiAlias,
-          child: _buildExpandedList(context, running, ended, border),
+          child: Material(type: MaterialType.transparency, child: _buildExpandedList(context, running, ended, border)),
         ),
       );
     }

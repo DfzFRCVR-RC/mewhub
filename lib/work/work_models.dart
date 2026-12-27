@@ -2426,6 +2426,7 @@ class WorkVaultProviderInventory {
     this.keyFingerprints = const [],
     this.sourceDevices = const [],
     this.modelCount = 0,
+    this.models = const [],
   });
 
   final String id;
@@ -2438,6 +2439,7 @@ class WorkVaultProviderInventory {
   final List<String> keyFingerprints;
   final List<String> sourceDevices;
   final int modelCount;
+  final List<String> models;
 
   factory WorkVaultProviderInventory.fromJson(Map<String, dynamic> j) => WorkVaultProviderInventory(
     id: asStr(j['id']),
@@ -2450,6 +2452,7 @@ class WorkVaultProviderInventory {
     keyFingerprints: _workStringList(j['key_fingerprints'] ?? j['keyFingerprints']),
     sourceDevices: _workStringList(j['source_devices'] ?? j['sourceDevices']),
     modelCount: asInt(j['model_count'] ?? j['modelCount']),
+    models: _workStringList(j['models']),
   );
 
   Map<String, dynamic> toJson() => {
@@ -2463,6 +2466,7 @@ class WorkVaultProviderInventory {
     if (keyFingerprints.isNotEmpty) 'key_fingerprints': keyFingerprints,
     if (sourceDevices.isNotEmpty) 'source_devices': sourceDevices,
     'model_count': modelCount,
+    if (models.isNotEmpty) 'models': models,
   };
 }
 

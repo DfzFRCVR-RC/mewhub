@@ -146,6 +146,7 @@ type VaultProviderInventory struct {
 	KeyFingerprints []string `json:"key_fingerprints,omitempty"`
 	SourceDevices   []string `json:"source_devices,omitempty"`
 	ModelCount      int      `json:"model_count"`
+	Models          []string `json:"models,omitempty"`
 }
 
 // MergedProviderReport summarizes how a canonical provider changed during a

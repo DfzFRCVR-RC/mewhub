@@ -538,8 +538,8 @@ func TestCodexNotificationsAndCollabExtensions(t *testing.T) {
 	if countType(protocol.EventMessageDelta) != 1 || countType(protocol.EventMessageCompleted) != 1 {
 		t.Fatalf("expected 1 message.delta and 1 message.completed, got %d/%d", countType(protocol.EventMessageDelta), countType(protocol.EventMessageCompleted))
 	}
-	if countType(protocol.EventSystemNotice) != 8 {
-		t.Fatalf("expected 8 system.notice events (compacted+rerouted+3 warnings+contextCompaction+entered/exited review), got %d", countType(protocol.EventSystemNotice))
+	if countType(protocol.EventSystemNotice) != 7 {
+		t.Fatalf("expected 7 system.notice events (compacted+rerouted+2 warnings+contextCompaction+entered/exited review), got %d", countType(protocol.EventSystemNotice))
 	}
 	if countType(protocol.EventToolCompleted) != 0 {
 		t.Fatalf("functionCallOutput and hookPrompt must be ignored, got %d tool.completed", countType(protocol.EventToolCompleted))

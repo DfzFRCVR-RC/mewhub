@@ -41,37 +41,28 @@ class ChatDrawer extends StatefulWidget {
 class _ChatDrawerState extends State<ChatDrawer> {
   String? _selectedFolderId;
   String? _menuOpenId;
-  AppWorkspaceMode? _pendingDrawerMode;
-  WorkAppState? _workRef;
+  AppWorkspaceMode? _browseMode;
+  AppWorkspaceMode? _lastSyncedWorkMode;
   final _historyScroll = ScrollController();
 
   @override
   void dispose() {
-    final pending = _pendingDrawerMode;
-    final work = _workRef;
-    if (!widget.embedded && pending != null && work != null && work.mode != pending) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        work.setMode(pending);
-      });
-    }
     _historyScroll.dispose();
     super.dispose();
   }
 
   void _close() {
     FocusManager.instance.primaryFocus?.unfocus();
-    final pending = _pendingDrawerMode;
-    final work = _workRef;
-    if (!widget.embedded && pending != null && work != null && work.mode != pending) {
-      _pendingDrawerMode = null;
-      work.setMode(pending);
-    }
     if (!widget.embedded) Navigator.of(context).maybePop();
   }
 
   void _scrollToTop() {
     if (_historyScroll.hasClients) {
-      _historyScroll.animateTo(0, duration: const Duration(milliseconds: 220), curve: Curves.easeOutCubic);
+      _historyScroll.positions.last.animateTo(
+        0,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
     }
   }
 
@@ -277,11 +268,13 @@ class _ChatDrawerState extends State<ChatDrawer> {
     final app = context.watch<AppState>();
     final s = context.watch<SettingsStore>().value;
     final work = maybeWatchWorkState(context);
-    _workRef = work;
-    final effectiveMode = work == null
-        ? AppWorkspaceMode.chat
-        : (widget.embedded ? work.mode : (_pendingDrawerMode ?? work.mode));
+    if (work != null && _lastSyncedWorkMode != work.mode) {
+      _lastSyncedWorkMode = work.mode;
+      _browseMode = work.mode;
+    }
+    final effectiveMode = work == null ? AppWorkspaceMode.chat : (_browseMode ?? work.mode);
     final isWork = effectiveMode == AppWorkspaceMode.work;
+    final reduceMotion = MewMotion.reduceMotion(context);
     final scheme = Theme.of(context).colorScheme;
     final current = app.chat.conversation.id;
     final folders = s.chatFolders.where((f) => f.assistantId == s.currentAssistantId).toList();
@@ -309,15 +302,92 @@ class _ChatDrawerState extends State<ChatDrawer> {
     if (pinned.isNotEmpty) {
       items.add(_Section(icon: Icons.push_pin_rounded, label: t('置顶', 'Pinned')));
       for (final c in pinned) {
-        items.add(_tile(context, app, c, c.id == current, idx++));
+        items.add(_tile(context, app, work, c, c.id == current, idx++));
       }
     }
     for (final g in groups.entries) {
       items.add(_Section(label: g.key));
       for (final c in g.value) {
-        items.add(_tile(context, app, c, c.id == current, idx++));
+        items.add(_tile(context, app, work, c, c.id == current, idx++));
       }
     }
+
+    final topBanner = (work != null && isWork)
+        ? KeyedSubtree(
+            key: const ValueKey('drawer-top-work'),
+            child: SidebarQuickNodeSwitcher(work: work, onClose: _close),
+          )
+        : const KeyedSubtree(key: ValueKey('drawer-top-chat'), child: SidebarTodayUsage());
+
+    final bodyContent = (work != null && isWork)
+        ? KeyedSubtree(
+            key: const ValueKey('drawer-body-work'),
+            child: WorkDrawerPanel(embedded: widget.embedded, onClose: _close),
+          )
+        : KeyedSubtree(
+            key: const ValueKey('drawer-body-chat'),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+                  child: FilledButton.tonalIcon(
+                    key: const ValueKey('chat-drawer-new-chat'),
+                    style: FilledButton.styleFrom(
+                      shape: const StadiumBorder(),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      minimumSize: const Size(0, 36),
+                    ),
+                    onPressed: () {
+                      FocusManager.instance.primaryFocus?.unfocus();
+                      work?.setMode(AppWorkspaceMode.chat);
+                      app.newChat();
+                      _close();
+                    },
+                    icon: const Icon(Icons.add_comment_outlined, size: 17),
+                    label: Text(
+                      t('新建聊天', 'New chat'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.6),
+                    ),
+                  ),
+                ),
+                SidebarChatToolbar(
+                  folders: folders,
+                  selectedFolderId: _selectedFolderId,
+                  sortByCreation: s.display.conversationSortByCreation,
+                  onNewFolder: () => _createFolder(app),
+                  onSelectFolder: (id) {
+                    setState(() => _selectedFolderId = id);
+                    _scrollToTop();
+                  },
+                  onRenameFolder: (folder) => _renameFolder(app, folder),
+                  onDeleteFolder: (folder) => _deleteFolder(app, folder),
+                  onSortChanged: (created) {
+                    context.read<SettingsStore>().update(
+                      (s) => s.copyWith(display: s.display.copyWith(conversationSortByCreation: created)),
+                    );
+                    _scrollToTop();
+                  },
+                ),
+                Expanded(
+                  child: items.isEmpty
+                      ? EmptyState(icon: Icons.forum_outlined, title: t('还没有对话', 'No chats yet'))
+                      : ListView(
+                          controller: _historyScroll,
+                          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                          padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                          children: items,
+                        ),
+                ),
+                if (app.archivedConversations.isNotEmpty)
+                  _buildArchivedChatsButton(context, app, work, app.archivedConversations.length),
+                Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
+                _AssistantHeader(onChanged: () => setState(() {})),
+              ],
+            ),
+          );
 
     final content = SafeArea(
       right: false,
@@ -330,10 +400,35 @@ class _ChatDrawerState extends State<ChatDrawer> {
             onTap: () => _editProfile(context.read<SettingsStore>()),
           ),
           SidebarReleaseNotice(releaseUpdate: widget.releaseUpdate),
-          if (work != null && isWork)
-            SidebarQuickNodeSwitcher(work: work, onClose: _close)
+          if (reduceMotion)
+            topBanner
           else
-            const SidebarTodayUsage(),
+            AnimatedSize(
+              duration: MewMotion.duration(context, MewMotion.fast),
+              curve: MewMotion.decelerate,
+              alignment: Alignment.topCenter,
+              child: AnimatedSwitcher(
+                duration: MewMotion.duration(context, MewMotion.fast),
+                reverseDuration: MewMotion.duration(context, MewMotion.fast),
+                switchInCurve: MewMotion.decelerate,
+                switchOutCurve: MewMotion.exit,
+                layoutBuilder: (currentChild, previousChildren) => Stack(
+                  alignment: Alignment.topCenter,
+                  children: [
+                    for (final prev in previousChildren) IgnorePointer(child: prev),
+                    ?currentChild,
+                  ],
+                ),
+                transitionBuilder: (child, animation) => FadeTransition(
+                  opacity: animation,
+                  child: SlideTransition(
+                    position: Tween<Offset>(begin: const Offset(0, -0.08), end: Offset.zero).animate(animation),
+                    child: child,
+                  ),
+                ),
+                child: topBanner,
+              ),
+            ),
           if (work != null)
             SidebarModeToggle(
               mode: effectiveMode,
@@ -342,74 +437,41 @@ class _ChatDrawerState extends State<ChatDrawer> {
               unreadCompletedCount: work.unreadCompletedSessionCount,
               onChanged: (next) {
                 FocusManager.instance.primaryFocus?.unfocus();
-                if (widget.embedded) {
-                  work.setMode(next);
-                } else {
-                  setState(() => _pendingDrawerMode = next);
-                }
+                if (_browseMode == next) return;
+                setState(() => _browseMode = next);
               },
             ),
-          if (work != null && isWork)
-            Expanded(
-              child: WorkDrawerPanel(embedded: widget.embedded, onClose: _close),
-            )
-          else ...[
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-              child: FilledButton.tonalIcon(
-                key: const ValueKey('chat-drawer-new-chat'),
-                style: FilledButton.styleFrom(
-                  shape: const StadiumBorder(),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  minimumSize: const Size(0, 36),
-                ),
-                onPressed: () {
-                  FocusManager.instance.primaryFocus?.unfocus();
-                  app.newChat();
-                  _close();
-                },
-                icon: const Icon(Icons.add_comment_outlined, size: 17),
-                label: Text(
-                  t('新建聊天', 'New chat'),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.6),
-                ),
-              ),
-            ),
-            SidebarChatToolbar(
-              folders: folders,
-              selectedFolderId: _selectedFolderId,
-              sortByCreation: s.display.conversationSortByCreation,
-              onNewFolder: () => _createFolder(app),
-              onSelectFolder: (id) {
-                setState(() => _selectedFolderId = id);
-                _scrollToTop();
-              },
-              onRenameFolder: (folder) => _renameFolder(app, folder),
-              onDeleteFolder: (folder) => _deleteFolder(app, folder),
-              onSortChanged: (created) {
-                context.read<SettingsStore>().update(
-                  (s) => s.copyWith(display: s.display.copyWith(conversationSortByCreation: created)),
-                );
-                _scrollToTop();
-              },
-            ),
-            Expanded(
-              child: items.isEmpty
-                  ? EmptyState(icon: Icons.forum_outlined, title: t('还没有对话', 'No chats yet'))
-                  : ListView(
-                      controller: _historyScroll,
-                      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
-                      children: items,
+          Expanded(
+            child: reduceMotion
+                ? bodyContent
+                : ClipRect(
+                    child: AnimatedSwitcher(
+                      duration: MewMotion.duration(context, MewMotion.standard),
+                      reverseDuration: MewMotion.duration(context, MewMotion.fast),
+                      switchInCurve: MewMotion.decelerate,
+                      switchOutCurve: Curves.easeInCubic,
+                      layoutBuilder: (currentChild, previousChildren) => Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          for (final prev in previousChildren) IgnorePointer(child: prev),
+                          ?currentChild,
+                        ],
+                      ),
+                      transitionBuilder: (child, animation) {
+                        final childIsWork = child.key == const ValueKey('drawer-body-work');
+                        final slide = Tween<Offset>(
+                          begin: Offset(childIsWork ? 0.16 : -0.16, 0),
+                          end: Offset.zero,
+                        ).animate(animation);
+                        return FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(position: slide, child: child),
+                        );
+                      },
+                      child: bodyContent,
                     ),
-            ),
-            if (app.archivedConversations.isNotEmpty)
-              _buildArchivedChatsButton(context, app, app.archivedConversations.length),
-            Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
-            _AssistantHeader(onChanged: () => setState(() {})),
-          ],
+                  ),
+          ),
           SidebarBottomActions(onNavigate: _navigate, bookmarksCount: app.bookmarkedCount),
         ],
       ),
@@ -450,7 +512,14 @@ class _ChatDrawerState extends State<ChatDrawer> {
     );
   }
 
-  Widget _tile(BuildContext context, AppState app, ConversationSummary c, bool selected, int index) {
+  Widget _tile(
+    BuildContext context,
+    AppState app,
+    WorkAppState? work,
+    ConversationSummary c,
+    bool selected,
+    int index,
+  ) {
     final scheme = Theme.of(context).colorScheme;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final highlighted = _menuOpenId == c.id;
@@ -532,6 +601,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
                   ),
                   onTap: () {
                     FocusManager.instance.primaryFocus?.unfocus();
+                    work?.setMode(AppWorkspaceMode.chat);
                     app.openConversation(c.id);
                     _close();
                   },
@@ -629,7 +699,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
     }
   }
 
-  Widget _buildArchivedChatsButton(BuildContext context, AppState app, int count) {
+  Widget _buildArchivedChatsButton(BuildContext context, AppState app, WorkAppState? work, int count) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
@@ -645,7 +715,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           key: const ValueKey('chat-drawer-archived-btn'),
-          onTap: () => unawaited(_showArchivedChatsSheet(context, app)),
+          onTap: () => unawaited(_showArchivedChatsSheet(context, app, work)),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8.5),
             child: Row(
@@ -672,7 +742,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
     );
   }
 
-  Future<void> _showArchivedChatsSheet(BuildContext context, AppState app) async {
+  Future<void> _showArchivedChatsSheet(BuildContext context, AppState app, WorkAppState? work) async {
     FocusManager.instance.primaryFocus?.unfocus();
     final mew = MewThemeColors.of(context);
     await showModalBottomSheet<void>(
@@ -754,6 +824,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
                               ),
                               onTap: () {
                                 Navigator.of(sheetCtx).pop();
+                                work?.setMode(AppWorkspaceMode.chat);
                                 app.openConversation(c.id);
                                 _close();
                               },

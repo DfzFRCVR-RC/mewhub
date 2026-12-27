@@ -13,6 +13,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/i18n.dart';
 import '../../core/release_update.dart';
+import '../../data/settings.dart';
 import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../chat/chat_drawer.dart';
@@ -619,7 +620,7 @@ class _WorkPageState extends State<WorkPage> {
           return;
         }
         await target.sendTurn(
-          'Inspect this repository and initialize or update a concise AGENTS.md guide covering project structure, build/test commands, coding conventions, and safety boundaries.',
+          'Inspect this repository and initialize or update a concise AGENTS.md covering project layout, architecture, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.',
         );
       case WorkSlashCommandId.status:
       case WorkSlashCommandId.metrics:
@@ -1458,24 +1459,136 @@ class _WorkPageState extends State<WorkPage> {
     );
   }
 
+  ({Set<String> allowedProviderIds, List<ModelPickerRemoteGroup> remoteOnlyGroups}) _resolveCloudImportedModels(
+    AppSettings settings,
+    WorkAppState work,
+    WorkNode? node,
+  ) {
+    if (node == null) {
+      return (allowedProviderIds: <String>{}, remoteOnlyGroups: const <ModelPickerRemoteGroup>[]);
+    }
+    final syncStatus = work.syncStatusFor(node.id);
+    if (syncStatus != null && syncStatus.providers.isNotEmpty) {
+      String normUrl(String raw) => raw.trim().toLowerCase().replaceAll(RegExp(r'/+$'), '');
+      final allowed = <String>{};
+      final remoteOnly = <ModelPickerRemoteGroup>[];
+      for (final inv in syncStatus.providers) {
+        final idMatches = settings.providers.where((p) => p.id == inv.id || inv.aliasIds.contains(p.id)).toList();
+        if (idMatches.isNotEmpty) {
+          for (final p in idMatches) {
+            allowed.add(p.id);
+          }
+          continue;
+        }
+        final invUrl = normUrl(inv.baseUrl);
+        final invKind = inv.kind.trim().toLowerCase();
+        final urlMatches = invUrl.isEmpty
+            ? const []
+            : settings.providers
+                  .where(
+                    (p) =>
+                        p.kind.name.toLowerCase() == invKind &&
+                        p.trimmedBaseUrl.isNotEmpty &&
+                        normUrl(p.trimmedBaseUrl) == invUrl,
+                  )
+                  .toList();
+        if (urlMatches.isNotEmpty) {
+          for (final p in urlMatches) {
+            allowed.add(p.id);
+          }
+          continue;
+        }
+        if (inv.models.isNotEmpty) {
+          remoteOnly.add(
+            ModelPickerRemoteGroup(
+              providerId: inv.id,
+              providerName: inv.name.trim().isNotEmpty ? inv.name.trim() : inv.id,
+              providerKind: inv.kind,
+              modelIds: inv.models,
+            ),
+          );
+        }
+      }
+      return (allowedProviderIds: allowed, remoteOnlyGroups: remoteOnly);
+    }
+    return (
+      allowedProviderIds: settings.work.syncedProvidersFor(node.id).toSet(),
+      remoteOnlyGroups: const <ModelPickerRemoteGroup>[],
+    );
+  }
+
+  String? _selectedModelForPicker(
+    AppSettings settings,
+    String currentRef,
+    ({Set<String> allowedProviderIds, List<ModelPickerRemoteGroup> remoteOnlyGroups}) imported,
+  ) {
+    final trimmed = currentRef.trim();
+    if (trimmed.isEmpty) return null;
+    final localId = resolveLocalModelId(settings, trimmed);
+    if (localId != null) {
+      final found = settings.findModel(localId);
+      if (found != null && imported.allowedProviderIds.contains(found.provider.id)) {
+        return localId;
+      }
+    }
+    for (final group in imported.remoteOnlyGroups) {
+      for (final modelId in group.modelIds) {
+        if (trimmed == '${group.providerId}/$modelId' ||
+            trimmed == '${group.providerId}::$modelId' ||
+            trimmed == modelId) {
+          return '${group.providerId}::$modelId';
+        }
+      }
+    }
+    return null;
+  }
+
   Future<void> _pickModel(WorkAppState work, WorkSessionController? controller) async {
     _dismissFocus();
     final settings = context.read<SettingsStore>().value;
     final activeNode = work.activeNode;
+    final imported = _resolveCloudImportedModels(settings, work, activeNode);
     final currentRef = resolveEffectiveWorkModelRef(
       settings,
       controller: controller,
       session: controller?.session ?? work.activeSession,
       node: activeNode,
       nodeSessions: activeNode == null ? const [] : work.sessionsForNode(activeNode.id),
+      allowedProviderIds: imported.allowedProviderIds,
     );
     final picked = await pickModel(
       context,
-      selected: currentRef.isEmpty ? null : resolveLocalModelId(settings, currentRef),
+      selected: _selectedModelForPicker(settings, currentRef, imported),
       allowNone: false,
+      allowedProviderIds: imported.allowedProviderIds,
+      remoteOnlyGroups: imported.remoteOnlyGroups,
+      title: activeNode != null
+          ? t('${activeNode.name} 可用模型', 'Models on ${activeNode.name}')
+          : t('选择工作模型', 'Select Work Model'),
+      subtitle: t('仅显示已导入到此云电脑的供应商模型', 'Only showing models from providers imported to this cloud computer'),
+      emptyTitle: t('此云电脑暂无已导入模型', 'No imported models on this cloud computer'),
+      emptySubtitle: t(
+        '请先在节点详情中勾选供应商并同步 API 密钥到云电脑。',
+        'Enable providers and sync API keys to this cloud computer in Node Details.',
+      ),
+      emptyActionLabel: activeNode != null ? t('前往节点配置与同步', 'Configure & sync node') : null,
+      onEmptyAction: activeNode == null
+          ? null
+          : () => unawaited(
+              Navigator.of(context)
+                  .push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: activeNode.id))),
+            ),
     );
     if (picked == null || picked.isEmpty || !mounted) return;
-    final canonical = canonicalWorkModelRef(settings, picked);
+    var normalizedPicked = picked;
+    for (final group in imported.remoteOnlyGroups) {
+      final prefix = '${group.providerId}::';
+      if (picked.startsWith(prefix)) {
+        normalizedPicked = '${group.providerId}/${picked.substring(prefix.length)}';
+        break;
+      }
+    }
+    final canonical = canonicalWorkModelRef(settings, normalizedPicked);
     if (controller != null) {
       await controller.updateModelRef(canonical);
     }
@@ -1491,12 +1604,14 @@ class _WorkPageState extends State<WorkPage> {
     WorkNode? node,
   ) {
     final settings = context.read<SettingsStore>().value;
+    final imported = _resolveCloudImportedModels(settings, work, node);
     final ref = resolveEffectiveWorkModelRef(
       settings,
       controller: controller,
       session: controller?.session ?? work.activeSession,
       node: node,
       nodeSessions: node == null ? const [] : work.sessionsForNode(node.id),
+      allowedProviderIds: imported.allowedProviderIds,
     );
     if (ref.isEmpty) return t('选择模型', 'Select model');
     return formatWorkModelLabel(settings, ref);
@@ -1511,6 +1626,8 @@ class _WorkPageState extends State<WorkPage> {
     final node = work.activeNode;
     final isWideDesktop = MediaQuery.sizeOf(context).width >= kDesktopInspectorBreakpoint;
     switch (action) {
+      case 'agents':
+        unawaited(showAgentsInspectorSheet(context, work: work, controller: controller));
       case 'export':
         await _exportTranscriptMarkdown(work, controller);
       case 'fork':
@@ -2125,7 +2242,9 @@ class _WorkPageState extends State<WorkPage> {
             onCollapse: () => _toggleExpandedBlock(block.id),
           ),
         ),
-        SliverToBoxAdapter(child: _wrapReadableSliverChild(expandedBody)),
+        SliverToBoxAdapter(
+          child: _wrapReadableSliverChild(SizedBox(width: double.infinity, child: expandedBody)),
+        ),
       ],
     );
 
@@ -2878,14 +2997,19 @@ class _PulsingDotState extends State<_PulsingDot> with SingleTickerProviderState
   }
 
   @override
-  Widget build(BuildContext context) => FadeTransition(
-    opacity: _ctrl.drive(Tween<double>(begin: 0.35, end: 1.0)),
-    child: Container(
+  Widget build(BuildContext context) {
+    final dot = Container(
       width: 7,
       height: 7,
       decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
-    ),
-  );
+    );
+    if (MewMotion.reduceMotion(context)) {
+      return RepaintBoundary(child: dot);
+    }
+    return RepaintBoundary(
+      child: FadeTransition(opacity: _ctrl.drive(Tween<double>(begin: 0.35, end: 1.0)), child: dot),
+    );
+  }
 }
 
 class _HydratingHistoryCard extends StatelessWidget {
@@ -3365,35 +3489,63 @@ final class _AgentGroupTimelineBlock extends _TimelineBlock {
 List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List<WorkAgentInfo> liveAgents) {
   if (entries.isEmpty) return const [];
   final liveById = <String, WorkAgentInfo>{for (final a in liveAgents) a.agentId: a};
+
+  final segments = <List<WorkTimelineEntry>>[];
+  var current = <WorkTimelineEntry>[];
+  for (final entry in entries) {
+    if (entry is UserPromptEntry && current.isNotEmpty) {
+      segments.add(current);
+      current = <WorkTimelineEntry>[];
+    }
+    current.add(entry);
+  }
+  if (current.isNotEmpty) {
+    segments.add(current);
+  }
+
   final blocks = <_TimelineBlock>[];
-  var i = 0;
-  while (i < entries.length) {
-    final current = entries[i];
-    if (current is! AgentActivityEntry) {
-      blocks.add(_EntryTimelineBlock(current));
-      i++;
-      continue;
-    }
-    final groupTurnId = current.turnId?.trim() ?? '';
+  for (var segIndex = 0; segIndex < segments.length; segIndex++) {
+    final segment = segments[segIndex];
+    final isLastSegment = segIndex == segments.length - 1;
+    final segmentTurnIds = <String>{
+      for (final e in segment)
+        if ((e.turnId?.trim() ?? '').isNotEmpty) e.turnId!.trim(),
+    };
+
+    var firstAgentPos = -1;
+    AgentActivityEntry? firstAgentEntry;
     final collected = <WorkAgentInfo>[];
-    final firstId = current.id;
-    while (i < entries.length) {
-      final candidate = entries[i];
-      if (candidate is! AgentActivityEntry) break;
-      final candidateTurn = candidate.turnId?.trim() ?? '';
-      if (groupTurnId.isNotEmpty && candidateTurn.isNotEmpty && candidateTurn != groupTurnId) break;
-      final live = liveById[candidate.agent.agentId];
-      if (live != null) {
-        collected.add(candidate.agent);
-        collected.add(live);
-      } else {
-        collected.add(candidate.agent);
+
+    for (var i = 0; i < segment.length; i++) {
+      final entry = segment[i];
+      if (entry is! AgentActivityEntry) continue;
+      if (isPrimarySessionAgent(entry.agent)) continue;
+      if (firstAgentPos < 0) {
+        firstAgentPos = i;
+        firstAgentEntry = entry;
       }
-      i++;
+      collected.add(entry.agent);
+      if (isLastSegment) {
+        final live = liveById[entry.agent.agentId];
+        if (live != null && !isPrimarySessionAgent(live)) {
+          final liveTurn = live.turnId.trim();
+          if (liveTurn.isEmpty || segmentTurnIds.isEmpty || segmentTurnIds.contains(liveTurn)) {
+            collected.add(live);
+          }
+        }
+      }
     }
-    final deduped = dedupeWorkAgents(collected);
-    if (deduped.isNotEmpty) {
-      blocks.add(_AgentGroupTimelineBlock(groupId: firstId, agents: deduped));
+
+    final sortedAgents = collected.isEmpty ? const <WorkAgentInfo>[] : sortWorkAgentsForDisplay(collected);
+    for (var i = 0; i < segment.length; i++) {
+      final entry = segment[i];
+      if (entry is AgentActivityEntry) {
+        if (i == firstAgentPos && firstAgentEntry != null && sortedAgents.isNotEmpty) {
+          blocks.add(_AgentGroupTimelineBlock(groupId: 'seg-$segIndex-${firstAgentEntry.id}', agents: sortedAgents));
+        }
+        continue;
+      }
+      blocks.add(_EntryTimelineBlock(entry));
     }
   }
   return blocks;
@@ -3455,9 +3607,7 @@ class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
       decoration: BoxDecoration(
         color: pinned ? (skipBlur ? glassColor.withValues(alpha: isDark ? 0.94 : 0.96) : glassColor) : surfaceColor,
         borderRadius: barRadius,
-        border: pinned
-            ? Border.all(color: borderColor.withValues(alpha: isDark ? 0.95 : 1.0), width: 0.85)
-            : Border.all(color: borderColor, width: 0.75),
+        border: pinned ? Border.all(color: borderColor.withValues(alpha: isDark ? 0.95 : 1.0), width: 0.85) : null,
         boxShadow: pinned ? MewShadows.soft(context) : null,
       ),
       child: Row(
@@ -3513,7 +3663,16 @@ class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
       ),
     );
 
-    if (pinned && !skipBlur) {
+    if (!pinned) {
+      bar = CustomPaint(
+        foregroundPainter: _UnpinnedStickyHeaderBorderPainter(
+          outerColor: borderColor,
+          bottomColor: borderColor.withValues(alpha: isDark ? 0.42 : 0.36),
+          radius: 16.0,
+        ),
+        child: bar,
+      );
+    } else if (!skipBlur) {
       bar = ClipRRect(
         borderRadius: barRadius,
         child: BackdropFilter(filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12), child: bar),
@@ -3540,4 +3699,43 @@ class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
       oldDelegate.primaryColor != primaryColor ||
       oldDelegate.onSurfaceColor != onSurfaceColor ||
       oldDelegate.isDark != isDark;
+}
+
+class _UnpinnedStickyHeaderBorderPainter extends CustomPainter {
+  const _UnpinnedStickyHeaderBorderPainter({required this.outerColor, required this.bottomColor, required this.radius});
+
+  final Color outerColor;
+  final Color bottomColor;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const outerStroke = 0.75;
+    const bottomStroke = 0.6;
+    final half = outerStroke / 2;
+    final r = radius.clamp(0.0, size.width / 2);
+    final outerPath = Path()
+      ..moveTo(half, size.height)
+      ..lineTo(half, r)
+      ..arcToPoint(Offset(r, half), radius: Radius.circular(r))
+      ..lineTo(size.width - r, half)
+      ..arcToPoint(Offset(size.width - half, r), radius: Radius.circular(r))
+      ..lineTo(size.width - half, size.height);
+    final outerPaint = Paint()
+      ..color = outerColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = outerStroke;
+    canvas.drawPath(outerPath, outerPaint);
+
+    final bottomY = size.height - bottomStroke / 2;
+    final bottomPaint = Paint()
+      ..color = bottomColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = bottomStroke;
+    canvas.drawLine(Offset(outerStroke, bottomY), Offset(size.width - outerStroke, bottomY), bottomPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _UnpinnedStickyHeaderBorderPainter oldDelegate) =>
+      oldDelegate.outerColor != outerColor || oldDelegate.bottomColor != bottomColor || oldDelegate.radius != radius;
 }

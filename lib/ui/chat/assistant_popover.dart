@@ -8,6 +8,7 @@ import '../../data/assistant.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import 'compact_popover.dart';
 
 /// Outcome returned by [showAssistantPickerPopover].
 sealed class AssistantPickerResult {
@@ -24,11 +25,14 @@ final class ManageAssistantsRequested extends AssistantPickerResult {
 }
 
 /// Shows an anchored floating dropdown popover for switching assistants or
-/// jumping to assistant management. Opens upward near the bottom of the screen
-/// and clamps strictly within the viewport safe area.
+/// jumping to assistant management. Opens upward near the bottom of the screen,
+/// tracks anchor movement as the software keyboard dismisses when
+/// [anchorContext] is supplied, and clamps strictly within the viewport safe
+/// area.
 Future<AssistantPickerResult?> showAssistantPickerPopover(
   BuildContext context, {
   required Rect anchorRect,
+  BuildContext? anchorContext,
   required List<Assistant> assistants,
   required String currentAssistantId,
 }) {
@@ -42,7 +46,6 @@ Future<AssistantPickerResult?> showAssistantPickerPopover(
   final spaceAbove = math.max(0.0, anchorRect.top - safeInsets.top - gap);
   final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - anchorRect.bottom - gap);
   final openUpward = spaceAbove >= spaceBelow;
-  final availableVerticalSpace = math.max(spaceAbove, spaceBelow);
 
   return showGeneralDialog<AssistantPickerResult>(
     context: context,
@@ -52,9 +55,7 @@ Future<AssistantPickerResult?> showAssistantPickerPopover(
     transitionDuration: disableAnim ? Duration.zero : MewMotion.fast,
     pageBuilder: (dialogContext, _, _) => _AssistantPopoverScaffold(
       anchorRect: anchorRect,
-      safeInsets: safeInsets,
-      openUpward: openUpward,
-      availableVerticalSpace: availableVerticalSpace,
+      anchorContext: anchorContext,
       assistants: assistants,
       currentAssistantId: currentAssistantId,
     ),
@@ -88,36 +89,138 @@ EdgeInsets _safeInsetsFor(MediaQueryData media) => EdgeInsets.fromLTRB(
   math.max(media.padding.bottom, media.viewInsets.bottom) + 10,
 );
 
-class _AssistantPopoverScaffold extends StatelessWidget {
+class _AssistantPopoverScaffold extends StatefulWidget {
   const _AssistantPopoverScaffold({
     required this.anchorRect,
-    required this.safeInsets,
-    required this.openUpward,
-    required this.availableVerticalSpace,
+    required this.anchorContext,
     required this.assistants,
     required this.currentAssistantId,
   });
 
   final Rect anchorRect;
-  final EdgeInsets safeInsets;
-  final bool openUpward;
-  final double availableVerticalSpace;
+  final BuildContext? anchorContext;
   final List<Assistant> assistants;
   final String currentAssistantId;
 
   @override
+  State<_AssistantPopoverScaffold> createState() => _AssistantPopoverScaffoldState();
+}
+
+class _AssistantPopoverScaffoldState extends State<_AssistantPopoverScaffold> with WidgetsBindingObserver {
+  Rect? _liveAnchorRect;
+  double _initialViewInsetsBottom = 0;
+  double _initialViewportHeight = 0;
+  double _lastViewInsetsBottom = 0;
+  bool _capturedInitialMetrics = false;
+  bool _postFrameScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final media = MediaQuery.of(context);
+    if (!_capturedInitialMetrics) {
+      _capturedInitialMetrics = true;
+      _initialViewInsetsBottom = media.viewInsets.bottom;
+      _initialViewportHeight = media.size.height;
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      if (widget.anchorContext != null) {
+        _schedulePostFrameMeasure();
+      }
+    } else if (media.viewInsets.bottom != _lastViewInsetsBottom) {
+      _lastViewInsetsBottom = media.viewInsets.bottom;
+      _schedulePostFrameMeasure();
+    }
+  }
+
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    _schedulePostFrameMeasure();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Rect? _measureAnchorContext() {
+    final anchorContext = widget.anchorContext;
+    if (anchorContext == null || !anchorContext.mounted) return null;
+    final render = anchorContext.findRenderObject();
+    if (render is RenderBox && render.hasSize && render.attached) {
+      return anchorRectOf(anchorContext);
+    }
+    return null;
+  }
+
+  void _schedulePostFrameMeasure() {
+    if (_postFrameScheduled) return;
+    _postFrameScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _postFrameScheduled = false;
+      if (!mounted) return;
+      final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
+      final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
+      final anchorChanged = measured != null && measured != (_liveAnchorRect ?? widget.anchorRect);
+      final insetsChanged = currentInsetsBottom != _lastViewInsetsBottom;
+      if (anchorChanged || insetsChanged) {
+        setState(() {
+          if (measured != null) _liveAnchorRect = measured;
+          _lastViewInsetsBottom = currentInsetsBottom;
+        });
+      }
+    });
+  }
+
+  Rect _resolveEffectiveAnchor(MediaQueryData media) {
+    if (widget.anchorContext != null) {
+      return _liveAnchorRect ?? widget.anchorRect;
+    }
+    final initial = widget.anchorRect;
+    if (_initialViewInsetsBottom > 0 && initial.bottom >= _initialViewportHeight - _initialViewInsetsBottom - 160) {
+      final delta = (_initialViewInsetsBottom - media.viewInsets.bottom).clamp(0.0, _initialViewInsetsBottom);
+      if (delta > 0) {
+        final visibleBottom = math.max(
+          0.0,
+          media.size.height - math.max(media.padding.bottom, media.viewInsets.bottom),
+        );
+        final maxTop = math.max(0.0, visibleBottom - initial.height);
+        final minTop = math.min(media.padding.top, maxTop);
+        final clampedTop = (initial.top + delta).clamp(minTop, maxTop);
+        return Rect.fromLTWH(initial.left, clampedTop, initial.width, initial.height);
+      }
+    }
+    return initial;
+  }
+
+  @override
   Widget build(BuildContext context) {
     final media = MediaQuery.of(context);
+    final effectiveAnchor = _resolveEffectiveAnchor(media);
+    final safeInsets = _safeInsetsFor(media);
+    const gap = 8.0;
+    final spaceAbove = math.max(0.0, effectiveAnchor.top - safeInsets.top - gap);
+    final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - effectiveAnchor.bottom - gap);
+    final openUpward = spaceAbove >= spaceBelow;
+    final availableVerticalSpace = math.max(spaceAbove, spaceBelow);
+
     final safeWidth = math.max(0.0, media.size.width - safeInsets.horizontal);
     final minWidth = math.min(220.0, safeWidth);
-    final width = anchorRect.width.clamp(minWidth, safeWidth);
+    final width = effectiveAnchor.width.clamp(minWidth, safeWidth);
     final maxHeight = math.max(0.0, math.min(360.0, availableVerticalSpace));
 
     return Material(
       type: MaterialType.transparency,
       child: CustomSingleChildLayout(
         delegate: _AssistantPopoverLayoutDelegate(
-          anchorRect: anchorRect,
+          anchorRect: effectiveAnchor,
           safeInsets: safeInsets,
           openUpward: openUpward,
           maxPopoverHeight: maxHeight,
@@ -126,8 +229,8 @@ class _AssistantPopoverScaffold extends StatelessWidget {
           key: const ValueKey('sidebar-assistant-popover'),
           width: width,
           maxHeight: maxHeight,
-          assistants: assistants,
-          currentAssistantId: currentAssistantId,
+          assistants: widget.assistants,
+          currentAssistantId: widget.currentAssistantId,
         ),
       ),
     );

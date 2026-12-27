@@ -1,13 +1,13 @@
 import 'dart:async';
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/i18n.dart';
 import '../../work/work.dart';
 import '../theme.dart';
+import '../widgets/desktop_layout.dart';
 import '../widgets/motion.dart';
 
 /// Antigravity-style 38px frosted progress pill pinned below [WorkHeader].
@@ -119,11 +119,7 @@ class _MissionPlanPillState extends State<MissionPlanPill> {
         ? statusColor.withValues(alpha: dark ? 0.36 : 0.28)
         : mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92);
 
-    final isDesktop =
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS;
-    final skipBlur = isDesktop || MewMotion.reduceMotion(context);
+    final skipBlur = MewDesktop.isDesktop || MewMotion.reduceMotion(context);
     final pillRadius = _expanded ? MewRadius.rMd : MewRadius.rPill;
     final surface = AnimatedContainer(
       duration: MewMotion.duration(context, MewMotion.fast),
