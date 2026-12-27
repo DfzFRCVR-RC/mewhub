@@ -856,7 +856,7 @@ class AvatarView extends StatelessWidget {
         inner = Transform.scale(scale: 1.35, child: inner);
       }
     } else if (value.endsWith('.svg') && value.contains('/')) {
-      inner = MewSvgOrMono(value, size: size * 0.62, color: scheme.primary, fallback: MewIcons.cat);
+      inner = MewSvgOrMono(asset: value, size: size * 0.62, color: scheme.primary, fallback: MewIcons.cat);
     } else if (value.isNotEmpty && _isImage) {
       inner = Image.file(
         File(AppPaths.resolve(value)),

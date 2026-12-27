@@ -15,7 +15,6 @@ import '../../ai/share_codec.dart';
 import '../../core/i18n.dart';
 import '../../core/net.dart';
 import '../../core/util.dart';
-import '../../data/provider_branding.dart';
 import '../../data/proxy_config.dart';
 import '../../data/settings.dart';
 import '../../state/settings_store.dart';
@@ -295,7 +294,6 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final settings = context.watch<SettingsStore>().value;
     final selectedProxy = settings.proxies.where((e) => e.id == _p.proxyId).firstOrNull;
     final defaultProxy = settings.proxies.where((e) => e.id == settings.defaultProxyId).firstOrNull;
@@ -767,8 +765,8 @@ class _Field extends StatelessWidget {
     required this.label,
     this.hint,
     this.obscure = false,
-    this.suffix,
     this.enabled = true,
+    this.suffix,
     this.onChanged,
     required this.onDone,
   });

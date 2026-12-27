@@ -4,7 +4,7 @@ import '../core/util.dart';
 import 'assistant.dart';
 import 'chat_folder.dart';
 import 'defaults.dart';
-import 'mew_icons.dart';
+import '../core/mew_icons.dart';
 import 'models_misc.dart';
 import 'network_settings.dart';
 import 'proxy_config.dart';

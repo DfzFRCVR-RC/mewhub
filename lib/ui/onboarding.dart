@@ -3,8 +3,6 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import '../ai/model_registry.dart';
-import '../ai/provider_config.dart';
 import '../core/i18n.dart';
 import '../state/settings_store.dart';
 import 'theme.dart';
@@ -49,10 +47,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
     } else {
       _pages.previousPage(duration: duration, curve: MewMotion.decelerate);
     }
-  }
-
-  Future<void> _connect() async {
-    _finish();
   }
 
   @override

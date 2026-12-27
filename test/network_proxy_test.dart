@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:mewhub/ai/provider_config.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -80,7 +81,7 @@ void main() {
   test('provider proxy selection round-trips with settings', () {
     final initial = AppSettings.initial();
     final proxy = ProxyConfig(id: 'proxy-1', name: 'Tokyo', url: 'socks5://127.0.0.1:1080');
-    final provider = ProviderConfig(id: 'proxy-test-gw', name: 'GW', proxyId: proxy.id);
+    final provider = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'proxy-test-gw', name: 'GW', proxyId: proxy.id);
     final settings = initial.copyWith(proxies: [proxy], defaultProxyId: proxy.id, providers: [provider]);
     final restored = AppSettings.fromJson(jsonDecode(jsonEncode(settings.toJson())) as Map<String, dynamic>);
 
@@ -490,7 +491,7 @@ void main() {
         expect(find.text('Tokyo'), findsOneWidget);
         final proxyId = store.value.proxies.single.id;
         await tester.runAsync(() async {
-          store.upsertProvider(ProviderConfig(id: 'proxy-test-gw', name: 'GW', proxyId: proxyId));
+          store.upsertProvider(ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'proxy-test-gw', name: 'GW', proxyId: proxyId));
           await store.flush();
         });
         await tester.pump();
@@ -520,7 +521,7 @@ void main() {
     });
 
     testWidgets('provider can choose a saved proxy or jump to proxy settings when empty', (tester) async {
-      final provider = ProviderConfig(id: 'proxy-test-gw', name: 'GW');
+      final provider = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'proxy-test-gw', name: 'GW');
       store.upsertProvider(provider);
       await tester.pumpWidget(app(ProviderDetailPage(providerId: provider.id)));
       await tester.pumpAndSettle();
@@ -534,7 +535,7 @@ void main() {
     });
 
     testWidgets('provider can select a saved proxy', (tester) async {
-      final provider = ProviderConfig(id: 'proxy-test-gw', name: 'GW');
+      final provider = ProviderConfig(kind: ProviderKind.openai, baseUrl: 'https://example.com/v1', id: 'proxy-test-gw', name: 'GW');
       store.upsertProvider(provider);
       final proxy = ProxyConfig(id: 'saved-proxy', name: 'Tokyo', url: 'socks5://127.0.0.1:1080');
       await tester.runAsync(() async {

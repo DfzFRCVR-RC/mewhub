@@ -1,12 +1,8 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:mewhub/ai/factory.dart';
-import 'package:mewhub/ai/message.dart';
-import 'package:mewhub/ai/provider.dart';
 import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/core/site_icon.dart';
 import 'package:mewhub/data/defaults.dart';
@@ -45,8 +41,8 @@ void main() {
   });
 
   test('normalization preserves order and enabled state without adding providers', () {
-    final a = ProviderConfig(id: 'a', name: 'A', enabled: false);
-    final b = ProviderConfig(id: 'b', name: 'B', enabled: true);
+    final a = ProviderConfig(id: 'a', name: 'A', kind: ProviderKind.openai, baseUrl: 'https://a.example/v1', enabled: false);
+    final b = ProviderConfig(id: 'b', name: 'B', kind: ProviderKind.openai, baseUrl: 'https://b.example/v1', enabled: true);
     expect(normalizeProviders([a, b]).map((p) => p.id), ['a', 'b']);
     expect(normalizeProviders([]), isEmpty);
   });
