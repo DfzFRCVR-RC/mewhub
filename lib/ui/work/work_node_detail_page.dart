@@ -14,8 +14,10 @@ import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
+import 'work_ssh_deploy_sheet.dart';
 
 /// Detailed configuration, E2EE sync controls, WorkPack live/offline updates,
 /// defaults/budget, webhook override, and remote wipe for a single [WorkNode].
@@ -554,6 +556,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   }
 
   Future<void> _pickDefaultModel(WorkAppState work, WorkNode node, AppSettings settings) async {
+    FocusManager.instance.primaryFocus?.unfocus();
     final models = settings.allModels(type: ModelType.chat, enabledOnly: false).toList();
     final picked = await showModalBottomSheet<String>(
       context: context,
@@ -744,6 +747,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   }
 
   void _openInstallGuideSheet(BuildContext context, AppSettings settings) {
+    FocusManager.instance.primaryFocus?.unfocus();
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -860,6 +864,13 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                                 runSpacing: 4,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
+                                  if (work.activeNodeId == node.id)
+                                    MewPillBadge(
+                                      label: t('当前使用中', 'Active'),
+                                      color: scheme.primary,
+                                      dot: true,
+                                      compact: true,
+                                    ),
                                   MewPillBadge(
                                     label: _connectionLabel(connState, node.online),
                                     color: isOnline
@@ -909,6 +920,16 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
+                        if (work.activeNodeId != node.id)
+                          FilledButton.icon(
+                            key: const ValueKey('node-detail-set-active-btn'),
+                            onPressed: () {
+                              work.selectNode(node.id);
+                              toast(context, t('已将「${node.name}」设为当前云电脑', 'Set "${node.name}" as active cloud server'));
+                            },
+                            icon: const Icon(Icons.radio_button_checked_rounded, size: 17),
+                            label: Text(t('设为当前云电脑', 'Set as active')),
+                          ),
                         FilledButton.tonalIcon(
                           key: const ValueKey('node-detail-probe-btn'),
                           onPressed: _testingLatency ? null : () => _measureLatencyAndRefresh(work, node),
@@ -939,6 +960,14 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                     ),
                   ],
                 ),
+              ),
+              ListTile(
+                key: const ValueKey('node-detail-ssh-maint-tile'),
+                leading: IconBadge(Icons.terminal_rounded, color: scheme.primary),
+                title: Text(t('SSH 远程维护', 'SSH Remote Maintenance')),
+                subtitle: Text(t('一键查看状态、诊断、日志与重启 mewhubd', 'One-tap status, doctor, logs & restart')),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => unawaited(showWorkSshMaintenanceSheet(context, node)),
               ),
               ListTile(
                 leading: IconBadge(
@@ -1182,10 +1211,10 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             ],
           ),
 
-          // Section 4: Defaults, Approval Policy & Budget Caps
+          // Section 4: Codex Built-in Policy, Tiers & Budget Caps
           SettingsGroup(
             index: 3,
-            title: t('默认工作策略与预算', 'Defaults, policy & budget'),
+            title: t('Codex 内置策略与档位', 'Codex policy, tiers & budget'),
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -1220,6 +1249,63 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _pickDefaultModel(work, node, settings),
               ),
+              ListTile(
+                leading: const IconBadge(Icons.psychology_outlined),
+                title: Text(t('默认思考强度', 'Default reasoning effort')),
+                subtitle: Text(t('该节点新会话默认强度', 'Default for new sessions on this node')),
+                trailing: MewDropdownButton<WorkReasoningEffort>(
+                  key: const ValueKey('node-detail-reasoning-dropdown'),
+                  compact: true,
+                  title: t('默认思考强度', 'Default reasoning effort'),
+                  value: node.defaultReasoningEffort,
+                  options: [
+                    for (final effort in WorkReasoningEffort.values)
+                      MewDropdownOption<WorkReasoningEffort>(
+                        value: effort,
+                        label: I18n.isZh ? effort.labelZh : effort.labelEn,
+                        icon: Icons.bolt_outlined,
+                      ),
+                  ],
+                  onChanged: (effort) => unawaited(_saveNode(work, node.copyWith(defaultReasoningEffort: effort))),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('默认协作档位', 'Default execution tier'),
+                      style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<WorkExecutionTier>(
+                        key: const ValueKey('node-detail-tier-segment'),
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: WorkExecutionTier.standard,
+                            label: Text(t('Standard', 'Standard'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                          ),
+                          ButtonSegment(
+                            value: WorkExecutionTier.ultra,
+                            label: Text(
+                              t('✦ Ultra 多智能体', '✦ Ultra Multi-Agent'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        selected: {node.defaultExecutionTier},
+                        onSelectionChanged: (sel) =>
+                            unawaited(_saveNode(work, node.copyWith(defaultExecutionTier: sel.first))),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
                 child: Column(
@@ -1230,22 +1316,39 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                       style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
                     ),
                     const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<WorkApprovalPolicy>(
-                        key: const ValueKey('node-detail-policy-segment'),
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(value: WorkApprovalPolicy.plan, label: Text(t('规划', 'Plan'))),
-                          ButtonSegment(value: WorkApprovalPolicy.ask, label: Text(t('询问', 'Ask'))),
-                          ButtonSegment(value: WorkApprovalPolicy.sandboxAuto, label: Text(t('沙箱自动', 'Auto'))),
-                        ],
-                        selected: {node.defaultApprovalPolicy},
-                        onSelectionChanged: (selection) {
-                          unawaited(_saveNode(work, node.copyWith(defaultApprovalPolicy: selection.first)));
-                        },
-                      ),
+                    _NodeApprovalPolicyGrid(
+                      key: const ValueKey('node-detail-policy-segment'),
+                      selected: node.defaultApprovalPolicy,
+                      onSelected: (policy) => unawaited(_saveNode(work, node.copyWith(defaultApprovalPolicy: policy))),
                     ),
+                    if (node.defaultApprovalPolicy == WorkApprovalPolicy.fullBypass) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        key: const ValueKey('node-detail-fullbypass-warning'),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: mew.warning.withValues(alpha: 0.14),
+                          borderRadius: MewRadius.rSm,
+                          border: Border.all(color: mew.warning.withValues(alpha: 0.45)),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(Icons.warning_amber_rounded, size: 17, color: mew.warning),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                t(
+                                  '安全警告：完全放行下所有 L0–L3 操作都将自动执行且不再弹窗确认，请确保该云电脑已做好隔离备份。',
+                                  'Warning: Full Bypass executes all L0–L3 actions automatically without prompting. Use only on isolated servers.',
+                                ),
+                                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurface, height: 1.38),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -1333,20 +1436,19 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
               if (whOverride != null) ...[
                 ListTile(
                   title: Text(t('推送通道类型', 'Channel provider')),
-                  trailing: DropdownButton<String>(
+                  trailing: MewDropdownButton<String>(
+                    key: const ValueKey('node-detail-webhook-provider-dropdown'),
+                    compact: true,
+                    title: t('推送通道类型', 'Channel provider'),
                     value: WorkWebhookSettings.supportedProviders.contains(whOverride.provider)
                         ? whOverride.provider
                         : 'bark',
-                    underline: const SizedBox.shrink(),
-                    borderRadius: MewRadius.rMd,
-                    items: [
+                    options: [
                       for (final p in WorkWebhookSettings.supportedProviders)
-                        DropdownMenuItem(value: p, child: Text(p.toUpperCase())),
+                        MewDropdownOption<String>(value: p, label: p.toUpperCase()),
                     ],
-                    onChanged: (v) {
-                      if (v == null) return;
-                      unawaited(_saveWebhookOverride(work, node, override: whOverride.copyWith(provider: v)));
-                    },
+                    onChanged: (v) =>
+                        unawaited(_saveWebhookOverride(work, node, override: whOverride.copyWith(provider: v))),
                   ),
                 ),
                 Padding(
@@ -1596,4 +1698,71 @@ class _ProviderOverrideDialogState extends State<_ProviderOverrideDialog> {
       ),
     ],
   );
+}
+
+class _NodeApprovalPolicyGrid extends StatelessWidget {
+  const _NodeApprovalPolicyGrid({super.key, required this.selected, required this.onSelected});
+
+  final WorkApprovalPolicy selected;
+  final ValueChanged<WorkApprovalPolicy> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = <(WorkApprovalPolicy, String, IconData, bool)>[
+      (WorkApprovalPolicy.plan, t('规划', 'Plan'), Icons.map_outlined, false),
+      (WorkApprovalPolicy.ask, t('询问', 'Ask'), Icons.help_outline_rounded, false),
+      (WorkApprovalPolicy.sandboxAuto, t('沙箱自动', 'Auto'), Icons.shield_outlined, false),
+      (WorkApprovalPolicy.fullBypass, t('完全放行', 'Full Bypass'), Icons.warning_amber_rounded, true),
+    ];
+
+    Widget chip((WorkApprovalPolicy, String, IconData, bool) item) {
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      final mew = MewThemeColors.of(context);
+      final isSelected = selected == item.$1;
+      final accent = item.$4 ? mew.warning : scheme.primary;
+      return Expanded(
+        child: Material(
+          color: isSelected ? accent.withValues(alpha: item.$4 ? 0.16 : 0.12) : scheme.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: MewRadius.rSm,
+            side: BorderSide(color: isSelected ? accent : mew.cardBorder, width: isSelected ? 1.3 : 0.85),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onSelected(item.$1),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(item.$3, size: 16, color: isSelected ? accent : scheme.onSurfaceVariant),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      item.$2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                        color: isSelected ? accent : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Row(children: [chip(items[0]), const SizedBox(width: 8), chip(items[1])]),
+        const SizedBox(height: 8),
+        Row(children: [chip(items[2]), const SizedBox(width: 8), chip(items[3])]),
+      ],
+    );
+  }
 }

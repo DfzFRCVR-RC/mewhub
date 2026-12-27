@@ -180,6 +180,7 @@ class WorkSyncService {
     required AppSettings settings,
     required String deviceId,
     Map<String, String>? previousHashes,
+    String? githubToken,
   }) {
     final prev = previousHashes ?? _lastSyncedHashesByNode[node.id] ?? const <String, String>{};
     final allowedProviderIds = settings.work.syncedProvidersFor(node.id).toSet();
@@ -431,6 +432,28 @@ class WorkSyncService {
       }
     }
 
+    // 5. GitHub Personal Access Token (strictly Secret Plane + E2EE only; never in Config Plane)
+    Map<String, dynamic>? secretGithubAuth;
+    final cleanGithubToken = githubToken?.trim() ?? '';
+    if (settings.work.syncGithubTokenToNodes && cleanGithubToken.isNotEmpty) {
+      final githubPayload = <String, dynamic>{'token': cleanGithubToken, 'username': settings.work.githubUsername};
+      secretGithubAuth = githubPayload;
+      const entityId = 'github_auth:default';
+      final hash = _canonicalHash(githubPayload);
+      entityHashes[entityId] = hash;
+      entities.add(
+        WorkSyncEntity(
+          entityId: entityId,
+          kind: 'github_auth',
+          hlc: _nextHlc(deviceId),
+          baseHash: prev[entityId] ?? '',
+          contentHash: hash,
+          writerDevice: deviceId,
+          payload: githubPayload,
+        ),
+      );
+    }
+
     final configPlane = <String, dynamic>{
       'providers': configProviders,
       'mcps': configMcps,
@@ -446,6 +469,7 @@ class WorkSyncService {
       if (secretMcps.isNotEmpty) 'mcps': secretMcps,
       'search': ?secretSearch,
       if (secretAssistants.isNotEmpty) 'assistants': secretAssistants,
+      'github_auth': ?secretGithubAuth,
     };
 
     return WorkSyncExtraction(
@@ -466,6 +490,7 @@ class WorkSyncService {
     required AppSettings settings,
     required WorkTransportClient transport,
     bool fullSnapshot = false,
+    String? githubToken,
   }) async {
     if (secrets.nodeX25519PubB64.isEmpty || secrets.deviceEd25519PrivB64.isEmpty || secrets.deviceId.isEmpty) {
       throw StateError('Node "${node.name}" is missing E2EE or device signing credentials.');
@@ -477,6 +502,7 @@ class WorkSyncService {
       settings: settings,
       deviceId: secrets.deviceId,
       previousHashes: previous,
+      githubToken: githubToken,
     );
 
     final useDelta = !fullSnapshot && previous != null;

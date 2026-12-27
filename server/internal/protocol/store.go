@@ -33,12 +33,12 @@ var (
 
 // Store wraps pure-Go modernc.org/sqlite WAL storage plus LRU blob offloading.
 type Store struct {
-	db            *sql.DB
-	nodeID        string
-	blobsDir      string
-	maxBlobBytes  int64
-	seqMu         sync.Mutex
-	blobMu        sync.Mutex
+	db             *sql.DB
+	nodeID         string
+	blobsDir       string
+	maxBlobBytes   int64
+	seqMu          sync.Mutex
+	blobMu         sync.Mutex
 	dedupRetention time.Duration
 }
 
@@ -168,7 +168,63 @@ func migrateSchema(db *sql.DB) error {
 			return err
 		}
 	}
+
+	alterStmts := []string{
+		`ALTER TABLE sessions ADD COLUMN workspace_name TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE sessions ADD COLUMN workspace_path TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE sessions ADD COLUMN git_branch TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'medium';`,
+		`ALTER TABLE sessions ADD COLUMN execution_tier TEXT NOT NULL DEFAULT 'standard';`,
+		`ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN total_input_tokens INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN total_output_tokens INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN estimated_usd REAL NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN last_preview TEXT NOT NULL DEFAULT '';`,
+		`ALTER TABLE sessions ADD COLUMN active_agent_count INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN files_changed INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN additions INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE sessions ADD COLUMN deletions INTEGER NOT NULL DEFAULT 0;`,
+	}
+	for _, stmt := range alterStmts {
+		if _, err := db.Exec(stmt); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
+			return err
+		}
+	}
 	return nil
+}
+
+// SessionUpdate specifies optional fields to update on a session row.
+type SessionUpdate struct {
+	Title           *string
+	ModelRef        *string
+	ApprovalPolicy  *string
+	ReasoningEffort *string
+	ExecutionTier   *string
+	Pinned          *bool
+	WorkspaceName   *string
+	WorkspacePath   *string
+	GitBranch       *string
+}
+
+const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, meta_json`
+
+func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
+	var sess Session
+	var pinned, archived int
+	err := scanner.Scan(
+		&sess.SessionID, &sess.WorkspaceID, &sess.WorkspaceName, &sess.WorkspacePath, &sess.GitBranch,
+		&sess.Title, &sess.EngineID, &sess.ThreadID, &sess.State, &sess.ModelRef, &sess.ApprovalPolicy,
+		&sess.ReasoningEffort, &sess.ExecutionTier, &pinned, &sess.WorktreePath, &sess.LastSeq,
+		&sess.TotalInputTokens, &sess.TotalOutputTokens, &sess.EstimatedUSD, &sess.LastPreview,
+		&sess.ActiveAgentCount, &sess.FilesChanged, &sess.Additions, &sess.Deletions,
+		&sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON,
+	)
+	sess.Pinned = pinned != 0
+	sess.Archived = archived != 0
+	return sess, err
 }
 
 // DB exposes the underlying *sql.DB (so internal/auth can share the same WAL SQLite file).
@@ -199,6 +255,12 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 	if sess.EngineID == "" {
 		sess.EngineID = "codex-appserver"
 	}
+	if sess.ReasoningEffort == "" {
+		sess.ReasoningEffort = "medium"
+	}
+	if sess.ExecutionTier == "" {
+		sess.ExecutionTier = "standard"
+	}
 	if sess.MetaJSON == "" {
 		sess.MetaJSON = "{}"
 	}
@@ -208,10 +270,13 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 	sess.UpdatedAt = now
 
 	_, err := s.db.Exec(`
-		INSERT INTO sessions (session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.SessionID, sess.WorkspaceID, sess.Title, sess.EngineID, sess.ThreadID, sess.State,
-		sess.ModelRef, sess.ApprovalPolicy, sess.WorktreePath, sess.LastSeq,
+		INSERT INTO sessions (session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, meta_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.SessionID, sess.WorkspaceID, sess.WorkspaceName, sess.WorkspacePath, sess.GitBranch,
+		sess.Title, sess.EngineID, sess.ThreadID, sess.State, sess.ModelRef, sess.ApprovalPolicy,
+		sess.ReasoningEffort, sess.ExecutionTier, boolToInt(sess.Pinned), sess.WorktreePath, sess.LastSeq,
+		sess.TotalInputTokens, sess.TotalOutputTokens, sess.EstimatedUSD, sess.LastPreview,
+		sess.ActiveAgentCount, sess.FilesChanged, sess.Additions, sess.Deletions,
 		sess.CreatedAt, sess.UpdatedAt, boolToInt(sess.Archived), sess.MetaJSON,
 	)
 	if err != nil {
@@ -222,31 +287,23 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 
 // GetSession retrieves a session by ID.
 func (s *Store) GetSession(sessionID string) (*Session, error) {
-	var sess Session
-	var archived int
-	err := s.db.QueryRow(`
-		SELECT session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json
-		FROM sessions WHERE session_id = ?`, sessionID,
-	).Scan(&sess.SessionID, &sess.WorkspaceID, &sess.Title, &sess.EngineID, &sess.ThreadID,
-		&sess.State, &sess.ModelRef, &sess.ApprovalPolicy, &sess.WorktreePath,
-		&sess.LastSeq, &sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON)
+	sess, err := scanSession(s.db.QueryRow(`SELECT `+sessionSelectColumns+` FROM sessions WHERE session_id = ?`, sessionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrSessionNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	sess.Archived = archived != 0
 	return &sess, nil
 }
 
-// ListSessions returns sessions ordered by updated_at descending.
+// ListSessions returns sessions ordered by pinned descending then updated_at descending.
 func (s *Store) ListSessions(includeArchived bool) ([]Session, error) {
-	q := `SELECT session_id, workspace_id, title, engine_id, thread_id, state, model_ref, approval_policy, worktree_path, last_seq, created_at, updated_at, archived, meta_json FROM sessions`
+	q := `SELECT ` + sessionSelectColumns + ` FROM sessions`
 	if !includeArchived {
 		q += ` WHERE archived = 0`
 	}
-	q += ` ORDER BY updated_at DESC`
+	q += ` ORDER BY pinned DESC, updated_at DESC`
 
 	rows, err := s.db.Query(q)
 	if err != nil {
@@ -255,20 +312,16 @@ func (s *Store) ListSessions(includeArchived bool) ([]Session, error) {
 	defer rows.Close()
 	out := []Session{}
 	for rows.Next() {
-		var sess Session
-		var archived int
-		if err := rows.Scan(&sess.SessionID, &sess.WorkspaceID, &sess.Title, &sess.EngineID, &sess.ThreadID,
-			&sess.State, &sess.ModelRef, &sess.ApprovalPolicy, &sess.WorktreePath,
-			&sess.LastSeq, &sess.CreatedAt, &sess.UpdatedAt, &archived, &sess.MetaJSON); err != nil {
+		sess, err := scanSession(rows)
+		if err != nil {
 			return nil, err
 		}
-		sess.Archived = archived != 0
 		out = append(out, sess)
 	}
 	return out, rows.Err()
 }
 
-// UpdateSessionState updates the state (and optionally thread_id / title) of a session.
+// UpdateSessionState updates the state (and optionally thread_id) of a session.
 func (s *Store) UpdateSessionState(sessionID, state, threadID string) error {
 	now := time.Now().UnixMilli()
 	if threadID != "" {
@@ -281,20 +334,53 @@ func (s *Store) UpdateSessionState(sessionID, state, threadID string) error {
 
 // UpdateSessionMetadata updates non-nil metadata fields and updated_at, returning the updated Session.
 func (s *Store) UpdateSessionMetadata(sessionID string, title, modelRef, approvalPolicy *string) (*Session, error) {
+	return s.UpdateSessionFields(sessionID, SessionUpdate{
+		Title:          title,
+		ModelRef:       modelRef,
+		ApprovalPolicy: approvalPolicy,
+	})
+}
+
+// UpdateSessionFields updates any non-nil session metadata fields and returns the updated Session.
+func (s *Store) UpdateSessionFields(sessionID string, opts SessionUpdate) (*Session, error) {
 	now := time.Now().UnixMilli()
 	setClauses := []string{"updated_at = ?"}
 	args := []any{now}
-	if title != nil {
+	if opts.Title != nil {
 		setClauses = append(setClauses, "title = ?")
-		args = append(args, *title)
+		args = append(args, *opts.Title)
 	}
-	if modelRef != nil {
+	if opts.ModelRef != nil {
 		setClauses = append(setClauses, "model_ref = ?")
-		args = append(args, *modelRef)
+		args = append(args, *opts.ModelRef)
 	}
-	if approvalPolicy != nil {
+	if opts.ApprovalPolicy != nil {
 		setClauses = append(setClauses, "approval_policy = ?")
-		args = append(args, *approvalPolicy)
+		args = append(args, *opts.ApprovalPolicy)
+	}
+	if opts.ReasoningEffort != nil {
+		setClauses = append(setClauses, "reasoning_effort = ?")
+		args = append(args, *opts.ReasoningEffort)
+	}
+	if opts.ExecutionTier != nil {
+		setClauses = append(setClauses, "execution_tier = ?")
+		args = append(args, *opts.ExecutionTier)
+	}
+	if opts.Pinned != nil {
+		setClauses = append(setClauses, "pinned = ?")
+		args = append(args, boolToInt(*opts.Pinned))
+	}
+	if opts.WorkspaceName != nil {
+		setClauses = append(setClauses, "workspace_name = ?")
+		args = append(args, *opts.WorkspaceName)
+	}
+	if opts.WorkspacePath != nil {
+		setClauses = append(setClauses, "workspace_path = ?")
+		args = append(args, *opts.WorkspacePath)
+	}
+	if opts.GitBranch != nil {
+		setClauses = append(setClauses, "git_branch = ?")
+		args = append(args, *opts.GitBranch)
 	}
 	args = append(args, sessionID)
 
@@ -308,6 +394,56 @@ func (s *Store) UpdateSessionMetadata(sessionID string, title, modelRef, approva
 		return nil, ErrSessionNotFound
 	}
 	return s.GetSession(sessionID)
+}
+
+// AddSessionUsage increments cumulative token and cost totals on a session row.
+func (s *Store) AddSessionUsage(sessionID string, inputTokens, outputTokens int64, estimatedUSD float64) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(`
+		UPDATE sessions
+		SET total_input_tokens = total_input_tokens + ?,
+		    total_output_tokens = total_output_tokens + ?,
+		    estimated_usd = estimated_usd + ?,
+		    updated_at = ?
+		WHERE session_id = ?`,
+		inputTokens, outputTokens, estimatedUSD, now, sessionID,
+	)
+	return err
+}
+
+// UpdateSessionDiffStats updates cached diff counts and optional git branch on a session row.
+func (s *Store) UpdateSessionDiffStats(sessionID string, filesChanged, additions, deletions int, gitBranch string) error {
+	now := time.Now().UnixMilli()
+	if gitBranch != "" {
+		_, err := s.db.Exec(`
+			UPDATE sessions
+			SET files_changed = ?, additions = ?, deletions = ?, git_branch = ?, updated_at = ?
+			WHERE session_id = ?`,
+			filesChanged, additions, deletions, gitBranch, now, sessionID,
+		)
+		return err
+	}
+	_, err := s.db.Exec(`
+		UPDATE sessions
+		SET files_changed = ?, additions = ?, deletions = ?, updated_at = ?
+		WHERE session_id = ?`,
+		filesChanged, additions, deletions, now, sessionID,
+	)
+	return err
+}
+
+// UpdateSessionActiveAgents persists the current active sub-agent count for a session.
+func (s *Store) UpdateSessionActiveAgents(sessionID string, count int) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(`UPDATE sessions SET active_agent_count = ?, updated_at = ? WHERE session_id = ?`, count, now, sessionID)
+	return err
+}
+
+// UpdateSessionLastPreview persists a short preview snippet for the session list.
+func (s *Store) UpdateSessionLastPreview(sessionID, preview string) error {
+	now := time.Now().UnixMilli()
+	_, err := s.db.Exec(`UPDATE sessions SET last_preview = ?, updated_at = ? WHERE session_id = ?`, preview, now, sessionID)
+	return err
 }
 
 // ArchiveSession marks a session archived.

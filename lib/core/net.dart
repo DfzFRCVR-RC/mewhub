@@ -119,10 +119,24 @@ class Net {
     }
     hc.findProxy = (_) => 'DIRECT';
     hc.connectionFactory = (uri, _, _) async {
-      final socket = await Socket.connect(endpoint.host, endpoint.port, timeout: timeout);
+      // For HTTPS proxies, verify the proxy's own TLS cert against the system trust
+      // store (not the target Work node's pinned SecurityContext/badCertificateCallback).
+      final Socket socket = endpoint.protocol == ProxyProtocol.https
+          ? await SecureSocket.connect(endpoint.host, endpoint.port, timeout: timeout)
+          : await Socket.connect(endpoint.host, endpoint.port, timeout: timeout);
       try {
         final reader = _SocketReader(socket);
-        await _socks5Connect(reader, socket, endpoint, uri.host, uri.port).timeout(timeout);
+        final targetPort = uri.hasPort ? uri.port : (uri.scheme == 'https' || uri.scheme == 'wss' ? 443 : 80);
+        switch (endpoint.protocol) {
+          case ProxyProtocol.https:
+            await _httpConnectTunnel(reader, socket, endpoint, uri.host, targetPort).timeout(timeout);
+          case ProxyProtocol.socks5:
+            await _socks5Connect(reader, socket, endpoint, uri.host, targetPort).timeout(timeout);
+          case ProxyProtocol.socks4:
+            await _socks4Connect(reader, socket, endpoint, uri.host, targetPort).timeout(timeout);
+          case ProxyProtocol.http:
+            break;
+        }
         if (uri.scheme == 'https' || uri.scheme == 'wss') {
           reader.pause();
           // SecureSocket.secure takes ownership of this socket while upgrading it to TLS.
@@ -133,7 +147,7 @@ class Net {
             context: securityContext,
             onBadCertificate: badCertificateCallback == null
                 ? null
-                : (cert) => badCertificateCallback(cert, uri.host, uri.port),
+                : (cert) => badCertificateCallback(cert, uri.host, targetPort),
           ).timeout(timeout);
           return ConnectionTask.fromSocket<Socket>(Future<Socket>.value(secure), socket.destroy);
         }
@@ -357,31 +371,116 @@ class Net {
   static Future<Duration> probeProxy(String proxyUrl, {Duration timeout = const Duration(seconds: 8)}) async {
     final endpoint = ProxyEndpoint.parse(proxyUrl);
     final sw = Stopwatch()..start();
-    final socket = await Socket.connect(endpoint.host, endpoint.port, timeout: timeout);
+    final Socket socket = endpoint.protocol == ProxyProtocol.https
+        ? await SecureSocket.connect(endpoint.host, endpoint.port, timeout: timeout)
+        : await Socket.connect(endpoint.host, endpoint.port, timeout: timeout);
+    final reader = _SocketReader(socket);
     try {
-      if (endpoint.protocol == ProxyProtocol.socks5) {
-        final reader = _SocketReader(socket);
-        await _socks5Connect(reader, socket, endpoint, 'example.com', 443).timeout(timeout);
-        await reader.dispose();
-      } else {
-        final auth = endpoint.hasCredentials
-            ? 'Proxy-Authorization: Basic ${base64Encode(utf8.encode('${endpoint.username}:${endpoint.password}'))}\r\n'
-            : '';
-        socket.write('CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n$auth\r\n');
-        await socket.flush();
-        final status = await socket
-            .cast<List<int>>()
-            .transform(utf8.decoder)
-            .transform(const LineSplitter())
-            .first
-            .timeout(timeout);
-        if (!RegExp(r'^HTTP/\d(?:\.\d)? 200(?: |$)').hasMatch(status)) {
-          throw SocketException('Proxy tunnel rejected: $status');
-        }
+      switch (endpoint.protocol) {
+        case ProxyProtocol.socks5:
+          await _socks5Connect(reader, socket, endpoint, 'example.com', 443).timeout(timeout);
+        case ProxyProtocol.socks4:
+          await _socks4Connect(reader, socket, endpoint, 'example.com', 443).timeout(timeout);
+        case ProxyProtocol.http:
+        case ProxyProtocol.https:
+          await _httpConnectTunnel(reader, socket, endpoint, 'example.com', 443).timeout(timeout);
       }
       return sw.elapsed;
     } finally {
+      await reader.dispose();
       socket.destroy();
+    }
+  }
+
+  static String _formatAuthority(String host, int port) {
+    final formatted = host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
+    return '$formatted:$port';
+  }
+
+  static Future<void> _httpConnectTunnel(
+    _SocketReader reader,
+    Socket socket,
+    ProxyEndpoint endpoint,
+    String targetHost,
+    int targetPort,
+  ) async {
+    final authority = _formatAuthority(targetHost, targetPort);
+    final auth = endpoint.hasCredentials
+        ? 'Proxy-Authorization: Basic ${base64Encode(utf8.encode('${endpoint.username}:${endpoint.password}'))}\r\n'
+        : '';
+    socket.write('CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n$auth\r\n');
+    await socket.flush();
+
+    // Read strictly up to the end of the header block so no post-200 tunnel bytes
+    // (such as a TLS ServerHello) are consumed before upgrading the socket.
+    final headerBytes = <int>[];
+    const maxHeaderBytes = 16384;
+    while (true) {
+      if (headerBytes.length >= maxHeaderBytes) {
+        throw const SocketException('Proxy CONNECT response headers exceeded limit');
+      }
+      final byte = await reader.readByte();
+      headerBytes.add(byte);
+      final len = headerBytes.length;
+      if (len >= 4 &&
+          headerBytes[len - 4] == 0x0d &&
+          headerBytes[len - 3] == 0x0a &&
+          headerBytes[len - 2] == 0x0d &&
+          headerBytes[len - 1] == 0x0a) {
+        break;
+      }
+      if (len >= 2 && headerBytes[len - 2] == 0x0a && headerBytes[len - 1] == 0x0a) {
+        break;
+      }
+    }
+    final responseText = latin1.decode(headerBytes);
+    final status = const LineSplitter().convert(responseText).firstOrNull ?? '';
+    if (!RegExp(r'^HTTP/\d(?:\.\d)? 200(?: |$)').hasMatch(status)) {
+      throw SocketException('Proxy tunnel rejected: $status');
+    }
+  }
+
+  static Future<void> _socks4Connect(
+    _SocketReader reader,
+    Socket socket,
+    ProxyEndpoint endpoint,
+    String targetHost,
+    int targetPort,
+  ) async {
+    if (targetPort < 1 || targetPort > 65535) {
+      throw const SocketException('Invalid SOCKS4/4a destination port');
+    }
+    final userId = utf8.encode(endpoint.username);
+    final address = InternetAddress.tryParse(targetHost);
+    if (address != null && address.type == InternetAddressType.IPv6) {
+      throw const SocketException('SOCKS4/4a does not support IPv6 destinations');
+    }
+    if (address != null && address.type == InternetAddressType.IPv4) {
+      socket.add([0x04, 0x01, targetPort >> 8, targetPort & 0xff, ...address.rawAddress, ...userId, 0x00]);
+    } else {
+      final hostBytes = utf8.encode(targetHost);
+      if (hostBytes.isEmpty || hostBytes.length > 255) {
+        throw const SocketException('Invalid SOCKS4a destination host');
+      }
+      socket.add([
+        0x04,
+        0x01,
+        targetPort >> 8,
+        targetPort & 0xff,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        ...userId,
+        0x00,
+        ...hostBytes,
+        0x00,
+      ]);
+    }
+    await socket.flush();
+    final reply = await reader.readBytes(8);
+    if (reply[0] != 0x00 || reply[1] != 0x5a) {
+      throw SocketException('SOCKS4/4a connection failed (0x${reply[1].toRadixString(16)})');
     }
   }
 
@@ -489,7 +588,7 @@ class _SocketReader {
   Future<int> readByte() async {
     while (_pending.isEmpty) {
       if (_error != null) throw _error!;
-      if (_closed) throw const SocketException('SOCKS5 proxy closed the connection');
+      if (_closed) throw const SocketException('Proxy closed the connection');
       final wake = _wake = Completer<void>();
       await wake.future;
     }

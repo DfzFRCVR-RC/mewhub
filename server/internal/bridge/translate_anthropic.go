@@ -238,6 +238,29 @@ func buildAnthropicRequest(
 	if len(anthropicTools) > 0 {
 		out["tools"] = anthropicTools
 	}
+	if tc, ok := req["tool_choice"]; ok && tc != nil {
+		switch v := tc.(type) {
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "auto":
+				if len(anthropicTools) > 0 {
+					out["tool_choice"] = map[string]any{"type": "auto"}
+				}
+			case "required":
+				if len(anthropicTools) > 0 {
+					out["tool_choice"] = map[string]any{"type": "any"}
+				}
+			case "none":
+				out["tool_choice"] = map[string]any{"type": "none"}
+			}
+		case map[string]any:
+			if t := strings.ToLower(strings.TrimSpace(asString(v["type"]))); t == "function" || t == "custom" {
+				if name := asString(v["name"]); name != "" && len(anthropicTools) > 0 {
+					out["tool_choice"] = map[string]any{"type": "tool", "name": name}
+				}
+			}
+		}
+	}
 	out["messages"] = messages
 
 	mergeCustomBodies(out, provider.CustomBodies)
@@ -724,15 +747,19 @@ func extractAnthropicUsage(u map[string]any, dst *UsageEvent) {
 }
 
 func effortToAnthropicBudget(effort string) int64 {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "low":
+	switch normalizeReasoningEffort(effort) {
+	case "none":
+		return 0
+	case "minimal":
 		return 1024
+	case "low":
+		return 2048
 	case "medium":
-		return 4096
+		return 6144
 	case "high":
 		return 16384
 	case "xhigh":
-		return 24576
+		return 28672
 	case "max":
 		return 32768
 	default:

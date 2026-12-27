@@ -635,6 +635,38 @@ class WorkTransportClient {
     return mapList(asMap(data)['workspaces'], WorkWorkspaceInfo.fromJson);
   }
 
+  Future<WorkWorkspaceInfo> createWorkspace({
+    String mode = 'existing',
+    String? name,
+    String? path,
+    String? repoUrl,
+    String? branch,
+    bool gitInit = false,
+    String? githubToken,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces',
+      body: {
+        'mode': mode,
+        if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+        if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+        if (repoUrl != null && repoUrl.trim().isNotEmpty) 'repo_url': repoUrl.trim(),
+        if (branch != null && branch.trim().isNotEmpty) 'branch': branch.trim(),
+        if (gitInit) 'git_init': true,
+        if (githubToken != null && githubToken.trim().isNotEmpty) 'github_token': githubToken.trim(),
+      },
+    );
+    final map = asMap(data);
+    final wsMap = map['workspace'] is Map ? asMap(map['workspace']) : map;
+    return WorkWorkspaceInfo.fromJson(wsMap);
+  }
+
+  Future<void> deleteWorkspace(String workspaceId) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    await _requestJson('DELETE', '/api/v1/workspaces/$wid');
+  }
+
   Future<List<WorkFileEntry>> listFiles(String workspaceId, {String path = '', int depth = 2}) async {
     final wid = Uri.encodeComponent(workspaceId);
     final data = await _requestJson(
@@ -686,14 +718,214 @@ class WorkTransportClient {
   }
 
   Future<List<WorkDiffFile>> gitDiff(String workspaceId, {String? path}) async {
+    final res = await gitDiffSummary(workspaceId, path: path);
+    return res.files;
+  }
+
+  Future<({List<WorkDiffFile> files, WorkDiffSummary summary})> gitDiffSummary(
+    String workspaceId, {
+    String? path,
+  }) async {
     final wid = Uri.encodeComponent(workspaceId);
     final data = await _requestJson(
       'GET',
       '/api/v1/workspaces/$wid/git/diff',
       query: {if (path != null && path.isNotEmpty) 'path': path},
     );
-    if (data is List) return mapList(data, WorkDiffFile.fromJson);
-    return mapList(asMap(data)['files'], WorkDiffFile.fromJson);
+    if (data is List) {
+      final files = mapList(data, WorkDiffFile.fromJson);
+      final additions = files.fold<int>(0, (sum, f) => sum + f.additions);
+      final deletions = files.fold<int>(0, (sum, f) => sum + f.deletions);
+      return (
+        files: files,
+        summary: WorkDiffSummary(filesChanged: files.length, additions: additions, deletions: deletions),
+      );
+    }
+    final map = asMap(data);
+    final files = mapList(map['files'], WorkDiffFile.fromJson);
+    final additions = asInt(
+      map['total_additions'] ?? map['additions'],
+      files.fold<int>(0, (sum, f) => sum + f.additions),
+    );
+    final deletions = asInt(
+      map['total_deletions'] ?? map['deletions'],
+      files.fold<int>(0, (sum, f) => sum + f.deletions),
+    );
+    final filesChanged = asInt(map['files_changed'] ?? map['filesChanged'], files.length);
+    return (
+      files: files,
+      summary: WorkDiffSummary(filesChanged: filesChanged, additions: additions, deletions: deletions),
+    );
+  }
+
+  Future<void> gitStage(String wid, {List<String> paths = const [], bool all = false}) async {
+    final encoded = Uri.encodeComponent(wid);
+    await _requestJson('POST', '/api/v1/workspaces/$encoded/git/stage', body: {'paths': paths, 'all': all});
+  }
+
+  Future<WorkGitCommitResult> gitCommit(String wid, {required String message}) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson('POST', '/api/v1/workspaces/$encoded/git/commit', body: {'message': message});
+    return WorkGitCommitResult.fromJson(asMap(data));
+  }
+
+  Future<Map<String, dynamic>> gitPush(String wid, {String? branch, bool setUpstream = true}) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$encoded/git/push',
+      body: {if (branch != null && branch.trim().isNotEmpty) 'branch': branch.trim(), 'set_upstream': setUpstream},
+    );
+    return asMap(data);
+  }
+
+  Future<Map<String, dynamic>> gitPull(String wid) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson('POST', '/api/v1/workspaces/$encoded/git/pull', body: const <String, dynamic>{});
+    return asMap(data);
+  }
+
+  Future<List<WorkGitBranch>> gitBranches(String wid) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson('GET', '/api/v1/workspaces/$encoded/git/branches');
+    if (data is List) return mapList(data, WorkGitBranch.fromJson);
+    return mapList(asMap(data)['branches'], WorkGitBranch.fromJson);
+  }
+
+  Future<Map<String, dynamic>> gitCheckout(String wid, {required String branch, bool create = false}) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$encoded/git/checkout',
+      body: {'branch': branch.trim(), 'create': create},
+    );
+    return asMap(data);
+  }
+
+  Future<WorkGitCommitResult> gitSync(String wid, {required String message, String? branch}) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$encoded/git/sync',
+      body: {'message': message, if (branch != null && branch.trim().isNotEmpty) 'branch': branch.trim()},
+    );
+    return WorkGitCommitResult.fromJson(asMap(data));
+  }
+
+  Future<WorkGitHubPrResult> createGitHubPr(
+    String wid, {
+    required String title,
+    String body = '',
+    String? base,
+    String? head,
+  }) async {
+    final encoded = Uri.encodeComponent(wid);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/workspaces/$encoded/github/pr',
+      body: {
+        'title': title.trim(),
+        'body': body,
+        if (base != null && base.trim().isNotEmpty) 'base': base.trim(),
+        if (head != null && head.trim().isNotEmpty) 'head': head.trim(),
+      },
+    );
+    final map = asMap(data);
+    return WorkGitHubPrResult.fromJson(map['pr'] is Map ? asMap(map['pr']) : map);
+  }
+
+  Future<List<WorkAgentInfo>> listAgents(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('GET', '/api/v1/sessions/$sid/agents');
+    final rawList = data is List ? data : asList(asMap(data)['agents']);
+    return rawList
+        .whereType<Map<dynamic, dynamic>>()
+        .map((raw) => WorkAgentInfo.fromJson(asMap(raw), sessionId: sessionId))
+        .toList();
+  }
+
+  Future<List<WorkAgentInfo>> listAllNodeAgents() async {
+    final data = await _requestJson('GET', '/api/v1/agents');
+    final rawList = data is List ? data : asList(asMap(data)['agents']);
+    return rawList.whereType<Map<dynamic, dynamic>>().map((raw) => WorkAgentInfo.fromJson(asMap(raw))).toList();
+  }
+
+  Future<WorkAgentInfo> spawnAgent(
+    String sessionId, {
+    required String name,
+    required String role,
+    required String prompt,
+    String? modelRef,
+    String? reasoningEffort,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/agents',
+      body: {
+        'name': name.trim(),
+        'role': role.trim(),
+        'prompt': prompt.trim(),
+        if (modelRef != null && modelRef.trim().isNotEmpty) 'model_ref': modelRef.trim(),
+        if (reasoningEffort != null && reasoningEffort.trim().isNotEmpty) 'reasoning_effort': reasoningEffort.trim(),
+      },
+    );
+    final map = asMap(data);
+    final agentMap = map['agent'] is Map ? asMap(map['agent']) : map;
+    return WorkAgentInfo.fromJson(agentMap, sessionId: sessionId);
+  }
+
+  Future<void> cancelAgent(String sessionId, String agentId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final aid = Uri.encodeComponent(agentId);
+    await _requestJson('POST', '/api/v1/sessions/$sid/agents/$aid/cancel', body: const <String, dynamic>{});
+  }
+
+  Future<List<WorkSkillInfo>> listSkills({String? workspaceId}) async {
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/skills',
+      query: {if (workspaceId != null && workspaceId.trim().isNotEmpty) 'workspace_id': workspaceId.trim()},
+    );
+    if (data is List) return mapList(data, WorkSkillInfo.fromJson);
+    return mapList(asMap(data)['skills'], WorkSkillInfo.fromJson);
+  }
+
+  Future<WorkSkillInfo> createSkill({
+    required String slug,
+    required String name,
+    String description = '',
+    required String content,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/skills',
+      body: {'slug': slug.trim(), 'name': name.trim(), 'description': description.trim(), 'content': content},
+    );
+    final map = asMap(data);
+    return WorkSkillInfo.fromJson(map['skill'] is Map ? asMap(map['skill']) : map);
+  }
+
+  Future<WorkSkillInfo> updateSkill(
+    String slug, {
+    String? name,
+    String? description,
+    String? content,
+    bool? enabled,
+  }) async {
+    final encoded = Uri.encodeComponent(slug);
+    final data = await _requestJson(
+      'PUT',
+      '/api/v1/skills/$encoded',
+      body: {'name': ?name, 'description': ?description, 'content': ?content, 'enabled': ?enabled},
+    );
+    final map = asMap(data);
+    return WorkSkillInfo.fromJson(map['skill'] is Map ? asMap(map['skill']) : map);
+  }
+
+  Future<void> deleteSkill(String slug) async {
+    final encoded = Uri.encodeComponent(slug);
+    await _requestJson('DELETE', '/api/v1/skills/$encoded');
   }
 
   Future<void> rollbackCheckpoint(String workspaceId, String checkpointId) async {
@@ -826,6 +1058,9 @@ class WorkTransportClient {
     String? title,
     String? modelRef,
     WorkApprovalPolicy? approvalPolicy,
+    WorkReasoningEffort? reasoningEffort,
+    WorkExecutionTier? executionTier,
+    bool? pinned,
     String? engineId,
   }) async {
     final data = await _requestJson(
@@ -836,6 +1071,9 @@ class WorkTransportClient {
         if (title != null && title.isNotEmpty) 'title': title,
         if (modelRef != null && modelRef.isNotEmpty) 'model_ref': modelRef,
         if (approvalPolicy != null) 'approval_policy': approvalPolicy.wire,
+        if (reasoningEffort != null) 'reasoning_effort': reasoningEffort.wire,
+        if (executionTier != null) 'execution_tier': executionTier.wire,
+        'pinned': ?pinned,
         if (engineId != null && engineId.isNotEmpty) 'engine_id': engineId,
       },
     );
@@ -846,6 +1084,30 @@ class WorkTransportClient {
       if (map['workspace_path'] == null && map['workspace_id'] == null && map['workspacePath'] == null)
         'workspace_path': workspaceId,
     });
+  }
+
+  Future<WorkSession> forkRemoteSession(String sessionId, {String? title, bool createGitWorktree = false}) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/fork',
+      body: {
+        if (title != null && title.trim().isNotEmpty) 'title': title.trim(),
+        'create_git_worktree': createGitWorktree,
+      },
+    );
+    final map = asMap(data);
+    final sessMap = map['session'] is Map ? asMap(map['session']) : map;
+    return WorkSession.fromJson({
+      ...sessMap,
+      if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': _node.id,
+    });
+  }
+
+  Future<Map<String, dynamic>> topUpSessionBudget(String sessionId, double deltaUsd) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('POST', '/api/v1/sessions/$sid/budget/topup', body: {'delta_usd': deltaUsd});
+    return asMap(data);
   }
 
   Future<({List<WorkEvent> events, int headSeq, bool hasMore})> fetchSessionEvents(
@@ -879,12 +1141,18 @@ class WorkTransportClient {
     String? title,
     String? modelRef,
     WorkApprovalPolicy? approvalPolicy,
+    WorkReasoningEffort? reasoningEffort,
+    WorkExecutionTier? executionTier,
+    bool? pinned,
   }) async {
     final sid = Uri.encodeComponent(sessionId);
     final body = <String, dynamic>{
       'title': ?title,
       'model_ref': ?modelRef,
       if (approvalPolicy != null) 'approval_policy': approvalPolicy.wire,
+      if (reasoningEffort != null) 'reasoning_effort': reasoningEffort.wire,
+      if (executionTier != null) 'execution_tier': executionTier.wire,
+      'pinned': ?pinned,
     };
     if (body.isEmpty) return null;
     try {

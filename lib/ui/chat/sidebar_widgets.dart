@@ -15,6 +15,7 @@ import '../../state/app_state.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import '../work/work_node_detail_page.dart';
 import '../work/workspace_shell.dart';
@@ -1084,30 +1085,16 @@ class SidebarChatToolbar extends StatelessWidget {
               ),
             ),
           ),
-          PopupMenuButton<bool>(
+          MewPopupMenuButton<bool>(
             key: const ValueKey('sidebar-sort'),
             tooltip: t('聊天记录排序', 'Sort conversations'),
+            title: t('聊天记录排序', 'Sort conversations'),
+            selectedValue: sortByCreation,
             onSelected: onSortChanged,
             icon: const Icon(Icons.sort_rounded, size: 21),
-            itemBuilder: (context) => [
-              PopupMenuItem(
-                value: false,
-                child: Row(
-                  children: [
-                    Expanded(child: Text(t('按更新时间', 'By update time'))),
-                    if (!sortByCreation) const Icon(Icons.check_rounded, size: 18),
-                  ],
-                ),
-              ),
-              PopupMenuItem(
-                value: true,
-                child: Row(
-                  children: [
-                    Expanded(child: Text(t('按创建时间', 'By creation time'))),
-                    if (sortByCreation) const Icon(Icons.check_rounded, size: 18),
-                  ],
-                ),
-              ),
+            options: [
+              MewDropdownOption(value: false, label: t('按更新时间', 'By update time'), icon: Icons.update_rounded),
+              MewDropdownOption(value: true, label: t('按创建时间', 'By creation time'), icon: Icons.schedule_rounded),
             ],
           ),
         ],

@@ -23,6 +23,7 @@ import '../../state/settings_store.dart';
 import '../../work/work_models.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import '../widgets/provider_logo.dart';
 import '../work/work_install_guide_card.dart';
@@ -601,15 +602,15 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                 ListTile(
                   leading: const IconBadge(Icons.swap_horiz_rounded),
                   title: Text(t('接口类型', 'API type')),
-                  trailing: DropdownButton<String>(
+                  trailing: MewDropdownButton<String>(
                     value: _p.kind == ProviderKind.openai ? (_p.useResponsesApi ? 'responses' : 'chat') : _p.kind.name,
-                    underline: const SizedBox.shrink(),
-                    borderRadius: MewRadius.rMd,
-                    items: const [
-                      DropdownMenuItem(value: 'chat', child: Text('OpenAI Chat')),
-                      DropdownMenuItem(value: 'responses', child: Text('OpenAI Responses')),
-                      DropdownMenuItem(value: 'anthropic', child: Text('Anthropic')),
-                      DropdownMenuItem(value: 'google', child: Text('Gemini')),
+                    compact: true,
+                    title: t('接口类型', 'API type'),
+                    options: const [
+                      MewDropdownOption(value: 'chat', label: 'OpenAI Chat', icon: Icons.chat_bubble_outline_rounded),
+                      MewDropdownOption(value: 'responses', label: 'OpenAI Responses', icon: Icons.bolt_rounded),
+                      MewDropdownOption(value: 'anthropic', label: 'Anthropic', icon: Icons.auto_awesome_rounded),
+                      MewDropdownOption(value: 'google', label: 'Gemini', icon: Icons.hub_outlined),
                     ],
                     onChanged: _changeProtocol,
                   ),

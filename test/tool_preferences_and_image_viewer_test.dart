@@ -6,6 +6,7 @@ import 'package:mewhub/data/settings.dart';
 import 'package:mewhub/state/settings_store.dart';
 import 'package:mewhub/ui/pages/tools_pages.dart';
 import 'package:mewhub/ui/widgets/image_viewer.dart';
+import 'package:mewhub/ui/widgets/mew_dropdown.dart';
 import 'package:provider/provider.dart';
 
 void main() {
@@ -30,7 +31,7 @@ void main() {
     await tester.pumpWidget(app(const TranslatorPage()));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.tap(find.byType(MewDropdownField<String>));
     await tester.pumpAndSettle();
     await tester.tap(find.text('日本語').last);
     await tester.pumpAndSettle();
@@ -39,10 +40,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pumpWidget(app(const TranslatorPage()));
     await tester.pumpAndSettle();
-    expect(
-      tester.widget<DropdownButtonFormField<String>>(find.byType(DropdownButtonFormField<String>)).initialValue,
-      'Japanese',
-    );
+    expect(tester.widget<MewDropdownField<String>>(find.byType(MewDropdownField<String>)).value, 'Japanese');
   });
 
   testWidgets('image model and aspect ratio survive reopening the page', (tester) async {
@@ -68,7 +66,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(store.value.lastImageGenModelId, imageModel.id);
 
-    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.tap(find.byType(MewDropdownButton<String>));
     await tester.pumpAndSettle();
     await tester.tap(find.text('3:2').last);
     await tester.pumpAndSettle();
@@ -78,7 +76,7 @@ void main() {
     await tester.pumpWidget(app(const ImageGenPage()));
     await tester.pumpAndSettle();
     expect(find.text('Test Image Model'), findsOneWidget);
-    expect(tester.widget<DropdownButton<String>>(find.byType(DropdownButton<String>)).value, '1536x1024');
+    expect(tester.widget<MewDropdownButton<String>>(find.byType(MewDropdownButton<String>)).value, '1536x1024');
   });
 
   testWidgets('expanded chat image fits and centers in the viewer viewport', (tester) async {

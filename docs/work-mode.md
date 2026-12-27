@@ -6,10 +6,10 @@
 
 ## 中文指南
 
-**MewHub 远端工作模式（Work Mode）** 允许你在手机（Android / iOS）上随时指挥部署在自己服务器（VPS、家用 NAS、Linux 主机、macOS 或 Docker 容器）上的 AI 编程代理（内置 **OpenAI Codex CLI**），实现代码检索、多文件重构、终端执行、四级安全审批、Diff 审阅、Shadow Git 一键回滚、端口反代预览以及零密钥泄漏的四路协议桥接。
+**MewHub 远端工作模式（Work Mode）** 允许你在手机（Android / iOS）上随时指挥部署在自己服务器（VPS、家用 NAS、Linux 主机、macOS 或 Docker 容器）上的 AI 编程代理（内置 **OpenAI Codex CLI**），实现代码检索、多文件重构、终端执行、L0–L3 风险审批与 `full_bypass` 完全放行、`Ultra` 多智能体协作、Agents/Skills 管理、Git/GitHub PR 闭环、Diff 审阅、Shadow Git 一键回滚、端口反代预览以及零密钥泄漏的多入站协议桥接。
 
 - **你的代码与算力留在你自己的服务器**；
-- **你的 API Key 通过端到端加密（X25519 + HKDF-SHA256 + AES-256-GCM + Ed25519）同步到远端零泄漏金库**，沙箱内的 Agent 与工具子进程只能持有短期会话伪令牌（`mht_v1.*`），永远接触不到真实上游 Key；
+- **你的 API Key 与 GitHub Token 通过端到端加密（X25519 + HKDF-SHA256 + AES-256-GCM + Ed25519）同步到远端零泄漏金库**，沙箱内的 Agent 与工具子进程只能持有短期会话伪令牌（`mht_v1.*`），永远接触不到真实上游 Key；
 - **安装与实时热更新使用同一份 GitHub Release 统一拓展包（`MewHub-WorkPack`）**，支持 A/B 原子切换与两阶段试用期自动回滚。
 
 ---
@@ -27,24 +27,34 @@
 
 ---
 
-### 2. 一键部署服务端（5 分钟上手）
+### 2. 部署服务端
 
-在你的服务器终端（SSH）中执行以下命令：
+#### 2.1 SSH 一键自动部署（v2.1.0 推荐）
 
-#### 2.1 标准安装（海外服务器 / 直连 GitHub）
+1. 打开 MewHub App，进入 **「设置 → 云电脑与远端开发 → 云电脑节点」**（或工作模式安装引导卡），点击 **「连接服务器并一键自动部署」**；
+2. 填写服务器 IP / 域名、SSH 端口（默认 `22`）、用户名（默认 `root`）及认证方式（**密码** 或 **SSH 私钥 PEM**，支持从文件导入与密码短语）；
+3. 按需配置监听端口（默认 `8443`）、域名、GitHub 镜像前缀、Docker 隔离与常用开发工具链；
+4. 点击启动后，内置 `WorkSshDeployer`（`dartssh2`）将自动按序执行：连接服务器 → 环境探测 → 安装依赖 → 下载 `MewHub-WorkPack`（直连失败自动回退镜像）→ 配置并启动服务 → 提取配对信息，全程展示进度条、多阶段清单与实时终端日志，支持随时取消；
+5. 检测到服务器输出的配对链接后，App 会**自动配对并连接**，无需手动复制命令或扫码。
+
+在节点详情页还可使用 **「SSH 远程维护」** 一键运行 `mewhubctl status`、`mewhubctl doctor`、`journalctl -u mewhubd -n 60 --no-pager` 与重启服务。
+
+#### 2.2 手动 CLI 安装（备选）
+
+标准安装（海外服务器 / 直连 GitHub）：
 
 ```bash
 curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
 ```
 
-#### 2.2 国内网络镜像加速安装
+国内网络镜像加速安装：
 
 ```bash
 curl -fsSL https://ghproxy.net/https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh \
   | bash -s -- --port 8443 --mirror https://ghproxy.net/
 ```
 
-#### 2.3 常用可选参数
+常用可选参数：
 
 | 参数 | 说明 |
 |---|---|
@@ -57,63 +67,135 @@ curl -fsSL https://ghproxy.net/https://github.com/mizaawa/mewhub/releases/latest
 | `--home <路径>` | 自定义 `$MEWHUB_HOME`（Linux root 默认 `/opt/mewhub`，非 root / macOS 默认 `~/.local/share/mewhub`） |
 | `--non-interactive` | 非交互静默模式，适合自动化脚本与 CI |
 
-安装完成后，`mewhubctl` 会自动启动 `mewhub-watchdog` 与 `mewhubd` 系统服务，并在终端打印**连接卡片与配对二维码**（含服务器地址、一次性/高熵验证密钥 `mew_live_*` 以及 TLS 证书 SPKI 短指纹 `XXXX-XXXX-XXXX-XXXX`）。
+安装完成后，`mewhubctl` 会自动启动 `mewhub-watchdog` 与 `mewhubd` 系统服务，并在终端打印**连接卡片与配对二维码**（含服务器地址、验证密钥 `mew_live_*` 以及 TLS 证书 SPKI 短指纹 `XXXX-XXXX-XXXX-XXXX`）。
 
 ---
 
-### 3. 在 MewHub App 中连接与同步配置
+### 3. 单活动云电脑节点、项目与 `_none` 临时模式
 
-1. 打开 MewHub App，点击顶栏右侧的 **`>_`（工作模式）** 图标，或前往 **「设置 → 远端工作模式」**；
-2. 点击 **「添加服务器节点」**：
-   - **扫码配对（推荐）**：直接扫描服务器终端输出的二维码，自动填充地址、验证密钥与 SPKI 指纹；
-   - **手动填写**：输入服务器地址（如 `https://your-ip:8443` 或 `https://work.example.com:8443`）与验证密钥 `mew_live_*`，首次连接自签证书节点时核对屏幕显示的 **SPKI 指纹短码**（TOFU 固定）；
-3. **选择性 E2EE 同步配置**：
-   - 在节点详情页勾选需要授权给该节点的本地 **供应商（Provider）**、**MCP 服务器**、**搜索服务** 与 **快捷指令/技能**；
-   - 手机本地敏感 Header（`Authorization`、`x-api-key`、`Token` 等）会自动归入加密 Secret Plane，本机回环代理（`127.0.0.1` / `localhost`）不会被错误上传；
-   - 同步后的模型无论属于 **OpenAI Responses**、**OpenAI Chat Completions**、**Anthropic Messages** 还是 **Google Gemini / Vertex**，均由服务端内置的四路协议桥接代理透明翻译为 Codex CLI 所需的 Responses 协议。
+- **严格单活动节点模型**：App 仅保持并同步当前选中的一台活动云电脑（`activeNodeId`）。切换节点时会自动断开其他连接，并拉取目标节点的项目、Skills 与完整会话历史（无 20 条上限，服务端与本地 SQLite 均按 `pinned DESC, updated_at DESC` 排序）。
+- **快捷节点切换**：
+  - 聊天顶栏 `>_` 区域保留进入工作模式按钮，并新增快捷节点切换箭头（长按同样可唤出悬浮切换器）；
+  - 工作模式下，主侧边栏隐藏「今日 Token」统计卡，替换为 `SidebarQuickNodeSwitcher`；
+  - 工作侧边栏仅展示当前活动节点的项目与历史会话，支持搜索、筛选与下拉刷新。
+- **工作区项目与 `_none` 无项目模式**：
+  - `POST /api/v1/workspaces` 支持三种模式：`clone`（从 GitHub 仓库拉取，可选分支）、`create`（新建目录并可选 `git_init`）与 `existing`（绑定服务器已有路径）；`DELETE /api/v1/workspaces/{wid}` 移除项目登记。
+  - **`_none` 临时工作区**：保留虚拟工作区 ID（映射服务端 `$DATA_DIR/scratch`），无需绑定 Git 仓库即可随时发起临时任务；`_none` 不可删除。
+- **GitHub 凭据与 E2EE 同步**：在 **「设置 → 云电脑与远端开发 → GitHub 集成」**（`/work/github`）配置 PAT 后，密钥仅写入本地 `mewhub.work.secrets.v1`，启用同步时经 E2EE Secret Plane（`github_auth:default`）推送至节点金库。执行克隆、拉取、推送与创建 PR 时，服务端使用临时 `0700` `GIT_ASKPASS` 脚本注入令牌并在完成后立即销毁。
 
 ---
 
-### 4. 安全架构与四级审批机制
+### 4. 安全架构、审批策略与 `full_bypass` 警告
 
 #### 4.1 零泄漏金库（Zero-Leak Vault）与预算熔断
 
-- **两种金库模式**：
-  - `machine_sealed`（默认）：本机生成 `0600` 权限随机 32 字节 VMK，使用 AES-256-GCM 加密持久化 `secrets.vault.enc`；
-  - `ram_only`：所有 API Key 仅存内存、零磁盘落盘，进程重启后由手机重新推送。
-- **短期会话伪令牌**：每次工作会话仅签发短期 `mht_v1.<sid>.<hex>` 伪令牌；真实 API Key 仅在沙箱外的回环桥接层注入上游请求；
-- **滑动尾缓冲脱敏（Secret Scrubber）**：所有上游流式 SSE 与报错响应在返回给沙箱前均经过跨包滑动尾缓冲脱敏（覆盖原文、Base64、URL 编码、JSON `\/` 转义），防止错误日志泄漏真实密钥；
-- **预算熔断**：可为每个节点设置单轮 Token 上限、单轮 USD 上限与每日 USD 上限，超额返回 HTTP `402 (mewhub_budget_exceeded)`，可在手机端一键追加单轮额度后继续。
+- **两种金库模式**：`machine_sealed`（默认，本地 `0600` 32 字节 VMK 加密 `secrets.vault.enc`）与 `ram_only`（纯内存零落盘）。
+- **短期会话伪令牌与脱敏**：沙箱会话仅获得 `mht_v1.<sid>.<hex>` 伪令牌；真实 API Key 与 GitHub Token 均被纳入滑动尾缓冲脱敏器（覆盖原文、Base64、URL 编码、JSON `\/` 转义）。
+- **预算熔断**：超额返回 HTTP `402 (mewhub_budget_exceeded)`，可通过 `POST /api/v1/sessions/{sid}/budget/topup` 一键追加单轮额度。
 
-#### 4.2 L0–L3 四级风险审批
+#### 4.2 L0–L3 风险审批与 `full_bypass` 模式
 
-| 级别 | 触发场景示例 | 审批策略 |
+| 级别 | 触发场景示例 | `plan` / `ask` / `sandbox_auto` 行为 |
 |---|---|---|
 | **L0** | 工作区内只读探查（`ls`、`rg`、`cat`、`git status`、`git diff`） | 自动静默执行并聚合进「探查卡」 |
-| **L1** | 沙箱内代码编辑、单测运行 | `ask` 模式下点击浮卡确认；`sandbox_auto` 模式自动放行 |
-| **L2** | 安装依赖、外网请求（`npm`/`pip`/`go get`/`curl`/`git push`） | **强制人工确认**，支持「本会话放行」 |
-| **L3** | 越界删除、提权、强推、访问敏感路径（`rm -rf`、`sudo`、`~/.ssh`、`git push --force`） | **红色警示抽屉 + 滑动确认**，严禁自动放行 |
+| **L1** | 沙箱内代码编辑、单测运行 | `ask` 点击浮卡确认；`sandbox_auto` 自动放行 |
+| **L2** | 安装依赖、外网请求（`npm`/`pip`/`go get`/`curl`/`git push`） | 强制人工确认（支持本会话放行） |
+| **L3** | 越界删除、提权、强推、访问敏感路径（`rm -rf`、`sudo`、`~/.ssh`、`git push --force`） | 红色警示抽屉 + 滑动确认，严禁自动放行 |
+
+Codex 策略映射：
+
+- `plan`：`approval_policy = "on-request"`、`sandbox_mode = "read-only"`
+- `ask` / `sandbox_auto`：`approval_policy = "on-request"`、`sandbox_mode = "workspace-write"`
+- **`full_bypass`**（兼容 `never`、`full_access`、`yolo`、`danger_full_access`）：`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，保持网络开启，**自动放行 L0–L3 全部操作**。
+
+> **安全警告（`full_bypass`）**：开启 `full_bypass` 后，Codex CLI 可在**无任何人工审批、无文件系统隔离且可访问网络**的情况下直接执行高危命令（包括删除文件、提权或修改系统配置）。App 在切换至 `full_bypass` 时会强制弹出二次确认提示；**仅建议在一次性容器、隔离测试机或完全受控环境中使用**。
 
 #### 4.3 节点隔离等级（Security Tier）
 
 - **`Tier-S`（强隔离）**：Docker 独立容器或双 OS UID + 沙箱活体探针通过；
 - **`Tier-B`（内核挂载隔离）**：单用户 `bwrap` MountNS 探针通过；
-- **`Tier-C`（降级提示）**：宿主机不支持 userns / 容器隔离（如部分 OpenVZ VPS），App 明确警示并强制禁用 `sandbox_auto` 与磁盘落盘金库。
+- **`Tier-C`（降级提示）**：宿主机不支持 userns / 容器隔离，App 明确警示并强制禁用 `sandbox_auto` 与磁盘落盘金库。
 
 ---
 
-### 5. 统一拓展包实时更新与自动回滚
+### 5. `Ultra` 多智能体模式与思考强度（Reasoning Effort）
+
+#### 5.1 `Ultra` 多智能体协作档位
+
+- `standard`（默认）：单主智能体（`agent_main`）执行。
+- `ultra`：在 Codex 配置中写入 `[features] multi_agent = true`，并由服务端 `ultra_orchestrator` 依次/并行编排 `coordinator`、`researcher`（工作区扫描）、`planner`（方案拆解）、`coder`（上下文构建与修改）与 `verifier`（变更校验），实时广播 `agent.spawned` / `agent.updated` / `agent.output` / `agent.completed` / `agent.failed` 事件并更新会话 `active_agent_count`。
+- 支持在 App 的 Agents 检视抽屉中随时查看、派发自定义协作子智能体或取消运行中智能体。
+
+#### 5.2 Reasoning Effort 跨协议映射
+
+客户端提供 6 档快捷选项（`none` 关闭 / `minimal` 极低 / `low` 低 / `medium` 中 / `high` 高 / `xhigh` 超高，兼容解析 `max`）；服务端引擎与协议桥接层完整支持以下 7 档映射：
+
+| 档位 | Codex (`config.toml`) | OpenAI Responses | OpenAI Chat | Anthropic Messages (`thinking.budget_tokens`) | Google Gemini |
+|---|---|---|---|---|---|
+| `none` | 省略 `model_reasoning_effort` | 剥离推理参数 | 剥离 `reasoning_effort` | `0`（关闭） | 省略思考配置 |
+| `minimal` | `minimal` | `summary: "auto"` | `reasoning_effort: "minimal"` | `1024` | `gemini-3`: `MINIMAL`；其他: `thinkingBudget` |
+| `low` | `low` | `summary: "auto"` | `reasoning_effort: "low"` | `2048` | `gemini-3`: `LOW`；其他: `thinkingBudget` |
+| `medium` | `medium` | `summary: "auto"` | `reasoning_effort: "medium"` | `6144` | `gemini-3`: `MEDIUM`；其他: `thinkingBudget` |
+| `high` | `high` | `summary: "auto"` | `reasoning_effort: "high"` | `16384` | `gemini-3`: `HIGH`；其他: `thinkingBudget` |
+| `xhigh` | `xhigh` | `summary: "auto"` | `reasoning_effort: "xhigh"` | `28672` | `gemini-3`: `HIGH`；其他: `thinkingBudget` |
+| `max` | `max` | `summary: "auto"` | `reasoning_effort: "max"` | `32768` | `gemini-3`: `HIGH`；其他: `thinkingBudget` |
+
+> Anthropic 启用思考时若 `max_tokens <= budget_tokens`，桥接层会自动抬升为 `budget_tokens + 4096` 并移除 `temperature`。
+
+---
+
+### 6. v2.1.0 服务端 API 与协议桥接端点
+
+#### 6.1 Agents、Skills、会话增强、Git 与 GitHub 端点
+
+| 分类 | 方法与路径 / RPC | 说明 |
+|---|---|---|
+| **Agents REST** | `GET /api/v1/agents` | 列出节点下所有智能体 |
+| **Agents REST** | `GET /api/v1/sessions/{sid}/agents` / `GET .../{aid}` | 列出会话智能体 / 查看单个详情 |
+| **Agents REST** | `POST /api/v1/sessions/{sid}/agents` | 派发协作子智能体 |
+| **Agents REST** | `POST /api/v1/sessions/{sid}/agents/{aid}/cancel` | 取消指定智能体 |
+| **Agents RPC** | `agent.list`、`agent.spawn`、`agent.cancel` | 通过 `POST /api/v1/rpc` 调用 |
+| **Skills REST** | `GET /api/v1/skills`（可选 `?workspace_id=...`） | 扫描 `custom`/`vault`、工作区（`.agents/skills`、`.codex/skills`、`skills`）与 `~/.codex/skills` 的 `SKILL.md` |
+| **Skills REST** | `POST /api/v1/skills` | 新建自定义 Skill（slug 校验 `^[a-zA-Z0-9_-]+$`） |
+| **Skills REST** | `PUT /api/v1/skills/{slug}` / `DELETE /api/v1/skills/{slug}` | 更新内容或启停状态（`.disabled.json`）/ 删除自定义 Skill |
+| **会话增强** | `PATCH /api/v1/sessions/{sid}` / `session.update` | 同步标题、审批策略、`reasoning_effort`、`execution_tier`、`pinned` |
+| **会话增强** | `POST /api/v1/sessions/{sid}/fork` / `session.fork` | 分叉会话 |
+| **会话增强** | `POST /api/v1/sessions/{sid}/budget/topup` | 追加单轮预算额度 |
+| **工作区** | `POST /api/v1/workspaces` / `DELETE /api/v1/workspaces/{wid}` | 创建（`clone` / `create` / `existing`）或移除工作区 |
+| **Git** | `GET /api/v1/workspaces/{wid}/git/status` / `git/log` | 仓库状态与提交日志 |
+| **Git** | `GET /api/v1/workspaces/{wid}/git/diff` | 含未跟踪非忽略文件（≤200 KB/文件）及 `files_changed`、`total_additions`、`total_deletions` |
+| **Git** | `POST .../git/stage`、`commit`、`push`、`pull`、`checkout`、`sync` | 暂存、提交、推送、拉取、切换/新建分支、一键提交并推送 |
+| **Git** | `GET /api/v1/workspaces/{wid}/git/branches` | 列出本地与远程分支 |
+| **GitHub PR** | `POST /api/v1/workspaces/{wid}/github/pr` | 使用金库 GitHub Token 创建 Pull Request（走配置的 `UpstreamProxy`） |
+
+#### 6.2 多入站协议桥接与代理协议
+
+所有桥接路由均支持 `Authorization: Bearer <token>`、`x-api-key` 或 `x-goog-api-key`，共享 `AllowedProviders` 校验、预算熔断与响应脱敏：
+
+- `GET /p/{provider_id}/v1/models`（OpenAI 模型列表格式）
+- `POST /p/{provider_id}/v1/responses`
+- `POST /p/{provider_id}/v1/responses/compact`
+- `POST /p/{provider_id}/v1/chat/completions`
+- `POST /p/{provider_id}/v1/messages`（Anthropic Messages）
+- `POST /p/{provider_id}/v1beta/models/{model_action}`（Google Gemini `:generateContent` / `:streamGenerateContent`）
+
+**代理协议支持**：
+- **服务端桥接与 Git 出站（`SetDefaultUpstreamProxy`）**：`http://`、`https://`、`socks5://`、`socks5h://`（含 `user:pass` 认证）；
+- **Flutter 客户端（`ProxyConfig` / `Net`）**：`http://`、`https://`（TLS-to-proxy `CONNECT`，保留目标节点 SPKI 固定校验）、`socks5://`、`socks5h://`、`socks4://`、`socks4a://`（含 IPv6 `[host]:port` 与 `user:pass@`）。
+
+---
+
+### 7. 统一拓展包实时更新与自动回滚
 
 MewHub 服务端（`mewhubd`、`mewhubctl`、`mewhub-watchdog`）与固定版本 `codex` CLI 打包为统一的 **`MewHub-WorkPack`** 发布在 GitHub Releases：
 
-- **一键在线热更新**：当 App 检测到新版本拓展包时，在节点页点击「升级」，服务端按 `下载 → SHA-256 / Ed25519 验签 → 解压 → 排空活跃会话 → 原子切换 current/previous 软链` 完成无损升级；
-- **手机离线中转升级**：若服务器无法直连 GitHub，可由手机下载拓展包后通过分片上传接口直接中转推送至服务器并自动验签安装；
-- **两阶段试用期（`TENTATIVE`）自动回滚**：新版本启动后先进入试用期；若 `mewhub-watchdog` 检测到试用期内连续崩溃 2 次，会自动将 `current` 切回 `previous` 槽位并将故障版本写入 `bad-versions.json` 黑名单，确保无人值守服务器永不失联；
-- **随时手动回滚**：在 App 点击「回滚上一版本」，或在服务器执行 `mewhubctl rollback`。
+- **一键在线热更新**：服务端按 `下载 → SHA-256 / Ed25519 验签 → 解压 → 排空活跃会话 → 原子切换 current/previous 软链` 完成无损升级；
+- **手机离线中转升级**：服务器无法直连 GitHub 时，可由手机通过分片上传接口中转推送并自动验签安装；
+- **两阶段试用期（`TENTATIVE`）自动回滚**：试用期内连续崩溃 2 次自动切回 `previous` 并拉黑故障版本（`bad-versions.json`）。
 
 ---
 
-### 6. 常用运维命令（`mewhubctl`）
+### 8. 常用运维命令（`mewhubctl`）
 
 ```bash
 mewhubctl status                 # 查看服务状态、当前 WorkPack 与 Codex 版本、隔离等级
@@ -129,54 +211,81 @@ mewhubctl rollback               # 立即回滚到上一可用 WorkPack 版本
 
 ---
 
-### 7. 常见问题排查
+### 9. 常见问题排查
 
-- **Ubuntu 24.04 提示 `bwrap: setting up uid map: Permission denied`**：执行 `mewhubctl doctor` 检查 `/etc/apparmor.d/mewhub-bwrap` 是否已加载，或重新以 `sudo` 运行一次安装脚本自动配置 AppArmor 规则；
-- **手机连接超时**：确认云服务商安全组 / 防火墙（`ufw` / `firewalld`）已放行对应端口（默认 `8443/tcp`）；若服务器无公网 IP，建议搭配 Tailscale 或 Cloudflare Tunnel 使用；
-- **国内服务器拉取 GitHub 慢**：安装时加 `--mirror https://ghproxy.net/`，或在 App 的节点更新页使用「手机中转推送拓展包」。
+- **Ubuntu 24.04 提示 `bwrap: setting up uid map: Permission denied`**：执行 `mewhubctl doctor` 检查 `/etc/apparmor.d/mewhub-bwrap` 是否已加载，或以 `sudo` 重跑安装脚本自动配置 AppArmor 规则；
+- **手机连接超时**：确认云服务商安全组 / 防火墙（`ufw` / `firewalld`）已放行对应端口（默认 `8443/tcp`）；无公网 IP 建议搭配 Tailscale 或 Cloudflare Tunnel；
+- **国内服务器拉取 GitHub 慢**：SSH 自动部署时选择镜像前缀（直连失败也会自动回退），或手动安装加 `--mirror https://ghproxy.net/`，亦可使用手机中转推送拓展包。
 
 ---
 
 ## English Guide
 
-**MewHub Remote Work Mode** lets you drive an AI coding agent (**OpenAI Codex CLI** bundled inside `MewHub-WorkPack`) running on your own Linux/macOS server, VPS, NAS, or Docker host right from MewHub on Android and iOS—complete with structured tool timelines, L0–L3 risk approvals, diff inspection, Shadow Git checkpoints, loopback web previews, and a zero-leak multi-protocol vault proxy.
+**MewHub Remote Work Mode** lets you drive an AI coding agent (**OpenAI Codex CLI** bundled inside `MewHub-WorkPack`) on your own Linux/macOS server, VPS, NAS, or Docker host right from MewHub on Android and iOS—with one-click SSH deployment, a strict single-active-node model, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Agents/Skills managers, Git/GitHub PR workflows, diff stats, Shadow Git checkpoints, loopback previews, and a zero-leak multi-inbound vault proxy.
 
-### 1. One-Click Server Installation
+### 1. Server Deployment
 
-Run on your server via SSH:
+#### 1.1 One-Click SSH Auto-Deploy (Recommended in v2.1.0)
+
+1. Open **Settings → Cloud Computers & Remote Dev → Cloud Computer Nodes** (or the Work Mode install guide card) and tap **Connect & Auto-Deploy via SSH**.
+2. Enter host, SSH port (`22`), username (`root`), and auth (**password** or **PEM private key** with optional file import and passphrase).
+3. Configure daemon port (`8443`), optional domain, GitHub mirror prefix, Docker isolation, and dev toolchain.
+4. `WorkSshDeployer` (`dartssh2`) connects, probes the host, installs dependencies, downloads `MewHub-WorkPack` (falling back to the mirror if direct download fails), configures the service, streams live terminal logs with progress checklist and cancel support, extracts the pairing URI, and **auto-pairs** without manual copy/paste or QR scanning.
+5. Use **SSH Remote Maintenance** from Node Details to run `mewhubctl status`, `mewhubctl doctor`, `journalctl -u mewhubd -n 60 --no-pager`, or restart `mewhubd`.
+
+#### 1.2 Manual CLI Install (Fallback)
 
 ```bash
 curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
 ```
 
-Optional flags:
+Optional flags: `--port <PORT>`, `--domain <DOMAIN>`, `--mirror <PREFIX>`, `--with-docker`, `--with-dev-tools`, `--bundle <FILE>`, `--home <DIR>`, and `--non-interactive`. The installer installs missing OS prerequisites (including the Ubuntu 24.04 AppArmor `bwrap` profile), verifies SHA-256 (and Ed25519 `.sig` when pinned), configures `systemd`/`launchd`, and prints a pairing QR code + connection card.
 
-- `--port <PORT>`: HTTPS/WSS port (default `8443`)
-- `--domain <DOMAIN>`: Bind a domain for TLS (omit to auto-generate a self-signed ECDSA P-256 certificate with public IPv4/IPv6 SANs and SPKI pin)
-- `--mirror <PREFIX>`: Optional GitHub download mirror prefix
-- `--with-docker`: Install/enable Docker container isolation (`Tier-S`)
-- `--with-dev-tools`: Install common developer tools (`python3`, `node`, `ripgrep`, C/C++ build tools)
-- `--bundle <FILE>`: Offline install from a pre-downloaded `MewHub-WorkPack-*.tar.gz`
-- `--non-interactive`: Non-interactive mode for automation
+### 2. Single-Active-Node Model, Projects & `_none` Scratch Workspace
 
-The installer automatically installs missing OS prerequisites (`curl`, `tar`, `gzip`, `ca-certificates`, `git`, `tmux`, `bubblewrap`, plus the Ubuntu 24.04 AppArmor `bwrap` profile), verifies the WorkPack SHA-256 checksum (and Ed25519 `.sig` when a pinned public key is provided), sets up `systemd`/`launchd`, and prints a pairing QR code + connection card.
+- **Strict single active node**: The app tracks and connects only `activeNodeId`, disconnecting other nodes when switching. Full session histories sync without a 20-item cap and persist `pinned`, `reasoning_effort`, `execution_tier`, diff stats, tokens, and `last_preview` across devices (`pinned DESC, updated_at DESC`).
+- **Quick switchers**: The Chat header adds a node picker chevron next to `>_`, the main sidebar swaps out the Today Token card for `SidebarQuickNodeSwitcher` in Work Mode, and the Work drawer shows only the active node's workspaces and sessions.
+- **Projects & `_none` scratch mode**: Create workspaces with `POST /api/v1/workspaces` (`mode`: `clone`, `create` with optional `git_init`, or `existing`) and delete with `DELETE /api/v1/workspaces/{wid}`. The reserved `_none` virtual workspace maps to `$DATA_DIR/scratch` for quick, repo-less tasks (cannot be deleted).
+- **Encrypted GitHub PAT**: Configured at `/work/github`, stored solely in `mewhub.work.secrets.v1`, and synced via the E2EE Secret Plane (`github_auth:default`). Git/GitHub operations use ephemeral `0700` `GIT_ASKPASS` scripts removed immediately via `defer` with scrubbed error output.
 
-### 2. Pairing & Zero-Leak Configuration Sync
+### 3. Security, `full_bypass` Warning & Security Tiers
 
-1. Open MewHub on Android or iOS and tap **`>_` (Work Mode)** in the top bar (or go to **Settings → Remote Work Mode**).
-2. Scan the pairing QR code printed by your server (or manually enter the server URL, access secret `mew_live_*`, and verify the SPKI certificate fingerprint on first connect).
-3. Select which local **Providers**, **MCP servers**, **Search engines**, and **Skills** to sync to this node.
-   - All secrets are end-to-end encrypted (`X25519` + `HKDF-SHA256` + `AES-256-GCM` + `Ed25519`).
-   - Sandboxed Codex sessions receive only short-lived capability tokens (`mht_v1.*`). Real upstream keys stay inside the loopback vault proxy and are never exposed to tool subprocesses; all upstream responses and errors are scrubbed via a sliding tail-buffer secret scrubber.
-   - **Four-protocol bridge**: Use OpenAI Responses, OpenAI Chat Completions, Anthropic Messages (with prompt caching & cross-family safe thinking signatures), or Google Gemini / Vertex (with schema sanitization & `thoughtSignature` passthrough) seamlessly with Codex CLI, plus a built-in `/v1/responses/compact` fallback and budget circuit breaker (`402 mewhub_budget_exceeded`).
+- **Zero-Leak Vault & Budget Breaker**: `machine_sealed` (default) or `ram_only`; sessions receive short-lived `mht_v1.*` capability tokens while upstream keys and GitHub tokens are scrubbed by the sliding tail-buffer scrubber. Exceeded budgets return HTTP `402 (mewhub_budget_exceeded)` and can be topped up via `POST /api/v1/sessions/{sid}/budget/topup`.
+- **Approval Policies**:
+  - `plan`: `approval_policy = "on-request"`, `sandbox_mode = "read-only"` (strictly blocks L3).
+  - `ask` / `sandbox_auto`: `approval_policy = "on-request"`, `sandbox_mode = "workspace-write"` (strictly blocks L3).
+  - **`full_bypass`** (aliases: `never`, `full_access`, `yolo`, `danger_full_access`): `approval_policy = "never"`, `sandbox_mode = "danger-full-access"` with network enabled, **auto-approving L0–L3**.
+- **Warning (`full_bypass`)**: `full_bypass` disables all confirmation prompts and filesystem sandboxing while leaving network access on. The app requires explicit confirmation before enabling it; use it only on disposable containers or fully isolated hosts.
+- **Security Tiers**: `Tier-S` (Docker or dual OS UID), `Tier-B` (single-user `bwrap` MountNS), `Tier-C` (degraded; disables `sandbox_auto` and disk-sealed vault).
 
-### 3. Live WorkPack Updates & Auto-Rollback
+### 4. `Ultra` Multi-Agent Mode & Reasoning Effort Mapping
 
-- Both initial installation and over-the-air updates consume the exact same **`MewHub-WorkPack`** release bundle (`mewhubd`, `mewhubctl`, `mewhub-watchdog`, and SHA-256-pinned `codex` CLI).
-- Firewalled servers can be updated via **mobile-relayed chunked upload** directly from the MewHub app.
-- Upgrades use atomic `current`/`previous` symlink swaps and enter a two-stage **`TENTATIVE`** trial state: if the new build crashes twice before confirmation, `mewhub-watchdog` automatically rolls back to `previous` and blacklists the faulty version in `bad-versions.json`.
+- **`Ultra` execution tier**: Writes `[features] multi_agent = true` and runs `ultra_orchestrator` across `coordinator`, `researcher`, `planner`, `coder`, and `verifier`, emitting `agent.spawned` / `agent.updated` / `agent.output` / `agent.completed` / `agent.failed` events and updating `active_agent_count`.
+- **Reasoning effort**: The client offers 6 UI levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`; also parses `max`). The Go engine and bridge support all 7:
+  - `none`: omitted from Codex `config.toml`; stripped on OpenAI Responses/Chat; Anthropic budget `0`; omitted on Gemini.
+  - `minimal` / `low` / `medium` / `high` / `xhigh` / `max`:
+    - OpenAI Responses: `summary: "auto"`
+    - OpenAI Chat: `reasoning_effort`
+    - Anthropic Messages: `budget_tokens` = `1024` / `2048` / `6144` / `16384` / `28672` / `32768` (bumps `max_tokens = budget + 4096` if `<= budget`, deletes `temperature`)
+    - Google Gemini: `gemini-3` maps to `thinkingLevel` (`MINIMAL` / `LOW` / `MEDIUM` / `HIGH`, with `xhigh`/`max` → `HIGH`); other models map to `thinkingBudget`.
 
-### 4. Useful `mewhubctl` Commands
+### 5. v2.1.0 REST, RPC & Multi-Inbound Bridge Endpoints
+
+- **Agents**: `GET /api/v1/agents`, `GET /api/v1/sessions/{sid}/agents`, `GET /api/v1/sessions/{sid}/agents/{aid}`, `POST /api/v1/sessions/{sid}/agents`, `POST /api/v1/sessions/{sid}/agents/{aid}/cancel`; RPC: `agent.list`, `agent.spawn`, `agent.cancel`.
+- **Skills**: `GET /api/v1/skills` (`?workspace_id=...`), `POST /api/v1/skills`, `PUT /api/v1/skills/{slug}`, `DELETE /api/v1/skills/{slug}` (scans custom/vault, workspace `.agents/skills`, `.codex/skills`, `skills`, and `~/.codex/skills` for `SKILL.md`; disabled state saved in `.disabled.json`).
+- **Sessions & Workspaces**: `PATCH /api/v1/sessions/{sid}` (`session.update`), `POST /api/v1/sessions/{sid}/fork` (`session.fork`), `POST /api/v1/sessions/{sid}/budget/topup`, `POST /api/v1/workspaces`, `DELETE /api/v1/workspaces/{wid}`.
+- **Git & GitHub**: `GET .../git/status`, `GET .../git/diff` (includes untracked non-ignored files up to 200 KB/file + `files_changed` / `total_additions` / `total_deletions`), `GET .../git/log`, `GET .../git/branches`, `POST .../git/stage`, `commit`, `push`, `pull`, `checkout`, `sync`, and `POST /api/v1/workspaces/{wid}/github/pr`.
+- **Multi-Inbound Protocol Bridge** (accepts Bearer, `x-api-key`, or `x-goog-api-key`):
+  - `GET /p/{provider_id}/v1/models`
+  - `POST /p/{provider_id}/v1/responses` & `/v1/responses/compact`
+  - `POST /p/{provider_id}/v1/chat/completions`
+  - `POST /p/{provider_id}/v1/messages`
+  - `POST /p/{provider_id}/v1beta/models/{model_action}` (`:generateContent` / `:streamGenerateContent`)
+- **Proxy Protocols**: Server bridge (`SetDefaultUpstreamProxy`) supports `http://`, `https://`, `socks5://`, and `socks5h://` (with auth). Flutter client (`ProxyConfig` / `Net`) supports `http://`, `https://` (TLS-to-proxy `CONNECT` keeping pinned SPKI for target TLS), `socks5://`, `socks5h://`, `socks4://`, and `socks4a://`.
+
+### 6. Live WorkPack Updates & `mewhubctl`
+
+Both initial install and OTA updates use **`MewHub-WorkPack`** with atomic `current`/`previous` symlink swaps, mobile-relayed chunked upload for firewalled hosts, and two-stage **`TENTATIVE`** trial rollback (`bad-versions.json`).
 
 ```bash
 mewhubctl status                 # Service health, WorkPack/Codex version, security tier

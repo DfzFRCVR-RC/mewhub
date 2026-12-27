@@ -123,6 +123,7 @@ type codexAppServerWorker struct {
 	stdin           io.WriteCloser
 	writeMu         sync.Mutex
 	running         bool
+	initializing    bool
 	closed          bool
 	threadID        string
 	activeTurnID    string
@@ -205,9 +206,17 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	w.cmd = cmd
 	w.stdin = stdin
 	w.running = true
+	w.initializing = true
 	w.lastActivity = time.Now()
 	savedThread := w.threadID
 	w.procMu.Unlock()
+
+	defer func() {
+		w.procMu.Lock()
+		w.initializing = false
+		w.lastActivity = time.Now()
+		w.procMu.Unlock()
+	}()
 
 	go w.readStdoutLoop(stdout, cmd)
 	go w.drainStderr(stderr)
@@ -216,7 +225,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.0.0",
+			"version": "2.1.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -259,7 +268,7 @@ func (w *codexAppServerWorker) idleMonitorLoop() {
 			return
 		case <-ticker.C:
 			w.procMu.Lock()
-			shouldSleep := w.running && w.activeTurnID == "" && time.Since(w.lastActivity) >= w.cfg.IdleSleepTimeout
+			shouldSleep := w.running && !w.initializing && w.activeTurnID == "" && time.Since(w.lastActivity) >= w.cfg.IdleSleepTimeout
 			w.procMu.Unlock()
 
 			if shouldSleep && w.pendingApprovalCount() == 0 {
@@ -332,7 +341,9 @@ func (w *codexAppServerWorker) StartThread(ctx context.Context) (string, error) 
 	}
 	w.touch()
 	params := map[string]any{
-		"cwd": w.cfg.WorkspacePath,
+		"cwd":            w.cfg.WorkspacePath,
+		"approvalPolicy": NormalizeCodexApprovalPolicy(w.cfg.ApprovalPolicy),
+		"sandbox":        NormalizeCodexSandboxMode(w.cfg.ApprovalPolicy, w.cfg.SandboxMode),
 	}
 	if w.cfg.ModelID != "" {
 		params["model"] = w.cfg.ModelID
@@ -411,15 +422,24 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 			input = append(input, map[string]any{"type": "image", "url": img})
 		}
 	}
+	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
+	if effectivePolicy == "" {
+		effectivePolicy = w.cfg.ApprovalPolicy
+	}
 	params := map[string]any{
-		"threadId": tid,
-		"input":    input,
+		"threadId":       tid,
+		"input":          input,
+		"approvalPolicy": NormalizeCodexApprovalPolicy(effectivePolicy),
 	}
 	if req.ModelID != "" {
 		params["model"] = req.ModelID
 	}
-	if req.ReasoningEffort != "" {
-		params["effort"] = req.ReasoningEffort
+	effRaw := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+	if effRaw == "" {
+		effRaw = strings.ToLower(strings.TrimSpace(w.cfg.ReasoningEffort))
+	}
+	if effRaw != "" && effRaw != "none" {
+		params["effort"] = effRaw
 	}
 
 	meta := &pendingTurnMeta{
@@ -956,6 +976,10 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			iid = itemID
 		}
 		itemType := firstString(item, "type")
+		if IsCollabItemType(itemType) {
+			w.emit(protocol.EventAgentSpawned, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "running"))
+			return
+		}
 		switch strings.ToLower(itemType) {
 		case "commandexecution", "command_execution", "filechange", "file_change", "mcptoolcall", "mcp_tool_call", "websearch", "web_search":
 			w.emit(protocol.EventToolStarted, turnID, iid, map[string]any{
@@ -978,6 +1002,15 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			iid = itemID
 		}
 		itemType := firstString(item, "type")
+		if IsCollabItemType(itemType) {
+			st := strings.ToLower(firstString(item, "status"))
+			if st == "failed" || st == "error" || st == "cancelled" {
+				w.emit(protocol.EventAgentFailed, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, st))
+			} else {
+				w.emit(protocol.EventAgentCompleted, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "completed"))
+			}
+			return
+		}
 		switch strings.ToLower(itemType) {
 		case "usermessage", "user_message":
 			return

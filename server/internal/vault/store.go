@@ -45,15 +45,16 @@ type pendingConflict struct {
 }
 
 type persistedVault struct {
-	Version   int                        `json:"version"`
-	Revision  int64                      `json:"revision"`
-	UpdatedAt int64                      `json:"updated_at"`
-	Providers map[string]ProviderEntry   `json:"providers"`
-	MCPs      map[string]MCPEntry        `json:"mcps"`
-	Searches  map[string]SearchEntry     `json:"searches"`
-	Skills    map[string]SkillEntry      `json:"skills"`
-	Meta      map[string]storedEntityMeta `json:"meta"`
-	Conflicts map[string]pendingConflict `json:"conflicts"`
+	Version    int                         `json:"version"`
+	Revision   int64                       `json:"revision"`
+	UpdatedAt  int64                       `json:"updated_at"`
+	Providers  map[string]ProviderEntry    `json:"providers"`
+	MCPs       map[string]MCPEntry         `json:"mcps"`
+	Searches   map[string]SearchEntry      `json:"searches"`
+	Skills     map[string]SkillEntry       `json:"skills"`
+	GitHubAuth *GitHubAuthEntry            `json:"github_auth,omitempty"`
+	Meta       map[string]storedEntityMeta `json:"meta"`
+	Conflicts  map[string]pendingConflict  `json:"conflicts"`
 }
 
 // Store holds synced provider credentials, MCP headers, search configs, and
@@ -66,14 +67,15 @@ type Store struct {
 	locked   bool
 	vmk      []byte
 
-	revision  int64
-	updatedAt int64
-	providers map[string]ProviderEntry
-	mcps      map[string]MCPEntry
-	searches  map[string]SearchEntry
-	skills    map[string]SkillEntry
-	meta      map[string]storedEntityMeta
-	conflicts map[string]pendingConflict
+	revision   int64
+	updatedAt  int64
+	providers  map[string]ProviderEntry
+	mcps       map[string]MCPEntry
+	searches   map[string]SearchEntry
+	skills     map[string]SkillEntry
+	githubAuth *GitHubAuthEntry
+	meta       map[string]storedEntityMeta
+	conflicts  map[string]pendingConflict
 }
 
 // NewStore creates or opens a vault store in vaultDir using the requested mode
@@ -139,6 +141,7 @@ func (s *Store) Summary() VaultSummary {
 		MCPCount:      len(s.mcps),
 		SearchCount:   len(s.searches),
 		SkillCount:    len(s.skills),
+		HasGitHubAuth: s.githubAuth != nil && strings.TrimSpace(s.githubAuth.Token) != "",
 		ConflictCount: len(s.conflicts),
 		UpdatedAt:     s.updatedAt,
 	}
@@ -154,6 +157,7 @@ func (s *Store) ApplySnapshot(entities []SyncEntity) (int64, error) {
 	nextMCPs := make(map[string]MCPEntry)
 	nextSearches := make(map[string]SearchEntry)
 	nextSkills := make(map[string]SkillEntry)
+	var nextGitHubAuth *GitHubAuthEntry
 	nextMeta := make(map[string]storedEntityMeta)
 
 	for _, e := range entities {
@@ -243,6 +247,27 @@ func (s *Store) ApplySnapshot(entities []SyncEntity) (int64, error) {
 				ContentHash:  hash,
 				WriterDevice: e.WriterDevice,
 			}
+		case "github_auth":
+			var entry GitHubAuthEntry
+			if err := json.Unmarshal(e.Payload, &entry); err != nil {
+				return s.revision, fmt.Errorf("vault: decode github_auth %q: %w", entityID, err)
+			}
+			if entityID == "" {
+				entityID = "github_auth:default"
+			}
+			if strings.TrimSpace(entry.Token) != "" {
+				cp := entry
+				nextGitHubAuth = &cp
+			} else {
+				nextGitHubAuth = nil
+			}
+			nextMeta[entityID] = storedEntityMeta{
+				EntityID:     entityID,
+				Kind:         kind,
+				HLC:          e.HLC,
+				ContentHash:  hash,
+				WriterDevice: e.WriterDevice,
+			}
 		default:
 			return s.revision, fmt.Errorf("vault: unsupported entity kind %q", e.Kind)
 		}
@@ -252,6 +277,7 @@ func (s *Store) ApplySnapshot(entities []SyncEntity) (int64, error) {
 	s.mcps = nextMCPs
 	s.searches = nextSearches
 	s.skills = nextSkills
+	s.githubAuth = nextGitHubAuth
 	s.meta = nextMeta
 	s.conflicts = make(map[string]pendingConflict)
 	s.revision++
@@ -345,10 +371,14 @@ func (s *Store) Wipe(nodeSigner ed25519.PrivateKey) (WipeReceipt, error) {
 	defer s.mu.Unlock()
 
 	cleared := len(s.providers) + len(s.mcps) + len(s.searches) + len(s.skills)
+	if s.githubAuth != nil {
+		cleared++
+	}
 	s.providers = make(map[string]ProviderEntry)
 	s.mcps = make(map[string]MCPEntry)
 	s.searches = make(map[string]SearchEntry)
 	s.skills = make(map[string]SkillEntry)
+	s.githubAuth = nil
 	s.meta = make(map[string]storedEntityMeta)
 	s.conflicts = make(map[string]pendingConflict)
 	s.revision++
@@ -446,6 +476,16 @@ func (s *Store) ListSkills() []SkillEntry {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+// GetGitHubAuth returns a copy of the synced GitHub PAT and metadata if configured.
+func (s *Store) GetGitHubAuth() (GitHubAuthEntry, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.githubAuth == nil || strings.TrimSpace(s.githubAuth.Token) == "" {
+		return GitHubAuthEntry{}, false
+	}
+	return *s.githubAuth, true
 }
 
 // ListConflicts returns all unresolved sync conflicts sorted by EntityID.
@@ -550,6 +590,10 @@ func (s *Store) AllActiveSecrets() []string {
 		add(se.APIKey)
 	}
 
+	if s.githubAuth != nil {
+		add(s.githubAuth.Token)
+	}
+
 	out := make([]string, 0, len(seen))
 	for k := range seen {
 		out = append(out, k)
@@ -607,6 +651,17 @@ func (s *Store) applySingleEntityLocked(e SyncEntity) error {
 			entry.ID = stripKindPrefix(entityID, "skill")
 		}
 		s.skills[entry.ID] = entry
+	case "github_auth":
+		var entry GitHubAuthEntry
+		if err := json.Unmarshal(e.Payload, &entry); err != nil {
+			return fmt.Errorf("vault: decode github_auth %q: %w", entityID, err)
+		}
+		if strings.TrimSpace(entry.Token) != "" {
+			cp := entry
+			s.githubAuth = &cp
+		} else {
+			s.githubAuth = nil
+		}
 	default:
 		return fmt.Errorf("vault: unsupported entity kind %q", e.Kind)
 	}
@@ -622,6 +677,13 @@ func (s *Store) applySingleEntityLocked(e SyncEntity) error {
 }
 
 func (s *Store) deleteByIDLocked(id string) {
+	if meta, ok := s.meta[id]; ok && meta.Kind == "github_auth" {
+		s.githubAuth = nil
+	}
+	lowID := strings.ToLower(id)
+	if lowID == "github_auth" || strings.HasPrefix(lowID, "github_auth:") {
+		s.githubAuth = nil
+	}
 	delete(s.meta, id)
 	delete(s.conflicts, id)
 	rawProvider := stripKindPrefix(id, "provider")
@@ -673,6 +735,10 @@ func (s *Store) maskExistingLocked(entityID, kind string) string {
 		if sk, ok := s.skills[entityID]; ok {
 			return fmt.Sprintf("skill:%s (%s)", sk.Slug, sk.Title)
 		}
+	case "github_auth":
+		if s.githubAuth != nil {
+			return fmt.Sprintf("github_auth:%s token=%s", s.githubAuth.Username, maskSecret(s.githubAuth.Token))
+		}
 	}
 	return fmt.Sprintf("%s:%s", kind, entityID)
 }
@@ -701,6 +767,11 @@ func maskIncomingEntity(e SyncEntity) string {
 		var sk SkillEntry
 		if json.Unmarshal(e.Payload, &sk) == nil {
 			return fmt.Sprintf("skill:%s (%s)", sk.Slug, sk.Title)
+		}
+	case "github_auth":
+		var gh GitHubAuthEntry
+		if json.Unmarshal(e.Payload, &gh) == nil {
+			return fmt.Sprintf("github_auth:%s token=%s", gh.Username, maskSecret(gh.Token))
 		}
 	}
 	return fmt.Sprintf("%s:%s", e.Kind, e.EntityID)
@@ -738,15 +809,16 @@ func (s *Store) persistLocked() error {
 	}
 
 	payload := persistedVault{
-		Version:   1,
-		Revision:  s.revision,
-		UpdatedAt: s.updatedAt,
-		Providers: s.providers,
-		MCPs:      s.mcps,
-		Searches:  s.searches,
-		Skills:    s.skills,
-		Meta:      s.meta,
-		Conflicts: s.conflicts,
+		Version:    1,
+		Revision:   s.revision,
+		UpdatedAt:  s.updatedAt,
+		Providers:  s.providers,
+		MCPs:       s.mcps,
+		Searches:   s.searches,
+		Skills:     s.skills,
+		GitHubAuth: s.githubAuth,
+		Meta:       s.meta,
+		Conflicts:  s.conflicts,
 	}
 	plain, err := json.Marshal(payload)
 	if err != nil {
@@ -814,6 +886,7 @@ func (s *Store) loadLocked(encPath string) error {
 	if pv.Skills != nil {
 		s.skills = pv.Skills
 	}
+	s.githubAuth = pv.GitHubAuth
 	if pv.Meta != nil {
 		s.meta = pv.Meta
 	}
@@ -914,6 +987,8 @@ func normalizeEntityKind(kind string) string {
 		return "search"
 	case "skill", "skills", "prompt":
 		return "skill"
+	case "github_auth", "github", "gh_auth":
+		return "github_auth"
 	default:
 		return strings.ToLower(strings.TrimSpace(kind))
 	}

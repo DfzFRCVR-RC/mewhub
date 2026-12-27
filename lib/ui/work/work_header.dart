@@ -29,6 +29,11 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     this.onContextTap,
     this.diffCount = 0,
     this.isRunning = false,
+    this.executionTier = WorkExecutionTier.standard,
+    this.activeAgentCount = 0,
+    this.onExport,
+    this.onFork,
+    this.onTopUp,
   });
 
   final String title;
@@ -47,6 +52,11 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   final ValueChanged<String> onMenu;
   final int diffCount;
   final bool isRunning;
+  final WorkExecutionTier executionTier;
+  final int activeAgentCount;
+  final VoidCallback? onExport;
+  final VoidCallback? onFork;
+  final VoidCallback? onTopUp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight + 4);
@@ -64,6 +74,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     final dark = theme.brightness == Brightness.dark;
     final leading = inInspector || onDrawer != null;
     final disableAnim = MewMotion.reduceMotion(context);
+    final isUltra = executionTier == WorkExecutionTier.ultra;
 
     final dotColor = switch (connectionState) {
       WorkConnectionState.connected => mew.success,
@@ -76,9 +87,13 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       WorkConnectionState.disconnected => colors.outline,
     };
 
+    final displayWorkspace = (workspaceLabel.trim().isEmpty || workspaceLabel.trim() == '_none')
+        ? t('无项目', 'No Project')
+        : workspaceLabel.trim();
+
     final contextSummary = [
       if (nodeName.isNotEmpty) nodeName else t('未连接节点', 'No server'),
-      if (workspaceLabel.isNotEmpty) workspaceLabel,
+      displayWorkspace,
       if (gitBranch.isNotEmpty) '⎇ $gitBranch',
     ].join(' · ');
 
@@ -123,24 +138,60 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        InkWell(
-                          onTap: hasSession && onRename != null ? () => _unfocusAnd(onRename) : null,
-                          borderRadius: MewRadius.rXs,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
-                            child: Text(
-                              title.isEmpty ? t('工作区', 'Work Mode') : title,
-                              key: const ValueKey('work-title'),
-                              style: theme.textTheme.titleSmall?.copyWith(
-                                fontSize: 15.5,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -0.25,
-                                height: 1.25,
+                        Row(
+                          children: [
+                            Flexible(
+                              child: InkWell(
+                                onTap: hasSession && onRename != null ? () => _unfocusAnd(onRename) : null,
+                                borderRadius: MewRadius.rXs,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
+                                  child: Text(
+                                    title.isEmpty ? t('工作区', 'Work Mode') : title,
+                                    key: const ValueKey('work-title'),
+                                    style: theme.textTheme.titleSmall?.copyWith(
+                                      fontSize: 15.5,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.25,
+                                      height: 1.25,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
+                                    maxLines: 1,
+                                  ),
+                                ),
                               ),
-                              overflow: TextOverflow.ellipsis,
-                              maxLines: 1,
                             ),
-                          ),
+                            if (isUltra) ...[
+                              const SizedBox(width: 5),
+                              Container(
+                                key: const ValueKey('work-header-ultra-chip'),
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      colors.primary.withValues(alpha: dark ? 0.34 : 0.18),
+                                      const Color(0xFFB35F2C).withValues(alpha: dark ? 0.34 : 0.16),
+                                    ],
+                                  ),
+                                  borderRadius: MewRadius.rPill,
+                                  border: Border.all(
+                                    color: colors.primary.withValues(alpha: dark ? 0.55 : 0.38),
+                                    width: 0.7,
+                                  ),
+                                ),
+                                child: Text(
+                                  activeAgentCount > 0 ? 'ULTRA · $activeAgentCount' : 'ULTRA',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.4,
+                                    color: colors.primary,
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
                         const SizedBox(height: 2),
                         Material(
@@ -225,19 +276,23 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
 
   Future<void> _showMenu(BuildContext context) async {
     final menu = <(String, IconData, String, bool)>[
+      if (hasSession) ...[
+        ('export', Icons.ios_share_rounded, t('导出记录 (Markdown)', 'Export transcript (Markdown)'), false),
+        ('fork', Icons.call_split_rounded, t('分叉任务 (Fork)', 'Fork task'), false),
+        ('topup', Icons.add_card_rounded, t('追加预算 (+USD)', 'Top up budget (+USD)'), false),
+      ],
       (
         'inspector',
         inInspector ? Icons.view_stream_outlined : Icons.difference_outlined,
         inInspector
             ? t('返回时间轴', 'Back to timeline')
-            : (diffCount > 0 ? t('检视器（$diffCount 处变更）', 'Inspector ($diffCount diffs)') : t('打开检视器', 'Open inspector')),
+            : (diffCount > 0 ? t('检视器（$diffCount 处变更）', 'Inspector ($diffCount diffs)') : t('检视器', 'Inspector')),
         false,
       ),
-      ('sync', Icons.sync_rounded, t('刷新加密同步', 'Refresh encrypted sync'), false),
+      ('sync', Icons.sync_rounded, t('刷新同步', 'Refresh sync'), false),
       if (hasSession) ('checkpoints', Icons.history_rounded, t('回滚检查点', 'Rollback checkpoint'), false),
-      ('node_detail', Icons.dns_outlined, t('节点配置与更新', 'Node details & updates'), false),
-      if (hasSession || isRunning)
-        ('kill_switch', Icons.gpp_maybe_rounded, t('紧急急停 (Kill Switch)', 'Emergency Kill Switch'), true),
+      ('node_detail', Icons.dns_outlined, t('节点详情', 'Node details'), false),
+      if (hasSession || isRunning) ('kill_switch', Icons.gpp_maybe_rounded, t('紧急急停', 'Kill Switch'), true),
     ];
 
     final action = await showGeneralDialog<String>(
@@ -267,7 +322,16 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
         );
       },
     );
-    if (context.mounted && action != null) onMenu(action);
+    if (!context.mounted || action == null) return;
+    if (action == 'export' && onExport != null) {
+      onExport!();
+    } else if (action == 'fork' && onFork != null) {
+      onFork!();
+    } else if (action == 'topup' && onTopUp != null) {
+      onTopUp!();
+    } else {
+      onMenu(action);
+    }
   }
 }
 
@@ -322,13 +386,15 @@ class _WorkHeaderMenu extends StatelessWidget {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     const radius = BorderRadius.all(Radius.circular(26));
+    final maxWidth = (MediaQuery.sizeOf(context).width - 24).clamp(180.0, 340.0);
+    final menuWidth = (96 + MediaQuery.textScalerOf(context).scale(148)).clamp(180.0, maxWidth);
 
     return Semantics(
       namesRoute: true,
       label: MaterialLocalizations.of(context).popupMenuLabel,
       child: Container(
         key: const ValueKey('work-menu'),
-        width: 96 + MediaQuery.textScalerOf(context).scale(136),
+        width: menuWidth,
         decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
         child: Material(
           color: mew.elevatedSurface,

@@ -4,6 +4,7 @@ import 'package:mewhub/core/i18n.dart';
 import 'package:mewhub/data/settings.dart';
 import 'package:mewhub/state/settings_store.dart';
 import 'package:mewhub/ui/pages/tools_pages.dart';
+import 'package:mewhub/ui/widgets/mew_dropdown.dart';
 import 'package:provider/provider.dart';
 
 void main() {
@@ -25,7 +26,7 @@ void main() {
 
     await tester.pumpWidget(host());
     await tester.pumpAndSettle();
-    await tester.tap(find.byType(DropdownButtonFormField<String>));
+    await tester.tap(find.byType(MewDropdownField<String>));
     await tester.pumpAndSettle();
     await tester.tap(find.text('日本語').last);
     await tester.pumpAndSettle();
@@ -34,10 +35,7 @@ void main() {
     await tester.pumpWidget(host());
     await tester.pumpAndSettle();
 
-    expect(
-      tester.widget<DropdownButtonFormField<String>>(find.byType(DropdownButtonFormField<String>)).initialValue,
-      'Japanese',
-    );
+    expect(tester.widget<MewDropdownField<String>>(find.byType(MewDropdownField<String>)).value, 'Japanese');
   });
 }
 

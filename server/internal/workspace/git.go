@@ -14,7 +14,36 @@ import (
 	"strings"
 )
 
-const ShadowRefPrefix = "refs/mewhub/turns/"
+const (
+	ShadowRefPrefix      = "refs/mewhub/turns/"
+	maxUntrackedDiffSize = 200 * 1024
+)
+
+// GitAuth carries ephemeral credentials for remote git operations.
+// Tokens are passed strictly through a short-lived 0700 GIT_ASKPASS helper script
+// and are NEVER written to .git/config or logs.
+type GitAuth struct {
+	Token         string
+	Username      string
+	Email         string
+	UpstreamProxy string
+}
+
+// GitBranchInfo represents a local or remote branch returned by GitBranches.
+type GitBranchInfo struct {
+	Name     string `json:"name"`
+	Current  bool   `json:"current"`
+	Remote   bool   `json:"remote"`
+	Upstream string `json:"upstream,omitempty"`
+}
+
+// GitCommitResult summarizes the result of a git commit (and optional push).
+type GitCommitResult struct {
+	SHA     string `json:"sha"`
+	Message string `json:"message"`
+	Branch  string `json:"branch"`
+	Pushed  bool   `json:"pushed"`
+}
 
 // GitFileStatus represents one changed file from git status.
 type GitFileStatus struct {
@@ -57,10 +86,13 @@ type DiffFile struct {
 	RawPatch   string     `json:"raw_patch,omitempty"`
 }
 
-// GitDiffResult holds parsed file diffs and the raw unified diff.
+// GitDiffResult holds parsed file diffs, aggregate counts, and the raw unified diff.
 type GitDiffResult struct {
-	Files   []DiffFile `json:"files"`
-	RawDiff string     `json:"raw_diff"`
+	Files          []DiffFile `json:"files"`
+	RawDiff        string     `json:"raw_diff"`
+	FilesChanged   int        `json:"files_changed"`
+	TotalAdditions int        `json:"total_additions"`
+	TotalDeletions int        `json:"total_deletions"`
 }
 
 // ShadowCheckpoint represents an invisible Git snapshot stored under refs/mewhub/turns/<turn_id>.
@@ -98,6 +130,9 @@ func GitStatus(ctx context.Context, root string) (*GitStatusResult, error) {
 			if idx := strings.Index(b, "..."); idx >= 0 {
 				b = b[:idx]
 			}
+			if strings.HasPrefix(b, "No commits yet on ") {
+				b = strings.TrimPrefix(b, "No commits yet on ")
+			}
 			res.Branch = strings.TrimSpace(b)
 			continue
 		}
@@ -132,27 +167,160 @@ func GitStatus(ctx context.Context, root string) (*GitStatusResult, error) {
 	return res, nil
 }
 
-// GitDiff returns parsed unified diffs against HEAD (or unstaged working tree if HEAD does not exist).
+// GitDiff returns parsed unified diffs (including untracked non-ignored files) against HEAD.
 func GitDiff(ctx context.Context, root, filePath string) (*GitDiffResult, error) {
 	args := []string{"diff", "--no-color", "--unified=3"}
 	if _, err := runGit(ctx, root, nil, nil, "rev-parse", "--verify", "HEAD"); err == nil {
 		args = append(args, "HEAD")
 	}
+	var scopedSlash string
 	if strings.TrimSpace(filePath) != "" {
 		if _, err := ResolveBeneath(root, filePath); err != nil {
 			return nil, err
 		}
-		args = append(args, "--", filepath.ToSlash(filePath))
+		scopedSlash = filepath.ToSlash(filePath)
+		args = append(args, "--", scopedSlash)
 	}
 	raw, err := runGit(ctx, root, nil, nil, args...)
 	if err != nil {
 		return nil, err
 	}
 	files := ParseUnifiedDiff(raw)
-	return &GitDiffResult{
-		Files:   files,
-		RawDiff: raw,
-	}, nil
+	seen := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if f.Path != "" {
+			seen[filepath.ToSlash(f.Path)] = struct{}{}
+		}
+	}
+
+	var rawBuf strings.Builder
+	rawBuf.WriteString(raw)
+
+	// Synthesize added diffs for untracked non-ignored files so mobile diff views show new files too.
+	lsArgs := []string{"ls-files", "--others", "--exclude-standard"}
+	if scopedSlash != "" {
+		lsArgs = append(lsArgs, "--", scopedSlash)
+	}
+	if untrackedOut, uErr := runGit(ctx, root, nil, nil, lsArgs...); uErr == nil {
+		for _, line := range strings.Split(untrackedOut, "\n") {
+			rel := strings.TrimSpace(line)
+			if rel == "" {
+				continue
+			}
+			relSlash := filepath.ToSlash(rel)
+			if _, exists := seen[relSlash]; exists {
+				continue
+			}
+			target, rErr := ResolveBeneath(root, rel)
+			if rErr != nil {
+				continue
+			}
+			fi, sErr := os.Stat(target)
+			if sErr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			df, patch := synthesizeUntrackedDiff(target, relSlash, fi.Size())
+			files = append(files, df)
+			seen[relSlash] = struct{}{}
+			if patch != "" {
+				if rawBuf.Len() > 0 && !strings.HasSuffix(rawBuf.String(), "\n") {
+					rawBuf.WriteByte('\n')
+				}
+				rawBuf.WriteString(patch)
+			}
+		}
+	}
+
+	res := &GitDiffResult{
+		Files:        files,
+		RawDiff:      rawBuf.String(),
+		FilesChanged: len(files),
+	}
+	for _, f := range files {
+		res.TotalAdditions += f.Additions
+		res.TotalDeletions += f.Deletions
+	}
+	return res, nil
+}
+
+func synthesizeUntrackedDiff(absPath, relSlash string, fileSize int64) (DiffFile, string) {
+	df := DiffFile{
+		Path:   relSlash,
+		Status: "added",
+		Hunks:  []DiffHunk{},
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return df, ""
+	}
+	defer f.Close()
+
+	readLimit := int64(maxUntrackedDiffSize)
+	data, err := io.ReadAll(io.LimitReader(f, readLimit))
+	if err != nil {
+		return df, ""
+	}
+	probeLen := len(data)
+	if probeLen > 8192 {
+		probeLen = 8192
+	}
+	if bytes.IndexByte(data[:probeLen], 0) >= 0 {
+		df.Binary = true
+		patch := fmt.Sprintf("diff --git a/%s b/%s\nnew file mode 100644\nBinary files /dev/null and b/%s differ\n", relSlash, relSlash, relSlash)
+		df.RawPatch = patch
+		return df, patch
+	}
+
+	if len(data) == 0 {
+		patch := fmt.Sprintf("diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", relSlash, relSlash, relSlash)
+		df.RawPatch = patch
+		return df, patch
+	}
+
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	truncated := fileSize > readLimit
+	if strings.HasSuffix(text, "\n") && !truncated {
+		text = text[:len(text)-1]
+	}
+	srcLines := strings.Split(text, "\n")
+	hunkLines := make([]string, 0, len(srcLines)+1)
+	for _, l := range srcLines {
+		hunkLines = append(hunkLines, "+"+l)
+	}
+	addCount := len(srcLines)
+	if truncated {
+		hunkLines = append(hunkLines, fmt.Sprintf("+... (truncated at %d bytes; total %d bytes)", maxUntrackedDiffSize, fileSize))
+	}
+	header := fmt.Sprintf("@@ -0,0 +1,%d @@", len(hunkLines))
+	df.Additions = addCount
+	df.FileHeader = []string{
+		fmt.Sprintf("diff --git a/%s b/%s", relSlash, relSlash),
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/" + relSlash,
+	}
+	df.Hunks = []DiffHunk{{
+		Index:    0,
+		Header:   header,
+		OldStart: 0,
+		OldLines: 0,
+		NewStart: 1,
+		NewLines: len(hunkLines),
+		Lines:    hunkLines,
+	}}
+	var patch strings.Builder
+	for _, hdr := range df.FileHeader {
+		patch.WriteString(hdr)
+		patch.WriteByte('\n')
+	}
+	patch.WriteString(header)
+	patch.WriteByte('\n')
+	for _, l := range hunkLines {
+		patch.WriteString(l)
+		patch.WriteByte('\n')
+	}
+	df.RawPatch = patch.String()
+	return df, df.RawPatch
 }
 
 // GitLog returns recent commit summaries.
@@ -479,6 +647,326 @@ func CreateWorktree(ctx context.Context, repoRoot, worktreePath, branchName stri
 	}
 	_, err := runGit(ctx, repoRoot, nil, nil, "worktree", "add", "-b", branchName, worktreePath)
 	return err
+}
+
+// GitInit initializes a git repository in root (defaulting branch to main).
+func GitInit(ctx context.Context, root string) error {
+	if _, err := runGit(ctx, root, nil, nil, "init", "-b", "main"); err == nil {
+		return nil
+	}
+	_, err := runGit(ctx, root, nil, nil, "init")
+	return err
+}
+
+// GitStage stages specific workspace paths or all changes when all is true.
+func GitStage(ctx context.Context, root string, paths []string, all bool) error {
+	if all {
+		_, err := runGit(ctx, root, nil, nil, "add", "-A")
+		return err
+	}
+	if len(paths) == 0 {
+		return errors.New("paths required when all is false")
+	}
+	args := []string{"add", "--"}
+	for _, p := range paths {
+		if _, err := ResolveBeneath(root, p); err != nil {
+			return err
+		}
+		args = append(args, filepath.ToSlash(p))
+	}
+	_, err := runGit(ctx, root, nil, nil, args...)
+	return err
+}
+
+// GitCommit commits currently staged changes and returns the resulting commit metadata.
+func GitCommit(ctx context.Context, root, message, authorName, authorEmail string) (*GitCommitResult, error) {
+	msg := strings.TrimSpace(message)
+	if msg == "" {
+		return nil, errors.New("commit message is required")
+	}
+	var prefixArgs []string
+	if out, err := runGit(ctx, root, nil, nil, "config", "--get", "user.name"); err != nil || strings.TrimSpace(out) == "" {
+		if strings.TrimSpace(authorName) == "" {
+			authorName = "MewHub"
+		}
+		prefixArgs = append(prefixArgs, "-c", "user.name="+strings.TrimSpace(authorName))
+	}
+	if out, err := runGit(ctx, root, nil, nil, "config", "--get", "user.email"); err != nil || strings.TrimSpace(out) == "" {
+		if strings.TrimSpace(authorEmail) == "" {
+			authorEmail = "mewhub@local"
+		}
+		prefixArgs = append(prefixArgs, "-c", "user.email="+strings.TrimSpace(authorEmail))
+	}
+	args := append(prefixArgs, "commit", "-m", msg)
+	if _, err := runGit(ctx, root, nil, nil, args...); err != nil {
+		return nil, err
+	}
+	shaOut, _ := runGit(ctx, root, nil, nil, "rev-parse", "--short", "HEAD")
+	brOut, _ := runGit(ctx, root, nil, nil, "rev-parse", "--abbrev-ref", "HEAD")
+	return &GitCommitResult{
+		SHA:     strings.TrimSpace(shaOut),
+		Message: msg,
+		Branch:  strings.TrimSpace(brOut),
+	}, nil
+}
+
+// GitPush pushes branch to remote using ephemeral GIT_ASKPASS credentials (never stored in .git/config).
+func GitPush(ctx context.Context, root, remote, branch string, setUpstream bool, auth GitAuth) error {
+	if strings.TrimSpace(remote) == "" {
+		remote = "origin"
+	}
+	if err := validateRefArg(remote, "remote"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(branch) == "" {
+		out, err := runGit(ctx, root, nil, nil, "rev-parse", "--abbrev-ref", "HEAD")
+		if err != nil {
+			return err
+		}
+		branch = strings.TrimSpace(out)
+	}
+	if err := validateBranchName(branch); err != nil {
+		return err
+	}
+	env, cleanup, err := withAskPassEnv(auth)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	args := []string{"push"}
+	if setUpstream {
+		args = append(args, "-u")
+	}
+	args = append(args, remote, branch)
+	_, err = runGit(ctx, root, env, nil, args...)
+	return scrubGitErr(err, auth.Token)
+}
+
+// GitPull pulls updates from remote/branch using ephemeral GIT_ASKPASS credentials.
+func GitPull(ctx context.Context, root, remote, branch string, auth GitAuth) (string, error) {
+	if strings.TrimSpace(remote) == "" {
+		remote = "origin"
+	}
+	if err := validateRefArg(remote, "remote"); err != nil {
+		return "", err
+	}
+	args := []string{"pull", remote}
+	if strings.TrimSpace(branch) != "" {
+		if err := validateBranchName(branch); err != nil {
+			return "", err
+		}
+		args = append(args, branch)
+	}
+	env, cleanup, err := withAskPassEnv(auth)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+
+	out, err := runGit(ctx, root, env, nil, args...)
+	return out, scrubGitErr(err, auth.Token)
+}
+
+// GitBranches lists local and remote branches in the repository.
+func GitBranches(ctx context.Context, root string) ([]GitBranchInfo, error) {
+	out, err := runGit(ctx, root, nil, nil, "for-each-ref", "--format=%(HEAD)|%(refname)|%(refname:short)|%(upstream:short)", "refs/heads", "refs/remotes")
+	if err != nil {
+		return []GitBranchInfo{}, err
+	}
+	branches := []GitBranchInfo{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "|", 4)
+		if len(parts) < 4 {
+			continue
+		}
+		headMark := strings.TrimSpace(parts[0])
+		fullRef := strings.TrimSpace(parts[1])
+		shortName := strings.TrimSpace(parts[2])
+		upstream := strings.TrimSpace(parts[3])
+		if strings.HasSuffix(fullRef, "/HEAD") {
+			continue
+		}
+		branches = append(branches, GitBranchInfo{
+			Name:     shortName,
+			Current:  headMark == "*",
+			Remote:   strings.HasPrefix(fullRef, "refs/remotes/"),
+			Upstream: upstream,
+		})
+	}
+	return branches, nil
+}
+
+// GitCheckout switches to an existing branch or creates a new branch when create is true.
+func GitCheckout(ctx context.Context, root, branch string, create bool) error {
+	if err := validateBranchName(branch); err != nil {
+		return err
+	}
+	args := []string{"checkout"}
+	if create {
+		args = append(args, "-b")
+	}
+	args = append(args, branch)
+	_, err := runGit(ctx, root, nil, nil, args...)
+	return err
+}
+
+// GitClone clones repoURL into destPath using ephemeral GIT_ASKPASS credentials (never embedded in .git/config).
+func GitClone(ctx context.Context, repoURL, destPath, branch string, auth GitAuth) error {
+	trimmedURL := strings.TrimSpace(repoURL)
+	if trimmedURL == "" || strings.HasPrefix(trimmedURL, "-") {
+		return errors.New("invalid repository url")
+	}
+	if !isAllowedCloneURL(trimmedURL) {
+		return errors.New("unsupported repository url scheme")
+	}
+	if strings.TrimSpace(destPath) == "" {
+		return errors.New("destination path is required")
+	}
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return fmt.Errorf("create parent dir: %w", err)
+	}
+
+	env, cleanup, err := withAskPassEnv(auth)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	args := []string{"clone"}
+	if strings.TrimSpace(branch) != "" {
+		if err := validateBranchName(branch); err != nil {
+			return err
+		}
+		args = append(args, "--branch", strings.TrimSpace(branch))
+	}
+	args = append(args, "--", trimmedURL, destPath)
+	_, err = runGit(ctx, filepath.Dir(destPath), env, nil, args...)
+	return scrubGitErr(err, auth.Token)
+}
+
+// GitRemoteRepoSlug extracts owner and repository name from the configured git remote URL.
+func GitRemoteRepoSlug(ctx context.Context, root, remote string) (owner, repo string, err error) {
+	if strings.TrimSpace(remote) == "" {
+		remote = "origin"
+	}
+	raw, err := runGit(ctx, root, nil, nil, "remote", "get-url", remote)
+	if err != nil {
+		return "", "", err
+	}
+	return ParseRepoSlugFromURL(strings.TrimSpace(raw))
+}
+
+// ParseRepoSlugFromURL extracts (owner, repo) from HTTPS, SSH, or SCP-style git URLs.
+func ParseRepoSlugFromURL(rawURL string) (owner, repo string, err error) {
+	u := strings.TrimSpace(rawURL)
+	u = strings.TrimSuffix(u, "/")
+	u = strings.TrimSuffix(u, ".git")
+	var pathPart string
+	switch {
+	case strings.Contains(u, "://"):
+		idx := strings.Index(u, "://")
+		rest := u[idx+3:]
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return "", "", fmt.Errorf("invalid remote url %q", rawURL)
+		}
+		pathPart = rest[slash+1:]
+	case strings.Contains(u, ":"):
+		_, pathPart, _ = strings.Cut(u, ":")
+	default:
+		return "", "", fmt.Errorf("invalid remote url %q", rawURL)
+	}
+	pathPart = strings.Trim(pathPart, "/")
+	parts := strings.Split(pathPart, "/")
+	if len(parts) < 2 {
+		return "", "", fmt.Errorf("could not parse owner/repo from %q", rawURL)
+	}
+	owner = parts[len(parts)-2]
+	repo = parts[len(parts)-1]
+	if owner == "" || repo == "" || owner == ".." || repo == ".." {
+		return "", "", fmt.Errorf("invalid owner/repo in %q", rawURL)
+	}
+	return owner, repo, nil
+}
+
+func isAllowedCloneURL(u string) bool {
+	low := strings.ToLower(u)
+	if strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "ssh://") || strings.HasPrefix(u, "git@") {
+		return true
+	}
+	// Permit existing local filesystem repositories for local workflows and automated tests.
+	if fi, err := os.Stat(u); err == nil && fi.IsDir() {
+		return true
+	}
+	return false
+}
+
+func validateRefArg(v, label string) error {
+	s := strings.TrimSpace(v)
+	if s == "" || len(s) > 128 || strings.HasPrefix(s, "-") || strings.Contains(s, "..") || strings.ContainsAny(s, " \t\r\n") {
+		return fmt.Errorf("invalid %s name", label)
+	}
+	return nil
+}
+
+func validateBranchName(branch string) error {
+	return validateRefArg(branch, "branch")
+}
+
+// withAskPassEnv constructs an ephemeral 0700 GIT_ASKPASS script passing the token strictly via env vars.
+func withAskPassEnv(auth GitAuth) ([]string, func(), error) {
+	env := []string{"GIT_TERMINAL_PROMPT=0"}
+	if p := strings.TrimSpace(auth.UpstreamProxy); p != "" {
+		env = append(env, "HTTPS_PROXY="+p, "HTTP_PROXY="+p, "ALL_PROXY="+p)
+	}
+	tok := strings.TrimSpace(auth.Token)
+	if tok == "" {
+		return env, func() {}, nil
+	}
+	user := strings.TrimSpace(auth.Username)
+	if user == "" {
+		user = "x-access-token"
+	}
+	tmp, err := os.CreateTemp("", "mewhub-askpass-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("create askpass helper: %w", err)
+	}
+	scriptPath := tmp.Name()
+	script := "#!/bin/sh\ncase \"$1\" in\n*Username*|*username*|*User*) printf '%s\\n' \"$MEWHUB_GIT_USER\" ;;\n*) printf '%s\\n' \"$MEWHUB_GIT_TOKEN\" ;;\nesac\n"
+	if _, err := tmp.WriteString(script); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(scriptPath)
+		return nil, nil, fmt.Errorf("write askpass helper: %w", err)
+	}
+	if err := tmp.Chmod(0o700); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(scriptPath)
+		return nil, nil, fmt.Errorf("chmod askpass helper: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(scriptPath)
+		return nil, nil, fmt.Errorf("close askpass helper: %w", err)
+	}
+	env = append(env,
+		"GIT_ASKPASS="+scriptPath,
+		"GIT_ASKPASS_REQUIRE=force",
+		"MEWHUB_GIT_USER="+user,
+		"MEWHUB_GIT_TOKEN="+tok,
+	)
+	return env, func() { _ = os.Remove(scriptPath) }, nil
+}
+
+func scrubGitErr(err error, secret string) error {
+	if err == nil || strings.TrimSpace(secret) == "" {
+		return err
+	}
+	msg := strings.ReplaceAll(err.Error(), secret, "[REDACTED]")
+	return errors.New(msg)
 }
 
 func validateTurnID(turnID string) error {

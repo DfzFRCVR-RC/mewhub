@@ -110,12 +110,18 @@ func (t *Transport) ServeWS(w http.ResponseWriter, r *http.Request, deviceID str
 	}
 	defer cleanupAllSubs()
 
+	var fwdWg sync.WaitGroup
+
 	// Always subscribe to node-level broadcasts (_node).
 	if nodeSub, err := t.hub.Subscribe(NodeSessionID, 0); err == nil {
 		subMu.Lock()
 		activeSubs[NodeSessionID] = nodeSub.Cancel
 		subMu.Unlock()
-		go forwardLive(ctx, nodeSub.Live, 0, outCh)
+		fwdWg.Add(1)
+		go func() {
+			defer fwdWg.Done()
+			forwardLive(ctx, nodeSub.Live, 0, outCh)
+		}()
 	}
 
 	sendMsg := func(v any) {
@@ -192,7 +198,11 @@ func (t *Transport) ServeWS(w http.ResponseWriter, r *http.Request, deviceID str
 					sendMsg(ev)
 				}
 			}
-			go forwardLive(ctx, subRes.Live, subRes.HeadSeq, outCh)
+			fwdWg.Add(1)
+			go func() {
+				defer fwdWg.Done()
+				forwardLive(ctx, subRes.Live, subRes.HeadSeq, outCh)
+			}()
 
 		case "session.unsubscribe":
 			var p struct {
@@ -222,6 +232,7 @@ func (t *Transport) ServeWS(w http.ResponseWriter, r *http.Request, deviceID str
 
 	cancel()
 	cleanupAllSubs()
+	fwdWg.Wait()
 	close(outCh)
 	writeWg.Wait()
 }

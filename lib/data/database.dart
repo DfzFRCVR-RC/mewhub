@@ -72,7 +72,7 @@ class AppDatabase {
   static Future<AppDatabase> open([String? path]) async {
     final db = await openDatabase(
       path ?? AppPaths.dbPath,
-      version: 3,
+      version: 4,
       onCreate: (db, v) async {
         await db.execute('''CREATE TABLE conversations(
           id TEXT PRIMARY KEY,
@@ -139,6 +139,9 @@ class AppDatabase {
         if (oldVersion < 3) {
           await _createWorkTables(db);
         }
+        if (oldVersion < 4) {
+          await _migrateWorkV4(db);
+        }
       },
     );
     return AppDatabase._(db);
@@ -159,15 +162,20 @@ class AppDatabase {
       protocol_version INTEGER NOT NULL DEFAULT 1,
       sync_revision INTEGER NOT NULL DEFAULT 0,
       last_seen_at INTEGER,
+      reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+      execution_tier TEXT NOT NULL DEFAULT 'standard',
       meta_json TEXT NOT NULL DEFAULT '{}')''');
     await db.execute('''CREATE TABLE IF NOT EXISTS work_sessions(
       id TEXT PRIMARY KEY,
       node_id TEXT NOT NULL,
       workspace_path TEXT NOT NULL DEFAULT '',
+      workspace_name TEXT NOT NULL DEFAULT '',
       git_branch TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL DEFAULT '',
       state TEXT NOT NULL DEFAULT 'idle',
       approval_policy TEXT NOT NULL DEFAULT 'ask',
+      reasoning_effort TEXT NOT NULL DEFAULT 'medium',
+      execution_tier TEXT NOT NULL DEFAULT 'standard',
       model_ref TEXT NOT NULL DEFAULT '',
       engine_id TEXT NOT NULL DEFAULT 'codex-appserver',
       last_acked_seq INTEGER NOT NULL DEFAULT 0,
@@ -176,6 +184,11 @@ class AppDatabase {
       total_input_tokens INTEGER NOT NULL DEFAULT 0,
       total_output_tokens INTEGER NOT NULL DEFAULT 0,
       estimated_usd REAL NOT NULL DEFAULT 0,
+      last_preview TEXT NOT NULL DEFAULT '',
+      active_agent_count INTEGER NOT NULL DEFAULT 0,
+      files_changed INTEGER NOT NULL DEFAULT 0,
+      additions INTEGER NOT NULL DEFAULT 0,
+      deletions INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       snapshot_json TEXT)''');
@@ -207,6 +220,27 @@ class AppDatabase {
       last_error TEXT,
       created_at INTEGER NOT NULL)''');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_work_outbox_node_created ON work_outbox(node_id, created_at ASC)');
+  }
+
+  static Future<void> _migrateWorkV4(Database db) async {
+    await _safeAddColumn(db, 'work_nodes', "reasoning_effort TEXT NOT NULL DEFAULT 'medium'");
+    await _safeAddColumn(db, 'work_nodes', "execution_tier TEXT NOT NULL DEFAULT 'standard'");
+    await _safeAddColumn(db, 'work_sessions', "reasoning_effort TEXT NOT NULL DEFAULT 'medium'");
+    await _safeAddColumn(db, 'work_sessions', "execution_tier TEXT NOT NULL DEFAULT 'standard'");
+    await _safeAddColumn(db, 'work_sessions', "workspace_name TEXT NOT NULL DEFAULT ''");
+    await _safeAddColumn(db, 'work_sessions', "last_preview TEXT NOT NULL DEFAULT ''");
+    await _safeAddColumn(db, 'work_sessions', 'active_agent_count INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'files_changed INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'additions INTEGER NOT NULL DEFAULT 0');
+    await _safeAddColumn(db, 'work_sessions', 'deletions INTEGER NOT NULL DEFAULT 0');
+  }
+
+  static Future<void> _safeAddColumn(Database db, String table, String columnDef) async {
+    try {
+      await db.execute('ALTER TABLE $table ADD COLUMN $columnDef');
+    } catch (e) {
+      if (!e.toString().toLowerCase().contains('duplicate column')) rethrow;
+    }
   }
 
   Future<void> close() => _db.close();
@@ -942,6 +976,8 @@ class AppDatabase {
     'protocol_version': node.protocolVersion,
     'sync_revision': node.syncRevision,
     'last_seen_at': node.lastSeenAt?.millisecondsSinceEpoch,
+    'reasoning_effort': node.defaultReasoningEffort.wire,
+    'execution_tier': node.defaultExecutionTier.wire,
     'meta_json': jsonEncode(node.toJson(withSecrets: false)),
   }, conflictAlgorithm: ConflictAlgorithm.replace);
 
@@ -986,6 +1022,8 @@ class AppDatabase {
       'protocolVersion': row['protocol_version'],
       'syncRevision': row['sync_revision'],
       'lastSeenAt': row['last_seen_at'],
+      'defaultReasoningEffort': row['reasoning_effort'] ?? meta['defaultReasoningEffort'],
+      'defaultExecutionTier': row['execution_tier'] ?? meta['defaultExecutionTier'],
     });
   }
 
@@ -993,10 +1031,13 @@ class AppDatabase {
     'id': session.id,
     'node_id': session.nodeId,
     'workspace_path': session.workspacePath,
+    'workspace_name': session.workspaceName,
     'git_branch': session.gitBranch,
     'title': session.title,
     'state': session.state.wire,
     'approval_policy': session.approvalPolicy.wire,
+    'reasoning_effort': session.reasoningEffort.wire,
+    'execution_tier': session.executionTier.wire,
     'model_ref': session.modelRef,
     'engine_id': session.engineId,
     'last_acked_seq': session.lastAckedSeq,
@@ -1005,6 +1046,11 @@ class AppDatabase {
     'total_input_tokens': session.totalInputTokens,
     'total_output_tokens': session.totalOutputTokens,
     'estimated_usd': session.estimatedUsd,
+    'last_preview': session.lastPreview,
+    'active_agent_count': session.activeAgentCount,
+    'files_changed': session.filesChanged,
+    'additions': session.additions,
+    'deletions': session.deletions,
     'created_at': session.createdAt.millisecondsSinceEpoch,
     'updated_at': session.updatedAt.millisecondsSinceEpoch,
     'snapshot_json': session.snapshotJson,
@@ -1048,10 +1094,13 @@ class AppDatabase {
     id: row['id'] as String,
     nodeId: row['node_id'] as String,
     workspacePath: asStr(row['workspace_path']),
+    workspaceName: asStr(row['workspace_name']),
     gitBranch: asStr(row['git_branch']),
     title: asStr(row['title']),
     state: WorkSessionState.fromWire(row['state']),
     approvalPolicy: WorkApprovalPolicy.fromWire(row['approval_policy']),
+    reasoningEffort: WorkReasoningEffort.fromWire(row['reasoning_effort']),
+    executionTier: WorkExecutionTier.fromWire(row['execution_tier']),
     modelRef: asStr(row['model_ref']),
     engineId: asStr(row['engine_id'], 'codex-appserver'),
     lastAckedSeq: asInt(row['last_acked_seq']),
@@ -1060,6 +1109,11 @@ class AppDatabase {
     totalInputTokens: asInt(row['total_input_tokens']),
     totalOutputTokens: asInt(row['total_output_tokens']),
     estimatedUsd: asDouble(row['estimated_usd']),
+    lastPreview: asStr(row['last_preview']),
+    activeAgentCount: asInt(row['active_agent_count']),
+    filesChanged: asInt(row['files_changed']),
+    additions: asInt(row['additions']),
+    deletions: asInt(row['deletions']),
     createdAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['created_at'])),
     updatedAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['updated_at'])),
     snapshotJson: row['snapshot_json'] as String?,

@@ -31,7 +31,8 @@ enum WorkRiskLevel {
 enum WorkApprovalPolicy {
   plan('plan'),
   ask('ask'),
-  sandboxAuto('sandbox_auto');
+  sandboxAuto('sandbox_auto'),
+  fullBypass('full_bypass');
 
   const WorkApprovalPolicy(this.wire);
   final String wire;
@@ -42,6 +43,84 @@ enum WorkApprovalPolicy {
       'plan' => WorkApprovalPolicy.plan,
       'ask' || 'on-request' || 'granular' => WorkApprovalPolicy.ask,
       'sandbox_auto' || 'sandboxauto' || 'auto' => WorkApprovalPolicy.sandboxAuto,
+      'full_bypass' ||
+      'fullbypass' ||
+      'never' ||
+      'full_access' ||
+      'yolo' ||
+      'danger_full_access' => WorkApprovalPolicy.fullBypass,
+      _ => fallback,
+    };
+  }
+}
+
+/// Model reasoning effort level forwarded to the remote daemon and bridge.
+enum WorkReasoningEffort {
+  none('none'),
+  minimal('minimal'),
+  low('low'),
+  medium('medium'),
+  high('high'),
+  xhigh('xhigh');
+
+  const WorkReasoningEffort(this.wire);
+  final String wire;
+
+  String get labelZh => switch (this) {
+    none => '关闭',
+    minimal => '极低',
+    low => '低',
+    medium => '中',
+    high => '高',
+    xhigh => '超高',
+  };
+
+  String get labelEn => switch (this) {
+    none => 'None',
+    minimal => 'Minimal',
+    low => 'Low',
+    medium => 'Medium',
+    high => 'High',
+    xhigh => 'Extra High',
+  };
+
+  static WorkReasoningEffort fromWire(Object? value, [WorkReasoningEffort fallback = WorkReasoningEffort.medium]) {
+    final s = asStr(value).trim().toLowerCase();
+    return switch (s) {
+      'none' || 'off' || 'disabled' => WorkReasoningEffort.none,
+      'minimal' || 'min' => WorkReasoningEffort.minimal,
+      'low' => WorkReasoningEffort.low,
+      'medium' || 'med' => WorkReasoningEffort.medium,
+      'high' => WorkReasoningEffort.high,
+      'xhigh' || 'x_high' || 'max' => WorkReasoningEffort.xhigh,
+      _ => fallback,
+    };
+  }
+}
+
+/// Session execution tier selecting single-agent standard mode vs multi-agent ultra mode.
+enum WorkExecutionTier {
+  standard('standard'),
+  ultra('ultra');
+
+  const WorkExecutionTier(this.wire);
+  final String wire;
+
+  String get labelZh => switch (this) {
+    standard => '标准',
+    ultra => 'Ultra 多智能体',
+  };
+
+  String get labelEn => switch (this) {
+    standard => 'Standard',
+    ultra => 'Ultra Multi-Agent',
+  };
+
+  static WorkExecutionTier fromWire(Object? value, [WorkExecutionTier fallback = WorkExecutionTier.standard]) {
+    final s = asStr(value).trim().toLowerCase();
+    return switch (s) {
+      'ultra' || 'multi_agent' || 'multiagent' => WorkExecutionTier.ultra,
+      'standard' || 'default' => WorkExecutionTier.standard,
       _ => fallback,
     };
   }
@@ -257,6 +336,8 @@ class WorkNode {
     this.defaultWorkspace = '',
     this.defaultModelRef = '',
     this.defaultApprovalPolicy = WorkApprovalPolicy.ask,
+    this.defaultReasoningEffort = WorkReasoningEffort.medium,
+    this.defaultExecutionTier = WorkExecutionTier.standard,
     this.budgetTurnUsd = 2.0,
     this.budgetDailyUsd = 20.0,
     this.webhookOverride,
@@ -285,6 +366,8 @@ class WorkNode {
   final String defaultWorkspace;
   final String defaultModelRef;
   final WorkApprovalPolicy defaultApprovalPolicy;
+  final WorkReasoningEffort defaultReasoningEffort;
+  final WorkExecutionTier defaultExecutionTier;
   final double budgetTurnUsd;
   final double budgetDailyUsd;
   final WorkWebhookConfig? webhookOverride;
@@ -327,6 +410,8 @@ class WorkNode {
     String? defaultWorkspace,
     String? defaultModelRef,
     WorkApprovalPolicy? defaultApprovalPolicy,
+    WorkReasoningEffort? defaultReasoningEffort,
+    WorkExecutionTier? defaultExecutionTier,
     double? budgetTurnUsd,
     double? budgetDailyUsd,
     Object? webhookOverride = _keep,
@@ -354,6 +439,8 @@ class WorkNode {
     defaultWorkspace: defaultWorkspace ?? this.defaultWorkspace,
     defaultModelRef: defaultModelRef ?? this.defaultModelRef,
     defaultApprovalPolicy: defaultApprovalPolicy ?? this.defaultApprovalPolicy,
+    defaultReasoningEffort: defaultReasoningEffort ?? this.defaultReasoningEffort,
+    defaultExecutionTier: defaultExecutionTier ?? this.defaultExecutionTier,
     budgetTurnUsd: budgetTurnUsd ?? this.budgetTurnUsd,
     budgetDailyUsd: budgetDailyUsd ?? this.budgetDailyUsd,
     webhookOverride: identical(webhookOverride, _keep) ? this.webhookOverride : webhookOverride as WorkWebhookConfig?,
@@ -387,6 +474,10 @@ class WorkNode {
       defaultWorkspace: asStr(j['defaultWorkspace'] ?? j['default_workspace']),
       defaultModelRef: asStr(j['defaultModelRef'] ?? j['default_model_ref']),
       defaultApprovalPolicy: WorkApprovalPolicy.fromWire(j['defaultApprovalPolicy'] ?? j['default_approval_policy']),
+      defaultReasoningEffort: WorkReasoningEffort.fromWire(
+        j['defaultReasoningEffort'] ?? j['default_reasoning_effort'],
+      ),
+      defaultExecutionTier: WorkExecutionTier.fromWire(j['defaultExecutionTier'] ?? j['default_execution_tier']),
       budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 2.0),
       budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 20.0),
       webhookOverride: rawWebhook == null ? null : WorkWebhookConfig.fromJson(rawWebhook),
@@ -415,6 +506,8 @@ class WorkNode {
     'defaultWorkspace': defaultWorkspace,
     'defaultModelRef': defaultModelRef,
     'defaultApprovalPolicy': defaultApprovalPolicy.wire,
+    'defaultReasoningEffort': defaultReasoningEffort.wire,
+    'defaultExecutionTier': defaultExecutionTier.wire,
     'budgetTurnUsd': budgetTurnUsd,
     'budgetDailyUsd': budgetDailyUsd,
     'webhookOverride': webhookOverride?.toJson(withSecrets: withSecrets),
@@ -515,10 +608,13 @@ class WorkSession {
     String? id,
     required this.nodeId,
     required this.workspacePath,
+    this.workspaceName = '',
     this.gitBranch = '',
     this.title = '',
     this.state = WorkSessionState.idle,
     this.approvalPolicy = WorkApprovalPolicy.ask,
+    this.reasoningEffort = WorkReasoningEffort.medium,
+    this.executionTier = WorkExecutionTier.standard,
     this.modelRef = '',
     this.engineId = 'codex-appserver',
     this.lastAckedSeq = 0,
@@ -527,6 +623,11 @@ class WorkSession {
     this.totalInputTokens = 0,
     this.totalOutputTokens = 0,
     this.estimatedUsd = 0,
+    this.lastPreview = '',
+    this.activeAgentCount = 0,
+    this.filesChanged = 0,
+    this.additions = 0,
+    this.deletions = 0,
     DateTime? createdAt,
     DateTime? updatedAt,
     this.snapshotJson,
@@ -537,10 +638,13 @@ class WorkSession {
   final String id;
   final String nodeId;
   final String workspacePath;
+  final String workspaceName;
   final String gitBranch;
   final String title;
   final WorkSessionState state;
   final WorkApprovalPolicy approvalPolicy;
+  final WorkReasoningEffort reasoningEffort;
+  final WorkExecutionTier executionTier;
   final String modelRef;
   final String engineId;
   final int lastAckedSeq;
@@ -549,17 +653,27 @@ class WorkSession {
   final int totalInputTokens;
   final int totalOutputTokens;
   final double estimatedUsd;
+  final String lastPreview;
+  final int activeAgentCount;
+  final int filesChanged;
+  final int additions;
+  final int deletions;
   final DateTime createdAt;
   final DateTime updatedAt;
   final String? snapshotJson;
 
+  bool get isNoProject => workspacePath.isEmpty || workspacePath == '_none';
+
   WorkSession copyWith({
     String? nodeId,
     String? workspacePath,
+    String? workspaceName,
     String? gitBranch,
     String? title,
     WorkSessionState? state,
     WorkApprovalPolicy? approvalPolicy,
+    WorkReasoningEffort? reasoningEffort,
+    WorkExecutionTier? executionTier,
     String? modelRef,
     String? engineId,
     int? lastAckedSeq,
@@ -568,6 +682,11 @@ class WorkSession {
     int? totalInputTokens,
     int? totalOutputTokens,
     double? estimatedUsd,
+    String? lastPreview,
+    int? activeAgentCount,
+    int? filesChanged,
+    int? additions,
+    int? deletions,
     DateTime? createdAt,
     DateTime? updatedAt,
     Object? snapshotJson = _keep,
@@ -575,10 +694,13 @@ class WorkSession {
     id: id,
     nodeId: nodeId ?? this.nodeId,
     workspacePath: workspacePath ?? this.workspacePath,
+    workspaceName: workspaceName ?? this.workspaceName,
     gitBranch: gitBranch ?? this.gitBranch,
     title: title ?? this.title,
     state: state ?? this.state,
     approvalPolicy: approvalPolicy ?? this.approvalPolicy,
+    reasoningEffort: reasoningEffort ?? this.reasoningEffort,
+    executionTier: executionTier ?? this.executionTier,
     modelRef: modelRef ?? this.modelRef,
     engineId: engineId ?? this.engineId,
     lastAckedSeq: lastAckedSeq ?? this.lastAckedSeq,
@@ -587,6 +709,11 @@ class WorkSession {
     totalInputTokens: totalInputTokens ?? this.totalInputTokens,
     totalOutputTokens: totalOutputTokens ?? this.totalOutputTokens,
     estimatedUsd: estimatedUsd ?? this.estimatedUsd,
+    lastPreview: lastPreview ?? this.lastPreview,
+    activeAgentCount: activeAgentCount ?? this.activeAgentCount,
+    filesChanged: filesChanged ?? this.filesChanged,
+    additions: additions ?? this.additions,
+    deletions: deletions ?? this.deletions,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     snapshotJson: identical(snapshotJson, _keep) ? this.snapshotJson : snapshotJson as String?,
@@ -596,10 +723,13 @@ class WorkSession {
     id: asStrOrNull(j['id'] ?? j['session_id']),
     nodeId: asStr(j['nodeId'] ?? j['node_id']),
     workspacePath: asStr(j['workspacePath'] ?? j['workspace_path'] ?? j['workspace_id']),
+    workspaceName: asStr(j['workspaceName'] ?? j['workspace_name']),
     gitBranch: asStr(j['gitBranch'] ?? j['git_branch']),
     title: asStr(j['title']),
     state: WorkSessionState.fromWire(j['state'] ?? j['status']),
     approvalPolicy: WorkApprovalPolicy.fromWire(j['approvalPolicy'] ?? j['approval_policy']),
+    reasoningEffort: WorkReasoningEffort.fromWire(j['reasoningEffort'] ?? j['reasoning_effort']),
+    executionTier: WorkExecutionTier.fromWire(j['executionTier'] ?? j['execution_tier']),
     modelRef: asStr(j['modelRef'] ?? j['model_ref'] ?? j['model_id']),
     engineId: asStr(j['engineId'] ?? j['engine_id'], 'codex-appserver'),
     lastAckedSeq: asInt(j['lastAckedSeq'] ?? j['last_acked_seq'] ?? j['last_seq']),
@@ -608,6 +738,11 @@ class WorkSession {
     totalInputTokens: asInt(j['totalInputTokens'] ?? j['total_input_tokens']),
     totalOutputTokens: asInt(j['totalOutputTokens'] ?? j['total_output_tokens']),
     estimatedUsd: asDouble(j['estimatedUsd'] ?? j['estimated_usd']),
+    lastPreview: asStr(j['lastPreview'] ?? j['last_preview']),
+    activeAgentCount: asInt(j['activeAgentCount'] ?? j['active_agent_count']),
+    filesChanged: asInt(j['filesChanged'] ?? j['files_changed']),
+    additions: asInt(j['additions']),
+    deletions: asInt(j['deletions']),
     createdAt: dateFromMs(j['createdAt'] ?? j['created_at']),
     updatedAt: dateFromMs(j['updatedAt'] ?? j['updated_at']),
     snapshotJson: asStrOrNull(j['snapshotJson'] ?? j['snapshot_json']),
@@ -617,10 +752,13 @@ class WorkSession {
     'id': id,
     'nodeId': nodeId,
     'workspacePath': workspacePath,
+    'workspaceName': workspaceName,
     'gitBranch': gitBranch,
     'title': title,
     'state': state.wire,
     'approvalPolicy': approvalPolicy.wire,
+    'reasoningEffort': reasoningEffort.wire,
+    'executionTier': executionTier.wire,
     'modelRef': modelRef,
     'engineId': engineId,
     'lastAckedSeq': lastAckedSeq,
@@ -629,6 +767,11 @@ class WorkSession {
     'totalInputTokens': totalInputTokens,
     'totalOutputTokens': totalOutputTokens,
     'estimatedUsd': estimatedUsd,
+    'lastPreview': lastPreview,
+    'activeAgentCount': activeAgentCount,
+    'filesChanged': filesChanged,
+    'additions': additions,
+    'deletions': deletions,
     'createdAt': createdAt.millisecondsSinceEpoch,
     'updatedAt': updatedAt.millisecondsSinceEpoch,
     'snapshotJson': snapshotJson,
@@ -1242,12 +1385,14 @@ final class ReasoningEntry extends WorkTimelineEntry {
     required this.text,
     this.completed = false,
     this.durationMs,
+    this.reasoningEffort = '',
   });
 
   final String? itemId;
   final String text;
   final bool completed;
   final int? durationMs;
+  final String reasoningEffort;
 }
 
 final class AssistantMessageEntry extends WorkTimelineEntry {
@@ -1260,12 +1405,14 @@ final class AssistantMessageEntry extends WorkTimelineEntry {
     required this.text,
     this.completed = false,
     this.modelId,
+    this.reasoningEffort = '',
   });
 
   final String? itemId;
   final String text;
   final bool completed;
   final String? modelId;
+  final String reasoningEffort;
 }
 
 final class ExplorationGroupEntry extends WorkTimelineEntry {
@@ -1356,6 +1503,24 @@ final class SystemNoticeEntry extends WorkTimelineEntry {
   final String severity;
   final String message;
   final String? code;
+}
+
+final class AgentActivityEntry extends WorkTimelineEntry {
+  const AgentActivityEntry({
+    required super.id,
+    super.turnId,
+    required super.seq,
+    required super.tsMs,
+    required this.agent,
+    required this.eventType,
+    this.message = '',
+  });
+
+  final WorkAgentInfo agent;
+
+  /// One of `'agent.spawned'`, `'agent.updated'`, `'agent.output'`, `'agent.completed'`, `'agent.failed'`.
+  final String eventType;
+  final String message;
 }
 
 /// Entry in the remote workspace file tree.
@@ -1727,6 +1892,372 @@ class WorkNodeCapabilities {
     availablePackVersion: asStrOrNull(j['available_pack_version'] ?? j['availablePackVersion']),
     workspaces: mapList(j['workspaces'], WorkWorkspaceInfo.fromJson),
   );
+}
+
+/// Sub-agent or primary agent execution record tracked per session.
+class WorkAgentInfo {
+  const WorkAgentInfo({
+    required this.agentId,
+    this.sessionId = '',
+    this.turnId = '',
+    this.parentAgentId = '',
+    this.name = '',
+    this.role = 'coder',
+    this.status = 'idle',
+    this.modelRef = '',
+    this.reasoningEffort = '',
+    this.taskSummary = '',
+    this.currentAction = '',
+    this.outputPreview = '',
+    this.tokensUsed = 0,
+    this.startedAtMs = 0,
+    this.updatedAtMs = 0,
+    this.completedAtMs,
+  });
+
+  final String agentId;
+  final String sessionId;
+  final String turnId;
+  final String parentAgentId;
+  final String name;
+  final String role;
+  final String status;
+  final String modelRef;
+  final String reasoningEffort;
+  final String taskSummary;
+  final String currentAction;
+  final String outputPreview;
+  final int tokensUsed;
+  final int startedAtMs;
+  final int updatedAtMs;
+  final int? completedAtMs;
+
+  bool get isActive {
+    final s = status.trim().toLowerCase();
+    return s == 'running' || s == 'queued' || s == 'starting' || s == 'waiting' || s == 'pending';
+  }
+
+  WorkAgentInfo copyWith({
+    String? sessionId,
+    String? turnId,
+    String? parentAgentId,
+    String? name,
+    String? role,
+    String? status,
+    String? modelRef,
+    String? reasoningEffort,
+    String? taskSummary,
+    String? currentAction,
+    String? outputPreview,
+    int? tokensUsed,
+    int? startedAtMs,
+    int? updatedAtMs,
+    Object? completedAtMs = _keep,
+  }) => WorkAgentInfo(
+    agentId: agentId,
+    sessionId: sessionId ?? this.sessionId,
+    turnId: turnId ?? this.turnId,
+    parentAgentId: parentAgentId ?? this.parentAgentId,
+    name: name ?? this.name,
+    role: role ?? this.role,
+    status: status ?? this.status,
+    modelRef: modelRef ?? this.modelRef,
+    reasoningEffort: reasoningEffort ?? this.reasoningEffort,
+    taskSummary: taskSummary ?? this.taskSummary,
+    currentAction: currentAction ?? this.currentAction,
+    outputPreview: outputPreview ?? this.outputPreview,
+    tokensUsed: tokensUsed ?? this.tokensUsed,
+    startedAtMs: startedAtMs ?? this.startedAtMs,
+    updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+    completedAtMs: identical(completedAtMs, _keep) ? this.completedAtMs : completedAtMs as int?,
+  );
+
+  factory WorkAgentInfo.fromJson(Map<String, dynamic> j, {String sessionId = ''}) => WorkAgentInfo(
+    agentId: asStr(j['agent_id'] ?? j['agentId'] ?? j['id']),
+    sessionId: asStr(j['session_id'] ?? j['sessionId'], sessionId),
+    turnId: asStr(j['turn_id'] ?? j['turnId']),
+    parentAgentId: asStr(j['parent_agent_id'] ?? j['parentAgentId']),
+    name: asStr(j['name'], asStr(j['role'], 'Agent')),
+    role: asStr(j['role'], 'coder'),
+    status: asStr(j['status'], 'running'),
+    modelRef: asStr(j['model_ref'] ?? j['modelRef']),
+    reasoningEffort: asStr(j['reasoning_effort'] ?? j['reasoningEffort']),
+    taskSummary: asStr(j['task_summary'] ?? j['taskSummary']),
+    currentAction: asStr(j['current_action'] ?? j['currentAction']),
+    outputPreview: asStr(j['output_preview'] ?? j['outputPreview']),
+    tokensUsed: asInt(j['tokens_used'] ?? j['tokensUsed']),
+    startedAtMs: asInt(j['started_at_ms'] ?? j['startedAtMs'] ?? j['started_at']),
+    updatedAtMs: asInt(j['updated_at_ms'] ?? j['updatedAtMs'] ?? j['updated_at']),
+    completedAtMs: asIntOrNull(j['completed_at_ms'] ?? j['completedAtMs'] ?? j['completed_at']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'agent_id': agentId,
+    'session_id': sessionId,
+    if (turnId.isNotEmpty) 'turn_id': turnId,
+    if (parentAgentId.isNotEmpty) 'parent_agent_id': parentAgentId,
+    'name': name,
+    'role': role,
+    'status': status,
+    if (modelRef.isNotEmpty) 'model_ref': modelRef,
+    if (reasoningEffort.isNotEmpty) 'reasoning_effort': reasoningEffort,
+    if (taskSummary.isNotEmpty) 'task_summary': taskSummary,
+    if (currentAction.isNotEmpty) 'current_action': currentAction,
+    if (outputPreview.isNotEmpty) 'output_preview': outputPreview,
+    'tokens_used': tokensUsed,
+    'started_at': startedAtMs,
+    'updated_at': updatedAtMs,
+    if (completedAtMs != null) 'completed_at': completedAtMs,
+  };
+}
+
+/// Discovered or custom reusable skill exposed by a remote Work node.
+class WorkSkillInfo {
+  const WorkSkillInfo({
+    required this.slug,
+    required this.name,
+    this.description = '',
+    this.content = '',
+    this.source = 'custom',
+    this.enabled = true,
+    this.path = '',
+    this.editable = true,
+  });
+
+  final String slug;
+  final String name;
+  final String description;
+  final String content;
+  final String source;
+  final bool enabled;
+  final String path;
+  final bool editable;
+
+  WorkSkillInfo copyWith({
+    String? name,
+    String? description,
+    String? content,
+    String? source,
+    bool? enabled,
+    String? path,
+    bool? editable,
+  }) => WorkSkillInfo(
+    slug: slug,
+    name: name ?? this.name,
+    description: description ?? this.description,
+    content: content ?? this.content,
+    source: source ?? this.source,
+    enabled: enabled ?? this.enabled,
+    path: path ?? this.path,
+    editable: editable ?? this.editable,
+  );
+
+  factory WorkSkillInfo.fromJson(Map<String, dynamic> j) => WorkSkillInfo(
+    slug: asStr(j['slug'] ?? j['id']),
+    name: asStr(j['name'], asStr(j['slug'] ?? j['id'])),
+    description: asStr(j['description']),
+    content: asStr(j['content']),
+    source: asStr(j['source'], 'custom'),
+    enabled: asBool(j['enabled'], true),
+    path: asStr(j['path']),
+    editable: asBool(j['editable'], asStr(j['source'], 'custom') == 'custom'),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'slug': slug,
+    'name': name,
+    'description': description,
+    'content': content,
+    'source': source,
+    'enabled': enabled,
+    'path': path,
+    'editable': editable,
+  };
+}
+
+/// Git branch entry returned by `GET /api/v1/workspaces/{wid}/git/branches`.
+class WorkGitBranch {
+  const WorkGitBranch({required this.name, this.current = false, this.remote = false, this.upstream = ''});
+
+  final String name;
+  final bool current;
+  final bool remote;
+  final String upstream;
+
+  factory WorkGitBranch.fromJson(Map<String, dynamic> j) => WorkGitBranch(
+    name: asStr(j['name']),
+    current: asBool(j['current']),
+    remote: asBool(j['remote']),
+    upstream: asStr(j['upstream']),
+  );
+
+  Map<String, dynamic> toJson() => {'name': name, 'current': current, 'remote': remote, 'upstream': upstream};
+}
+
+/// Result of a git commit or 1-click git sync operation.
+class WorkGitCommitResult {
+  const WorkGitCommitResult({this.sha = '', this.message = '', this.branch = '', this.pushed = false});
+
+  final String sha;
+  final String message;
+  final String branch;
+  final bool pushed;
+
+  factory WorkGitCommitResult.fromJson(Map<String, dynamic> j) => WorkGitCommitResult(
+    sha: asStr(j['sha'] ?? j['commit']),
+    message: asStr(j['message']),
+    branch: asStr(j['branch']),
+    pushed: asBool(j['pushed']),
+  );
+
+  Map<String, dynamic> toJson() => {'sha': sha, 'message': message, 'branch': branch, 'pushed': pushed};
+}
+
+/// Created or fetched GitHub Pull Request summary.
+class WorkGitHubPrResult {
+  const WorkGitHubPrResult({
+    required this.number,
+    this.title = '',
+    this.url = '',
+    this.state = 'open',
+    this.head = '',
+    this.base = '',
+  });
+
+  final int number;
+  final String title;
+  final String url;
+  final String state;
+  final String head;
+  final String base;
+
+  factory WorkGitHubPrResult.fromJson(Map<String, dynamic> j) {
+    final headVal = j['head'];
+    final baseVal = j['base'];
+    return WorkGitHubPrResult(
+      number: asInt(j['number']),
+      title: asStr(j['title']),
+      url: asStr(j['url'] ?? j['html_url']),
+      state: asStr(j['state'], 'open'),
+      head: headVal is Map ? asStr(headVal['ref']) : asStr(headVal),
+      base: baseVal is Map ? asStr(baseVal['ref']) : asStr(baseVal),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'number': number,
+    'title': title,
+    'url': url,
+    'state': state,
+    'head': head,
+    'base': base,
+  };
+}
+
+/// Aggregate diff line and file counts for a session or workspace.
+class WorkDiffSummary {
+  const WorkDiffSummary({this.filesChanged = 0, this.additions = 0, this.deletions = 0});
+
+  final int filesChanged;
+  final int additions;
+  final int deletions;
+
+  bool get isEmpty => filesChanged == 0 && additions == 0 && deletions == 0;
+
+  factory WorkDiffSummary.fromJson(Map<String, dynamic> j) => WorkDiffSummary(
+    filesChanged: asInt(j['files_changed'] ?? j['filesChanged']),
+    additions: asInt(j['total_additions'] ?? j['additions']),
+    deletions: asInt(j['total_deletions'] ?? j['deletions']),
+  );
+
+  Map<String, dynamic> toJson() => {'files_changed': filesChanged, 'additions': additions, 'deletions': deletions};
+}
+
+/// Authenticated GitHub user profile returned by `GET /user`.
+class GitHubUser {
+  const GitHubUser({required this.login, this.name = '', this.avatarUrl = '', this.scopes = const []});
+
+  final String login;
+  final String name;
+  final String avatarUrl;
+  final List<String> scopes;
+
+  factory GitHubUser.fromJson(Map<String, dynamic> j, {List<String> scopes = const []}) => GitHubUser(
+    login: asStr(j['login']),
+    name: asStr(j['name'], asStr(j['login'])),
+    avatarUrl: asStr(j['avatar_url'] ?? j['avatarUrl']),
+    scopes: scopes.isNotEmpty ? scopes : asList(j['scopes']).map((e) => e.toString()).toList(),
+  );
+
+  Map<String, dynamic> toJson() => {'login': login, 'name': name, 'avatar_url': avatarUrl, 'scopes': scopes};
+}
+
+/// GitHub repository summary used by the Clone / PR sheets.
+class GitHubRepo {
+  const GitHubRepo({
+    required this.fullName,
+    required this.owner,
+    required this.name,
+    this.description = '',
+    this.defaultBranch = 'main',
+    this.cloneUrl = '',
+    this.htmlUrl = '',
+    this.language = '',
+    this.isPrivate = false,
+    this.updatedAt,
+  });
+
+  final String fullName;
+  final String owner;
+  final String name;
+  final String description;
+  final String defaultBranch;
+  final String cloneUrl;
+  final String htmlUrl;
+  final String language;
+  final bool isPrivate;
+  final DateTime? updatedAt;
+
+  factory GitHubRepo.fromJson(Map<String, dynamic> j) {
+    final full = asStr(j['full_name'] ?? j['fullName']);
+    final ownerMap = asMapOrNull(j['owner']);
+    final parsedOwner = ownerMap != null
+        ? asStr(ownerMap['login'])
+        : (full.contains('/') ? full.split('/').first : asStr(j['owner']));
+    final parsedName = asStr(j['name'], full.contains('/') ? full.split('/').last : '');
+    final rawUpdated = j['updated_at'] ?? j['updatedAt'];
+    DateTime? updated;
+    if (rawUpdated is String && rawUpdated.isNotEmpty) {
+      updated = DateTime.tryParse(rawUpdated);
+    } else if (rawUpdated != null) {
+      updated = dateFromMsOrNull(rawUpdated);
+    }
+    return GitHubRepo(
+      fullName: full.isNotEmpty ? full : '$parsedOwner/$parsedName',
+      owner: parsedOwner,
+      name: parsedName,
+      description: asStr(j['description']),
+      defaultBranch: asStr(j['default_branch'] ?? j['defaultBranch'], 'main'),
+      cloneUrl: asStr(j['clone_url'] ?? j['cloneUrl']),
+      htmlUrl: asStr(j['html_url'] ?? j['htmlUrl']),
+      language: asStr(j['language']),
+      isPrivate: asBool(j['private'] ?? j['isPrivate']),
+      updatedAt: updated,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'full_name': fullName,
+    'owner': owner,
+    'name': name,
+    'description': description,
+    'default_branch': defaultBranch,
+    'clone_url': cloneUrl,
+    'html_url': htmlUrl,
+    'language': language,
+    'private': isPrivate,
+    'updated_at': updatedAt?.toIso8601String(),
+  };
 }
 
 const _keep = Object();

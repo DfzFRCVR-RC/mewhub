@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../../ai/provider_config.dart';
 import '../../core/i18n.dart';
+import '../../data/settings.dart';
 import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../theme.dart';
@@ -150,24 +151,31 @@ class WorkSyncOverviewPage extends StatelessWidget {
         ],
       ),
       body: nodes.isEmpty
-          ? EmptyState(
-              icon: Icons.vpn_key_outlined,
-              title: t('暂无已连接的远端工作节点', 'No remote work nodes yet'),
-              subtitle: t(
-                '连接至少一台公网服务器后，即可在此统一管理跨节点密钥同步、冲突解决与一键吊销。',
-                'Connect a server to manage cross-node secret sync, conflicts, and global revocation.',
-              ),
-              action: FilledButton.icon(
-                key: const ValueKey('sync-overview-connect-btn'),
-                onPressed: () =>
-                    Navigator.of(context).push(MewPageRoute<void>(builder: (_) => const WorkNodeConnectPage())),
-                icon: const Icon(Icons.add_link_rounded),
-                label: Text(t('添加工作节点', 'Add work node')),
-              ),
+          ? ListView(
+              padding: const EdgeInsets.only(bottom: 44),
+              children: [
+                _buildGithubSyncGroup(context, settings.work, scheme, mew),
+                EmptyState(
+                  icon: Icons.vpn_key_outlined,
+                  title: t('暂无已连接的远端工作节点', 'No remote work nodes yet'),
+                  subtitle: t(
+                    '连接至少一台公网服务器后，即可在此统一管理跨节点密钥同步、冲突解决与一键吊销。',
+                    'Connect a server to manage cross-node secret sync, conflicts, and global revocation.',
+                  ),
+                  action: FilledButton.icon(
+                    key: const ValueKey('sync-overview-connect-btn'),
+                    onPressed: () =>
+                        Navigator.of(context).push(MewPageRoute<void>(builder: (_) => const WorkNodeConnectPage())),
+                    icon: const Icon(Icons.add_link_rounded),
+                    label: Text(t('添加工作节点', 'Add work node')),
+                  ),
+                ),
+              ],
             )
           : ListView(
               padding: const EdgeInsets.only(bottom: 44),
               children: [
+                _buildGithubSyncGroup(context, settings.work, scheme, mew),
                 if (allConflicts.isNotEmpty)
                   SettingsGroup(
                     index: 0,
@@ -293,6 +301,52 @@ class WorkSyncOverviewPage extends StatelessWidget {
                 ),
               ],
             ),
+    );
+  }
+
+  Widget _buildGithubSyncGroup(
+    BuildContext context,
+    WorkPreferences workPrefs,
+    ColorScheme scheme,
+    MewThemeColors mew,
+  ) {
+    final ghUser = workPrefs.githubUsername.trim();
+    final connected = ghUser.isNotEmpty;
+    final syncOn = workPrefs.syncGithubTokenToNodes;
+    return SettingsGroup(
+      index: 0,
+      title: t('GitHub 凭据同步', 'GitHub credential sync'),
+      children: [
+        ListTile(
+          key: const ValueKey('sync-overview-github-tile'),
+          leading: IconBadge(Icons.code_rounded, color: connected ? mew.success : scheme.primary),
+          title: Text(t('GitHub PAT 与仓库权限', 'GitHub PAT & repo access')),
+          subtitle: Text(
+            connected
+                ? t(
+                    '@$ghUser · ${syncOn ? '端到端加密同步已开启' : '仅本地保存'} · ${workPrefs.githubDefaultCloneDir}',
+                    '@$ghUser · ${syncOn ? 'E2EE sync enabled' : 'Local only'} · ${workPrefs.githubDefaultCloneDir}',
+                  )
+                : t('尚未连接 GitHub，点击配置 PAT', 'Not connected — tap to configure PAT'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              MewPillBadge(
+                label: connected ? (syncOn ? t('同步中', 'Synced') : t('仅本地', 'Local')) : t('未配置', 'Unset'),
+                color: connected ? (syncOn ? mew.success : scheme.onSurfaceVariant) : scheme.onSurfaceVariant,
+                dot: connected && syncOn,
+                compact: true,
+              ),
+              const SizedBox(width: 4),
+              const Icon(Icons.chevron_right_rounded),
+            ],
+          ),
+          onTap: () => Navigator.of(context).pushNamed('/work/github'),
+        ),
+      ],
     );
   }
 }

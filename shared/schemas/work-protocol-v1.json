@@ -11,7 +11,15 @@
     },
     "ApprovalPolicy": {
       "type": "string",
-      "enum": ["plan", "ask", "sandbox_auto"]
+      "enum": ["plan", "ask", "sandbox_auto", "full_bypass"]
+    },
+    "ReasoningEffort": {
+      "type": "string",
+      "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    },
+    "ExecutionTier": {
+      "type": "string",
+      "enum": ["standard", "ultra"]
     },
     "ApprovalDecision": {
       "type": "string",
@@ -44,6 +52,9 @@
     "EventType": {
       "type": "string",
       "enum": [
+        "session.created",
+        "session.updated",
+        "session.archived",
         "session.state_changed",
         "session.snapshot_reset",
         "checkpoint.created",
@@ -51,6 +62,7 @@
         "turn.steered",
         "turn.completed",
         "turn.interrupted",
+        "turn.failed",
         "context.compacted",
         "plan.updated",
         "reasoning.delta",
@@ -60,6 +72,11 @@
         "tool.started",
         "tool.output_delta",
         "tool.completed",
+        "agent.spawned",
+        "agent.updated",
+        "agent.output",
+        "agent.completed",
+        "agent.failed",
         "approval.requested",
         "approval.resolved",
         "user_input.requested",
@@ -68,6 +85,7 @@
         "workspace.git_changed",
         "artifact.updated",
         "preview.port_opened",
+        "preview.port_detected",
         "preview.port_closed",
         "terminal.chunk",
         "terminal.exited",
@@ -75,12 +93,18 @@
         "system.notice",
         "sync.conflict_detected",
         "pack.status_changed",
-        "pack.update_progress"
+        "pack.update_progress",
+        "pack.updated",
+        "pack.rolled_back"
       ]
     },
     "RpcMethod": {
       "type": "string",
       "enum": [
+        "session.create",
+        "session.list",
+        "session.update",
+        "session.archive",
         "session.subscribe",
         "session.unsubscribe",
         "session.fork",
@@ -89,6 +113,9 @@
         "turn.start",
         "turn.steer",
         "turn.interrupt",
+        "agent.list",
+        "agent.spawn",
+        "agent.cancel",
         "approval.respond",
         "user_input.respond",
         "terminal.attach",

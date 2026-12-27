@@ -24,9 +24,14 @@ import '../work/work_models.dart';
 /// keys, passwords, auth headers) are split out and kept in the platform
 /// keystore (iOS Keychain, Android Keystore-backed storage).
 class SettingsStore extends ChangeNotifier {
-  SettingsStore._(this._settings, {Map<String, WorkNodeSecrets>? workNodeSecrets, String? persistedWorkWebhookToken})
-    : _workNodeSecrets = workNodeSecrets ?? <String, WorkNodeSecrets>{},
-      _persistedWorkWebhookToken = persistedWorkWebhookToken ?? '';
+  SettingsStore._(
+    this._settings, {
+    Map<String, WorkNodeSecrets>? workNodeSecrets,
+    String? persistedWorkWebhookToken,
+    String? persistedGithubToken,
+  }) : _workNodeSecrets = workNodeSecrets ?? <String, WorkNodeSecrets>{},
+       _persistedWorkWebhookToken = persistedWorkWebhookToken ?? '',
+       _persistedGithubToken = persistedGithubToken ?? '';
 
   static const _secretsKey = 'mewhub.secrets.v1';
   static const _workSecretsKey = 'mewhub.work.secrets.v1';
@@ -38,6 +43,7 @@ class SettingsStore extends ChangeNotifier {
   AppSettings get value => _settings;
   final Map<String, WorkNodeSecrets> _workNodeSecrets;
   String _persistedWorkWebhookToken;
+  String _persistedGithubToken;
   Timer? _saveTimer;
   Future<void> _flushQueue = Future<void>.value();
   Future<void> _workSecretsQueue = Future<void>.value();
@@ -65,6 +71,7 @@ class SettingsStore extends ChangeNotifier {
       for (final entry in rawNodes.entries) entry.key: WorkNodeSecrets.fromJson(asMap(entry.value)),
     };
     final webhookToken = asStr(workSecrets['webhookToken']);
+    final githubToken = asStr(workSecrets['githubToken']);
 
     var s = _injectSecrets(AppSettings.fromJson(json), secrets);
     if (webhookToken.isNotEmpty) {
@@ -72,7 +79,12 @@ class SettingsStore extends ChangeNotifier {
         work: s.work.copyWith(globalWebhook: s.work.globalWebhook.copyWith(token: webhookToken)),
       );
     }
-    final store = SettingsStore._(s, workNodeSecrets: nodeSecrets, persistedWorkWebhookToken: webhookToken);
+    final store = SettingsStore._(
+      s,
+      workNodeSecrets: nodeSecrets,
+      persistedWorkWebhookToken: webhookToken,
+      persistedGithubToken: githubToken,
+    );
     store._applyRuntime();
     return store;
   }
@@ -233,6 +245,7 @@ class SettingsStore extends ChangeNotifier {
   Future<void> _persistWorkSecrets() {
     final payload = jsonEncode({
       'webhookToken': _persistedWorkWebhookToken,
+      'githubToken': _persistedGithubToken,
       'nodes': {for (final entry in _workNodeSecrets.entries) entry.key: entry.value.toJson()},
     });
     final write = _workSecretsQueue.then((_) async {
@@ -291,16 +304,33 @@ class SettingsStore extends ChangeNotifier {
   /// Clears the stored global Work Mode webhook token.
   Future<void> deleteWorkWebhookToken() => saveWorkWebhookToken('');
 
-  /// Removes all Work Mode node credentials and webhook token from `mewhub.work.secrets.v1`.
+  /// Cached GitHub Personal Access Token loaded from `mewhub.work.secrets.v1`.
+  String get githubToken => _persistedGithubToken;
+
+  /// Reads the GitHub Personal Access Token from `mewhub.work.secrets.v1`.
+  Future<String> getGithubToken() async {
+    await _workSecretsQueue;
+    return _persistedGithubToken;
+  }
+
+  /// Persists the GitHub Personal Access Token exclusively inside `mewhub.work.secrets.v1`.
+  Future<void> saveGithubToken(String token) async {
+    _persistedGithubToken = token.trim();
+    notifyListeners();
+    await _persistWorkSecrets();
+  }
+
+  /// Removes all Work Mode node credentials, webhook token, and GitHub PAT from `mewhub.work.secrets.v1`.
   Future<void> clearAllWorkSecrets() async {
     _workNodeSecrets.clear();
     _persistedWorkWebhookToken = '';
+    _persistedGithubToken = '';
     if (_settings.work.globalWebhook.token.isNotEmpty) {
       _settings = _settings.copyWith(
         work: _settings.work.copyWith(globalWebhook: _settings.work.globalWebhook.copyWith(token: '')),
       );
-      notifyListeners();
     }
+    notifyListeners();
     await _persistWorkSecrets();
   }
 

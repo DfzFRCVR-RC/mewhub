@@ -14,6 +14,12 @@ class WorkReducedState {
     this.previewPorts = const [],
     this.artifacts = const [],
     this.checkpoints = const [],
+    this.agents = const [],
+    this.activeAgentCount = 0,
+    this.totalFilesChanged = 0,
+    this.totalAdditions = 0,
+    this.totalDeletions = 0,
+    this.activeReasoningEffort = '',
     this.sessionState = WorkSessionState.idle,
     this.totalInputTokens = 0,
     this.totalOutputTokens = 0,
@@ -31,6 +37,12 @@ class WorkReducedState {
   final List<WorkPreviewPort> previewPorts;
   final List<WorkArtifact> artifacts;
   final List<WorkCheckpoint> checkpoints;
+  final List<WorkAgentInfo> agents;
+  final int activeAgentCount;
+  final int totalFilesChanged;
+  final int totalAdditions;
+  final int totalDeletions;
+  final String activeReasoningEffort;
   final WorkSessionState sessionState;
   final int totalInputTokens;
   final int totalOutputTokens;
@@ -76,6 +88,7 @@ abstract final class WorkEventReducer {
     final artifactsById = <String, WorkArtifact>{};
     final artifactEntryIndex = <String, int>{};
     final checkpoints = <WorkCheckpoint>[];
+    final agentsById = <String, WorkAgentInfo>{};
 
     final reasoningIndexByKey = <String, int>{};
     final messageIndexByKey = <String, int>{};
@@ -85,6 +98,10 @@ abstract final class WorkEventReducer {
     final suppressedEntryIndices = <int>{};
 
     var sessionState = WorkSessionState.idle;
+    var activeReasoningEffort = '';
+    int? explicitFilesChanged;
+    int? explicitAdditions;
+    int? explicitDeletions;
     var totalInputTokens = 0;
     var totalOutputTokens = 0;
     var totalCachedTokens = 0;
@@ -184,6 +201,31 @@ abstract final class WorkEventReducer {
           for (final f in snapFiles) {
             diffsByPath[f.path] = f;
           }
+          if (p.containsKey('files_changed') || p.containsKey('filesChanged')) {
+            explicitFilesChanged = asIntOrNull(p['files_changed'] ?? p['filesChanged']);
+          }
+          if (p.containsKey('total_additions') || p.containsKey('additions')) {
+            explicitAdditions = asIntOrNull(p['total_additions'] ?? p['additions']);
+          }
+          if (p.containsKey('total_deletions') || p.containsKey('deletions')) {
+            explicitDeletions = asIntOrNull(p['total_deletions'] ?? p['deletions']);
+          }
+          final snapEffort = asStr(
+            p['reasoning_effort'] ??
+                p['reasoningEffort'] ??
+                snapSession['reasoning_effort'] ??
+                snapSession['reasoningEffort'],
+          ).trim();
+          if (snapEffort.isNotEmpty) {
+            activeReasoningEffort = snapEffort;
+          }
+          for (final rawAgent in asList(p['agents'])) {
+            if (rawAgent is! Map) continue;
+            final agent = WorkAgentInfo.fromJson(asMap(rawAgent), sessionId: ev.sessionId);
+            if (agent.agentId.isNotEmpty) {
+              agentsById[agent.agentId] = agent;
+            }
+          }
           for (final rawPort in asList(p['preview_ports'])) {
             if (rawPort is! Map) continue;
             final port = WorkPreviewPort.fromJson(asMap(rawPort), openedAtMs: ev.tsMs);
@@ -245,6 +287,10 @@ abstract final class WorkEventReducer {
 
         case 'turn.started':
           sessionState = WorkSessionState.running;
+          final effort = asStr(p['reasoning_effort'] ?? p['reasoningEffort']).trim();
+          if (effort.isNotEmpty) {
+            activeReasoningEffort = effort;
+          }
           final clientMsgId = asStrOrNull(p['client_msg_id'] ?? p['clientMsgId']);
           final hadClientMsgId =
               clientMsgId != null && clientMsgId.isNotEmpty && seenClientMsgIds.contains(clientMsgId);
@@ -371,6 +417,8 @@ abstract final class WorkEventReducer {
         case 'thinking.delta':
           final key = ev.itemId ?? '${ev.turnId ?? ''}:reasoning';
           final delta = asStr(p['delta'] ?? p['text']);
+          final effort = asStr(p['reasoning_effort'] ?? p['reasoningEffort']).trim();
+          final resolvedEffort = effort.isNotEmpty ? effort : activeReasoningEffort;
           final existingIdx = reasoningIndexByKey[key];
           if (existingIdx != null && entries[existingIdx] is ReasoningEntry) {
             final prev = entries[existingIdx] as ReasoningEntry;
@@ -383,6 +431,7 @@ abstract final class WorkEventReducer {
               text: '${prev.text}$delta',
               completed: prev.completed,
               durationMs: prev.durationMs,
+              reasoningEffort: resolvedEffort.isNotEmpty ? resolvedEffort : prev.reasoningEffort,
             );
           } else {
             reasoningIndexByKey[key] = entries.length;
@@ -394,6 +443,7 @@ abstract final class WorkEventReducer {
                 tsMs: ev.tsMs,
                 itemId: ev.itemId,
                 text: delta,
+                reasoningEffort: resolvedEffort,
               ),
             );
           }
@@ -403,6 +453,8 @@ abstract final class WorkEventReducer {
           final key = ev.itemId ?? '${ev.turnId ?? ''}:reasoning';
           final finalText = asStr(p['text']);
           final durationMs = asIntOrNull(p['duration_ms'] ?? p['durationMs']);
+          final effort = asStr(p['reasoning_effort'] ?? p['reasoningEffort']).trim();
+          final resolvedEffort = effort.isNotEmpty ? effort : activeReasoningEffort;
           final existingIdx = reasoningIndexByKey[key];
           if (existingIdx != null && entries[existingIdx] is ReasoningEntry) {
             final prev = entries[existingIdx] as ReasoningEntry;
@@ -415,6 +467,7 @@ abstract final class WorkEventReducer {
               text: finalText.isNotEmpty ? finalText : prev.text,
               completed: true,
               durationMs: durationMs ?? (ev.tsMs - prev.tsMs).clamp(0, 1 << 30),
+              reasoningEffort: resolvedEffort.isNotEmpty ? resolvedEffort : prev.reasoningEffort,
             );
           } else if (finalText.isNotEmpty) {
             reasoningIndexByKey[key] = entries.length;
@@ -428,6 +481,7 @@ abstract final class WorkEventReducer {
                 text: finalText,
                 completed: true,
                 durationMs: durationMs,
+                reasoningEffort: resolvedEffort,
               ),
             );
           }
@@ -437,6 +491,8 @@ abstract final class WorkEventReducer {
           final delta = asStr(p['delta'] ?? p['text']);
           if (delta.isNotEmpty) clearRetrying(ev.turnId);
           final modelId = asStrOrNull(p['model_id'] ?? p['modelId']);
+          final effort = asStr(p['reasoning_effort'] ?? p['reasoningEffort']).trim();
+          final resolvedEffort = effort.isNotEmpty ? effort : activeReasoningEffort;
           final existingIdx = messageIndexByKey[key];
           if (existingIdx != null && entries[existingIdx] is AssistantMessageEntry) {
             final prev = entries[existingIdx] as AssistantMessageEntry;
@@ -449,6 +505,7 @@ abstract final class WorkEventReducer {
               text: '${prev.text}$delta',
               completed: prev.completed,
               modelId: modelId ?? prev.modelId,
+              reasoningEffort: resolvedEffort.isNotEmpty ? resolvedEffort : prev.reasoningEffort,
             );
           } else {
             messageIndexByKey[key] = entries.length;
@@ -461,6 +518,7 @@ abstract final class WorkEventReducer {
                 itemId: ev.itemId,
                 text: delta,
                 modelId: modelId,
+                reasoningEffort: resolvedEffort,
               ),
             );
           }
@@ -469,6 +527,8 @@ abstract final class WorkEventReducer {
           final key = ev.itemId ?? '${ev.turnId ?? ''}:message';
           final finalText = asStr(p['text']);
           final modelId = asStrOrNull(p['model_id'] ?? p['modelId']);
+          final effort = asStr(p['reasoning_effort'] ?? p['reasoningEffort']).trim();
+          final resolvedEffort = effort.isNotEmpty ? effort : activeReasoningEffort;
           final existingIdx = messageIndexByKey[key];
           if (finalText.isNotEmpty || existingIdx != null) clearRetrying(ev.turnId);
           if (existingIdx != null && entries[existingIdx] is AssistantMessageEntry) {
@@ -482,6 +542,7 @@ abstract final class WorkEventReducer {
               text: finalText.isNotEmpty ? finalText : prev.text,
               completed: true,
               modelId: modelId ?? prev.modelId,
+              reasoningEffort: resolvedEffort.isNotEmpty ? resolvedEffort : prev.reasoningEffort,
             );
           } else {
             messageIndexByKey[key] = entries.length;
@@ -495,6 +556,7 @@ abstract final class WorkEventReducer {
                 text: finalText,
                 completed: true,
                 modelId: modelId,
+                reasoningEffort: resolvedEffort,
               ),
             );
           }
@@ -655,6 +717,28 @@ abstract final class WorkEventReducer {
           for (final file in files) {
             diffsByPath[file.path] = file;
           }
+          final hasExplicitSummary =
+              p.containsKey('files_changed') ||
+              p.containsKey('filesChanged') ||
+              p.containsKey('total_additions') ||
+              p.containsKey('additions') ||
+              p.containsKey('total_deletions') ||
+              p.containsKey('deletions');
+          if (hasExplicitSummary) {
+            if (p.containsKey('files_changed') || p.containsKey('filesChanged')) {
+              explicitFilesChanged = asIntOrNull(p['files_changed'] ?? p['filesChanged']);
+            }
+            if (p.containsKey('total_additions') || p.containsKey('additions')) {
+              explicitAdditions = asIntOrNull(p['total_additions'] ?? p['additions']);
+            }
+            if (p.containsKey('total_deletions') || p.containsKey('deletions')) {
+              explicitDeletions = asIntOrNull(p['total_deletions'] ?? p['deletions']);
+            }
+          } else if (files.isNotEmpty) {
+            explicitFilesChanged = null;
+            explicitAdditions = null;
+            explicitDeletions = null;
+          }
           if (files.isNotEmpty) {
             final rawBlast = asMapOrNull(p['blast_radius'] ?? p['blastRadius']);
             final blast = rawBlast == null ? null : WorkBlastRadius.fromJson(rawBlast);
@@ -792,6 +876,80 @@ abstract final class WorkEventReducer {
               code: code,
             ),
           );
+
+        case 'agent.spawned':
+        case 'agent.updated':
+        case 'agent.output':
+        case 'agent.completed':
+        case 'agent.failed':
+          final rawAgent = p['agent'] is Map ? asMap(p['agent']) : p;
+          final parsed = WorkAgentInfo.fromJson(rawAgent, sessionId: ev.sessionId);
+          final agentId = parsed.agentId.isNotEmpty
+              ? parsed.agentId
+              : asStr(p['agent_id'] ?? p['agentId'] ?? ev.itemId, ev.eventId);
+          final existing = agentsById[agentId];
+          final defaultStatus = switch (ev.type) {
+            'agent.completed' => 'completed',
+            'agent.failed' => 'failed',
+            _ => existing?.status ?? 'running',
+          };
+          final incomingStatus = asStr(rawAgent['status']).trim();
+          final resolvedStatus = (ev.type == 'agent.completed' || ev.type == 'agent.failed')
+              ? (incomingStatus.isNotEmpty ? incomingStatus : defaultStatus)
+              : (incomingStatus.isNotEmpty ? incomingStatus : defaultStatus);
+          final previewChunk = asStr(
+            rawAgent['output_preview'] ?? rawAgent['outputPreview'] ?? p['output'] ?? p['delta'],
+          );
+          final mergedOutput = ev.type == 'agent.output' && rawAgent['output_preview'] == null && p['delta'] != null
+              ? '${existing?.outputPreview ?? ''}$previewChunk'
+              : (previewChunk.isNotEmpty ? previewChunk : (existing?.outputPreview ?? ''));
+          final mergedAgent = WorkAgentInfo(
+            agentId: agentId,
+            sessionId: parsed.sessionId.isNotEmpty ? parsed.sessionId : (existing?.sessionId ?? ev.sessionId),
+            turnId: parsed.turnId.isNotEmpty ? parsed.turnId : (ev.turnId ?? existing?.turnId ?? ''),
+            parentAgentId: parsed.parentAgentId.isNotEmpty ? parsed.parentAgentId : (existing?.parentAgentId ?? ''),
+            name: rawAgent['name'] != null && parsed.name.isNotEmpty
+                ? parsed.name
+                : (existing?.name.isNotEmpty == true ? existing!.name : parsed.name),
+            role: rawAgent['role'] != null && parsed.role.isNotEmpty
+                ? parsed.role
+                : (existing?.role.isNotEmpty == true ? existing!.role : parsed.role),
+            status: resolvedStatus,
+            modelRef: parsed.modelRef.isNotEmpty ? parsed.modelRef : (existing?.modelRef ?? ''),
+            reasoningEffort: parsed.reasoningEffort.isNotEmpty
+                ? parsed.reasoningEffort
+                : (existing?.reasoningEffort ?? activeReasoningEffort),
+            taskSummary: parsed.taskSummary.isNotEmpty ? parsed.taskSummary : (existing?.taskSummary ?? ''),
+            currentAction: parsed.currentAction.isNotEmpty ? parsed.currentAction : (existing?.currentAction ?? ''),
+            outputPreview: mergedOutput,
+            tokensUsed: parsed.tokensUsed > 0 ? parsed.tokensUsed : (existing?.tokensUsed ?? 0),
+            startedAtMs: parsed.startedAtMs > 0
+                ? parsed.startedAtMs
+                : (existing != null && existing.startedAtMs > 0 ? existing.startedAtMs : ev.tsMs),
+            updatedAtMs: parsed.updatedAtMs > 0 ? parsed.updatedAtMs : ev.tsMs,
+            completedAtMs: (ev.type == 'agent.completed' || ev.type == 'agent.failed')
+                ? (parsed.completedAtMs ?? ev.tsMs)
+                : (parsed.completedAtMs ?? existing?.completedAtMs),
+          );
+          agentsById[agentId] = mergedAgent;
+          if (ev.type == 'agent.spawned' || ev.type == 'agent.completed' || ev.type == 'agent.failed') {
+            final msg = asStr(
+              p['message'] ??
+                  p['error'] ??
+                  (ev.type == 'agent.spawned' ? mergedAgent.taskSummary : mergedAgent.outputPreview),
+            );
+            entries.add(
+              AgentActivityEntry(
+                id: 'agent:${ev.eventId}',
+                turnId: ev.turnId ?? (mergedAgent.turnId.isEmpty ? null : mergedAgent.turnId),
+                seq: ev.seq,
+                tsMs: ev.tsMs,
+                agent: mergedAgent,
+                eventType: ev.type,
+                message: msg,
+              ),
+            );
+          }
       }
     }
 
@@ -827,16 +985,34 @@ abstract final class WorkEventReducer {
 
     final allApprovals = approvalsById.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
     final pendingApprovals = allApprovals.where((a) => a.isPending).toList();
+    final diffs = diffsByPath.values.toList();
+    final summedAdditions = diffs.fold<int>(0, (sum, f) => sum + f.additions);
+    final summedDeletions = diffs.fold<int>(0, (sum, f) => sum + f.deletions);
+    final totalFilesChanged = explicitFilesChanged ?? diffs.length;
+    final totalAdditions = explicitAdditions ?? summedAdditions;
+    final totalDeletions = explicitDeletions ?? summedDeletions;
+    final agents = agentsById.values.toList()
+      ..sort((a, b) {
+        final cmp = a.startedAtMs.compareTo(b.startedAtMs);
+        return cmp != 0 ? cmp : a.agentId.compareTo(b.agentId);
+      });
+    final activeAgentCount = agents.where((a) => a.isActive).length;
 
     return WorkReducedState(
       entries: finalEntries,
       planSteps: planSteps,
       pendingApprovals: pendingApprovals,
       allApprovals: allApprovals,
-      diffs: diffsByPath.values.toList(),
+      diffs: diffs,
       previewPorts: previewPortsById.values.toList(),
       artifacts: artifactsById.values.toList(),
       checkpoints: checkpoints,
+      agents: agents,
+      activeAgentCount: activeAgentCount,
+      totalFilesChanged: totalFilesChanged,
+      totalAdditions: totalAdditions,
+      totalDeletions: totalDeletions,
+      activeReasoningEffort: activeReasoningEffort,
       sessionState: sessionState,
       totalInputTokens: totalInputTokens,
       totalOutputTokens: totalOutputTokens,

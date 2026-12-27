@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../../core/i18n.dart';
 import '../../state/settings_store.dart';
@@ -11,23 +12,28 @@ import '../chat/map_swipe.dart';
 import '../chat/model_picker.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'agents_inspector_sheet.dart';
 import 'approval_dock.dart';
 import 'diff_reviewer_sheet.dart';
 import 'file_tree_pane.dart';
 import 'mission_plan_pill.dart';
+import 'skills_manager_sheet.dart';
 import 'work_composer.dart';
 import 'work_header.dart';
 import 'work_node_detail_page.dart';
+import 'work_node_switcher_popover.dart';
 import 'work_onboarding_card.dart';
+import 'work_project_sheets.dart';
 import 'work_tool_cards.dart';
 
-/// Main Antigravity ("哈基米") agentic workspace stage for MewHub v2.0.0.
+/// Main Antigravity ("哈基米") agentic workspace stage for MewHub v2.1.0.
 ///
 /// Adapts across three responsive form factors:
-/// - Phone portrait (`<600dp`): single-column timeline + sticky [MissionPlanPill]
-///   + floating [ApprovalDock]/[WorkComposer], with [MapSwipe] left-swipe
-///   revealing the full-screen Work Inspector (Diff / Files / Terminal).
+/// - Phone portrait (`<600dp`): single-column timeline + telemetry bar + sticky
+///   [MissionPlanPill] + floating [ApprovalDock]/[WorkComposer], with [MapSwipe]
+///   left-swipe revealing the full-screen Work Inspector (Diff / Files / Terminal).
 /// - Landscape / foldable (`600–899dp`): 55/45 split Timeline + Inspector.
 /// - Tablet / desktop (`>=900dp`): embedded dual-mode [ChatDrawer] + Timeline
 ///   + permanent right-side Inspector.
@@ -94,6 +100,17 @@ class _WorkPageState extends State<WorkPage> {
     });
   }
 
+  bool _isNoProjectPath(String path) {
+    final trimmed = path.trim();
+    return trimmed.isEmpty || trimmed == '_none';
+  }
+
+  String _formatWorkspaceLabel(String workspacePath, String workspaceName) {
+    if (_isNoProjectPath(workspacePath)) return t('无项目', 'No Project');
+    if (workspaceName.trim().isNotEmpty) return workspaceName.trim();
+    return workspacePath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? workspacePath;
+  }
+
   Future<WorkSessionController?> _ensureActiveController(WorkAppState work) async {
     final existing = work.activeSessionController;
     if (existing != null) return existing;
@@ -151,17 +168,179 @@ class _WorkPageState extends State<WorkPage> {
     }
     final node = work.activeNode;
     final transport = node == null ? null : work.transportForNode(node.id);
-    final workspaceId = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '.';
+    final workspaceId = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '';
+    final isNoProject = _isNoProjectPath(workspaceId);
+    final effectiveWid = isNoProject ? '.' : workspaceId;
     await showDiffReviewerSheet(
       context,
       files: files,
       initialPath: initialPath,
       onRevertHunk: transport == null
           ? null
-          : (path, hunkIndex) => transport.revertHunk(workspaceId, path: path, hunkIndex: hunkIndex),
-      onRefresh: transport == null ? null : () => transport.gitDiff(workspaceId),
+          : (path, hunkIndex) => transport.revertHunk(effectiveWid, path: path, hunkIndex: hunkIndex),
+      onRefresh: transport == null ? null : () => transport.gitDiff(effectiveWid),
       onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
+      onOpenGitWorkflow: isNoProject ? null : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
     );
+  }
+
+  Future<void> _updateReasoningEffort(
+    WorkAppState work,
+    WorkSessionController? controller,
+    WorkNode activeNode,
+    WorkReasoningEffort effort,
+  ) async {
+    if (controller != null) {
+      await controller.updateReasoningEffort(effort);
+    } else {
+      await work.saveNode(activeNode.copyWith(defaultReasoningEffort: effort));
+    }
+  }
+
+  Future<void> _updateExecutionTier(
+    WorkAppState work,
+    WorkSessionController? controller,
+    WorkNode activeNode,
+    WorkExecutionTier tier,
+  ) async {
+    if (controller != null) {
+      await controller.updateExecutionTier(tier);
+    } else {
+      await work.saveNode(activeNode.copyWith(defaultExecutionTier: tier));
+    }
+  }
+
+  Future<void> _openSkillsManager(WorkAppState work, String workspacePath) async {
+    _dismissFocus();
+    final isNoProject = _isNoProjectPath(workspacePath);
+    await showSkillsManagerSheet(
+      context,
+      work: work,
+      workspaceId: isNoProject ? null : workspacePath,
+      onInsertSkill: (token) {
+        _composerKey.currentState?.insertInline(token);
+      },
+    );
+  }
+
+  Future<void> _exportTranscriptMarkdown(WorkAppState work, WorkSessionController? controller) async {
+    if (controller == null) return;
+    final session = controller.session;
+    final nodeName = work.activeNode?.name ?? '';
+    final wsLabel = _formatWorkspaceLabel(session.workspacePath, session.workspaceName);
+    final title = session.title.isNotEmpty ? session.title : t('工作区任务记录', 'Work Task Transcript');
+    final buf = StringBuffer()
+      ..writeln('# $title')
+      ..writeln()
+      ..writeln('- **Node**: ${nodeName.isEmpty ? '-' : nodeName}')
+      ..writeln('- **Workspace**: $wsLabel')
+      ..writeln(session.gitBranch.isNotEmpty ? '- **Branch**: `${session.gitBranch}`' : '- **Branch**: -')
+      ..writeln('- **Policy**: `${session.approvalPolicy.wire}`')
+      ..writeln('- **Reasoning Effort**: `${controller.activeReasoningEffort}`')
+      ..writeln('- **Execution Tier**: `${session.executionTier.wire}`')
+      ..writeln();
+
+    for (final entry in controller.entries) {
+      switch (entry) {
+        case UserPromptEntry():
+          buf
+            ..writeln('## User')
+            ..writeln()
+            ..writeln(entry.text)
+            ..writeln();
+        case ReasoningEntry():
+          if (entry.text.trim().isNotEmpty) {
+            final label = entry.reasoningEffort.isNotEmpty ? ' (${entry.reasoningEffort})' : '';
+            buf
+              ..writeln('<details><summary>Reasoning$label</summary>')
+              ..writeln()
+              ..writeln(entry.text)
+              ..writeln()
+              ..writeln('</details>')
+              ..writeln();
+          }
+        case AssistantMessageEntry():
+          final model = entry.modelId?.isNotEmpty == true ? ' (${entry.modelId})' : '';
+          buf
+            ..writeln('## Assistant$model')
+            ..writeln()
+            ..writeln(entry.text)
+            ..writeln();
+        case ExplorationGroupEntry():
+          buf.writeln('> _Explored ${entry.group.calls.length} read-only ops_\n');
+        case ToolCallEntry():
+          final c = entry.call;
+          buf
+            ..writeln('### Tool: `${c.title.isNotEmpty ? c.title : c.kind}`')
+            ..writeln()
+            ..writeln(c.argsPreview.isNotEmpty ? '`${c.argsPreview}`' : '')
+            ..writeln();
+          if (c.output.trim().isNotEmpty) {
+            buf
+              ..writeln('```')
+              ..writeln(c.output.trim())
+              ..writeln('```')
+              ..writeln();
+          }
+        case ApprovalEntry():
+          buf.writeln('> **Approval** (${entry.request.riskLevel.wire}): ${entry.request.title}\n');
+        case DiffSummaryEntry():
+          buf.writeln(
+            '> **Diff Summary**: ${entry.files.length} files (+${entry.totalAdditions} / -${entry.totalDeletions})\n',
+          );
+        case ArtifactEntry():
+          buf.writeln('> **Artifact**: ${entry.artifact.title} (${entry.artifact.kind})\n');
+        case PreviewPortEntry():
+          buf.writeln('> **Preview Port**: :${entry.preview.port} ${entry.preview.previewUrl}\n');
+        case SystemNoticeEntry():
+          buf.writeln('> **${entry.severity.toUpperCase()}**: ${entry.message}\n');
+        case AgentActivityEntry():
+          buf.writeln('> **Agent [${entry.agent.role}] ${entry.agent.name}**: ${entry.eventType} ${entry.message}\n');
+      }
+    }
+
+    final md = buf.toString().trim();
+    try {
+      await SharePlus.instance.share(ShareParams(text: md, subject: title));
+    } catch (_) {
+      if (mounted) {
+        await copyText(context, md);
+        if (mounted) toast(context, t('已复制 Markdown 记录到剪贴板', 'Markdown transcript copied to clipboard'));
+      }
+    }
+  }
+
+  Future<void> _forkCurrentSession(WorkAppState work, WorkSessionController? controller) async {
+    if (controller == null) return;
+    try {
+      await work.forkSession(controller.session.id);
+      if (mounted) toast(context, t('已分叉创建新任务', 'Forked task session'));
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    }
+  }
+
+  Future<void> _topUpSessionBudget(WorkAppState work, WorkSessionController? controller) async {
+    _dismissFocus();
+    final node = work.activeNode;
+    final transport = node == null ? null : work.transportForNode(node.id);
+    if (controller == null || transport == null || !transport.isConnected) {
+      toast(context, t('节点离线，无法追加预算', 'Node offline; cannot top up budget'), error: true);
+      return;
+    }
+    final delta = await showDialog<double>(context: context, builder: (ctx) => const _BudgetTopUpDialog());
+    if (delta == null || delta <= 0 || !mounted) return;
+    try {
+      await transport.topUpSessionBudget(controller.session.id, delta);
+      if (mounted) {
+        toast(
+          context,
+          t('已追加 \$${delta.toStringAsFixed(2)} 任务预算', 'Added \$${delta.toStringAsFixed(2)} to session budget'),
+        );
+      }
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    }
   }
 
   Future<void> _showKillSwitchSheet(WorkAppState work, WorkSessionController? controller) async {
@@ -337,13 +516,16 @@ class _WorkPageState extends State<WorkPage> {
     _dismissFocus();
     final node = work.activeNode;
     final transport = node == null ? null : work.transportForNode(node.id);
-    List<WorkWorkspaceInfo> workspaces = const [];
+    var workspaces = work.activeWorkspaces;
     if (transport != null && transport.isConnected) {
       try {
         workspaces = await transport.listWorkspaces();
       } catch (_) {}
     }
     if (!mounted) return;
+    final currentWorkspace = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '';
+    final isCurrentNoProject = _isNoProjectPath(currentWorkspace);
+
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -361,9 +543,43 @@ class _WorkPageState extends State<WorkPage> {
                 style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 12),
-              Text(
-                t('远端节点', 'Remote Node'),
-                style: Theme.of(ctx).textTheme.labelMedium?.copyWith(color: Theme.of(ctx).colorScheme.primary),
+              Row(
+                children: [
+                  Text(
+                    t('远端节点', 'Remote Node'),
+                    style: Theme.of(ctx).textTheme.labelMedium?.copyWith(color: Theme.of(ctx).colorScheme.primary),
+                  ),
+                  const Spacer(),
+                  Builder(
+                    builder: (anchorCtx) => TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      onPressed: () {
+                        final box = anchorCtx.findRenderObject();
+                        final rect = box is RenderBox && box.hasSize
+                            ? (box.localToGlobal(Offset.zero) & box.size)
+                            : Rect.fromCenter(
+                                center: Offset(MediaQuery.sizeOf(context).width / 2, 120),
+                                width: 120,
+                                height: 36,
+                              );
+                        Navigator.pop(ctx);
+                        unawaited(
+                          showWorkNodeSwitcherPopover(
+                            context,
+                            anchorRect: rect,
+                            work: work,
+                            switchToWorkModeOnSelect: false,
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.swap_horiz_rounded, size: 16),
+                      label: Text(t('快速切换', 'Switch'), style: const TextStyle(fontSize: 12)),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 6),
               Wrap(
@@ -380,7 +596,7 @@ class _WorkPageState extends State<WorkPage> {
                       },
                     ),
                   ActionChip(
-                    avatar: const Icon(Icons.add_rounded, size: 16),
+                    avatar: const Icon(Icons.dns_outlined, size: 16),
                     label: Text(t('管理节点', 'Manage')),
                     onPressed: () {
                       Navigator.pop(ctx);
@@ -389,31 +605,73 @@ class _WorkPageState extends State<WorkPage> {
                   ),
                 ],
               ),
-              if (workspaces.isNotEmpty) ...[
-                const SizedBox(height: 14),
-                Text(
-                  t('工作目录（点击新建任务）', 'Workspaces (tap to start task)'),
-                  style: Theme.of(ctx).textTheme.labelMedium?.copyWith(color: Theme.of(ctx).colorScheme.primary),
+              const SizedBox(height: 14),
+              Text(
+                t('项目与工作目录', 'Projects & Workspaces'),
+                style: Theme.of(ctx).textTheme.labelMedium?.copyWith(color: Theme.of(ctx).colorScheme.primary),
+              ),
+              const SizedBox(height: 6),
+              ListTile(
+                dense: true,
+                key: const ValueKey('context-no-project-tile'),
+                shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                selected: isCurrentNoProject,
+                leading: const Icon(Icons.all_inclusive_rounded, size: 19),
+                title: Text(
+                  t('无项目（临时模式）', 'No Project (Scratch Mode)'),
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
-                const SizedBox(height: 6),
-                for (final ws in workspaces)
-                  ListTile(
-                    dense: true,
-                    shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
-                    leading: const Icon(Icons.folder_outlined, size: 19),
-                    title: Text(ws.name, style: const TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text(
-                      [ws.path, if (ws.gitBranch.isNotEmpty) '⎇ ${ws.gitBranch}'].join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      unawaited(work.createSession(nodeId: node?.id, workspacePath: ws.path));
-                    },
+                subtitle: Text(t('不绑定 Git 仓库，适合快速问答与脚本', 'Standalone session without a Git repository')),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(work.createSession(nodeId: node?.id, workspacePath: '_none'));
+                },
+              ),
+              for (final ws in workspaces)
+                ListTile(
+                  dense: true,
+                  shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                  selected: ws.path == currentWorkspace,
+                  leading: const Icon(Icons.folder_outlined, size: 19),
+                  title: Text(ws.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                  subtitle: Text(
+                    [ws.path, if (ws.gitBranch.isNotEmpty) '⎇ ${ws.gitBranch}'].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    unawaited(work.createSession(nodeId: node?.id, workspacePath: ws.path));
+                  },
+                ),
+              ListTile(
+                dense: true,
+                key: const ValueKey('context-create-project-tile'),
+                shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                leading: Icon(Icons.create_new_folder_outlined, size: 19, color: Theme.of(ctx).colorScheme.primary),
+                title: Text(
+                  t('+ 新建项目 / 拉取 GitHub', '+ New project / Clone GitHub'),
+                  style: TextStyle(fontWeight: FontWeight.w600, color: Theme.of(ctx).colorScheme.primary),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  unawaited(showCreateProjectSheet(context, work));
+                },
+              ),
+              if (!isCurrentNoProject) ...[
+                const SizedBox(height: 6),
+                ListTile(
+                  shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+                  leading: const Icon(Icons.commit_rounded),
+                  title: Text(t('Git 工作流（提交 / 分支 / PR）', 'Git workflow (Commit / Branch / PR)')),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    unawaited(showGitWorkflowSheet(context, work, currentWorkspace));
+                  },
+                ),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 6),
               ListTile(
                 shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
                 leading: const Icon(Icons.auto_awesome_rounded),
@@ -483,6 +741,12 @@ class _WorkPageState extends State<WorkPage> {
   ) async {
     final node = work.activeNode;
     switch (action) {
+      case 'export':
+        await _exportTranscriptMarkdown(work, controller);
+      case 'fork':
+        await _forkCurrentSession(work, controller);
+      case 'topup':
+        await _topUpSessionBudget(work, controller);
       case 'inspector':
         if (!wideSplit) {
           setState(() => _inspectorOpen = !_inspectorOpen);
@@ -581,20 +845,35 @@ class _WorkPageState extends State<WorkPage> {
         final outbox = controller?.pendingOutbox ?? const <WorkOutboxItem>[];
         final sessionState = controller?.sessionState ?? session?.state ?? WorkSessionState.idle;
         final isRunning = controller?.isRunning ?? sessionState.isActive;
-        final workspacePath = session?.workspacePath ?? activeNode?.defaultWorkspace ?? '.';
-        final workspaceLabel = workspacePath.split('/').where((s) => s.isNotEmpty).lastOrNull ?? workspacePath;
+        final workspacePath = session?.workspacePath ?? activeNode?.defaultWorkspace ?? '';
+        final isNoProject = _isNoProjectPath(workspacePath);
+        final workspaceLabel = _formatWorkspaceLabel(workspacePath, session?.workspaceName ?? '');
+        final gitBranch = session?.gitBranch ?? '';
         final approvalPolicy = session?.approvalPolicy ?? activeNode?.defaultApprovalPolicy ?? WorkApprovalPolicy.ask;
+        final reasoningEffort = controller != null
+            ? WorkReasoningEffort.fromWire(controller.activeReasoningEffort)
+            : (session?.reasoningEffort ?? activeNode?.defaultReasoningEffort ?? WorkReasoningEffort.medium);
+        final executionTier = session?.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
+        final activeAgentCount = controller?.activeAgentCount ?? session?.activeAgentCount ?? 0;
+        final filesChanged = controller?.totalFilesChanged ?? session?.filesChanged ?? diffs.length;
+        final additions = controller?.totalAdditions ?? session?.additions ?? 0;
+        final deletions = controller?.totalDeletions ?? session?.deletions ?? 0;
 
         final header = WorkHeader(
           title: session?.title ?? '',
           nodeName: activeNode?.name ?? '',
           workspaceLabel: workspaceLabel,
-          gitBranch: session?.gitBranch ?? '',
+          gitBranch: isNoProject ? '' : gitBranch,
           connectionState: connState,
           hasSession: session != null,
           inInspector: !hasPermanentInspector && _inspectorOpen,
-          diffCount: diffs.length,
+          diffCount: filesChanged > 0 ? filesChanged : diffs.length,
           isRunning: isRunning,
+          executionTier: executionTier,
+          activeAgentCount: activeAgentCount,
+          onExport: session == null ? null : () => unawaited(_exportTranscriptMarkdown(work, controller)),
+          onFork: session == null ? null : () => unawaited(_forkCurrentSession(work, controller)),
+          onTopUp: session == null ? null : () => unawaited(_topUpSessionBudget(work, controller)),
           onDrawer: isTablet
               ? null
               : () {
@@ -640,9 +919,18 @@ class _WorkPageState extends State<WorkPage> {
           pendingApprovals: pendingApprovals,
           outbox: outbox,
           diffs: diffs,
+          workspacePath: workspacePath,
+          isNoProject: isNoProject,
+          gitBranch: gitBranch,
           sessionState: sessionState,
           isRunning: isRunning,
           approvalPolicy: approvalPolicy,
+          reasoningEffort: reasoningEffort,
+          executionTier: executionTier,
+          activeAgentCount: activeAgentCount,
+          filesChanged: filesChanged,
+          additions: additions,
+          deletions: deletions,
           hasPermanentInspector: hasPermanentInspector,
           sendOnEnter: settings.display.sendOnEnter,
         );
@@ -652,7 +940,8 @@ class _WorkPageState extends State<WorkPage> {
           work: work,
           controller: controller,
           node: activeNode,
-          workspaceId: workspacePath,
+          workspaceId: isNoProject ? '.' : workspacePath,
+          isNoProject: isNoProject,
           diffs: diffs,
           terminalOutput: controller?.terminalOutput ?? '',
           isRunning: isRunning,
@@ -734,13 +1023,23 @@ class _WorkPageState extends State<WorkPage> {
     required List<WorkApprovalRequest> pendingApprovals,
     required List<WorkOutboxItem> outbox,
     required List<WorkDiffFile> diffs,
+    required String workspacePath,
+    required bool isNoProject,
+    required String gitBranch,
     required WorkSessionState sessionState,
     required bool isRunning,
     required WorkApprovalPolicy approvalPolicy,
+    required WorkReasoningEffort reasoningEffort,
+    required WorkExecutionTier executionTier,
+    required int activeAgentCount,
+    required int filesChanged,
+    required int additions,
+    required int deletions,
     required bool hasPermanentInspector,
     required bool sendOnEnter,
   }) {
     final topInset = MediaQuery.paddingOf(context).top + kToolbarHeight + 8;
+    final showHydrating = controller != null && controller.isHydrating && entries.isEmpty;
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -748,6 +1047,26 @@ class _WorkPageState extends State<WorkPage> {
       child: Column(
         children: [
           SizedBox(height: topInset),
+          _WorkTelemetryBar(
+            executionTier: executionTier,
+            activeAgentCount: activeAgentCount,
+            isRunning: isRunning,
+            reasoningEffort: reasoningEffort,
+            skillCount: work.activeSkills.length,
+            filesChanged: filesChanged,
+            additions: additions,
+            deletions: deletions,
+            gitBranch: gitBranch,
+            showGitPill: !isNoProject,
+            onOpenAgents: () => unawaited(showAgentsInspectorSheet(context, work: work, controller: controller)),
+            onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
+            onOpenSkills: () => unawaited(_openSkillsManager(work, workspacePath)),
+            onOpenDiff: () => unawaited(_openDiffReviewer(work, controller, diffs, null, hasPermanentInspector)),
+            onOpenGit: () {
+              _dismissFocus();
+              unawaited(showGitWorkflowSheet(context, work, workspacePath));
+            },
+          ),
           if (!isOnline || connState == WorkConnectionState.degradedSse)
             _ConnectionBanner(
               state: connState,
@@ -761,10 +1080,12 @@ class _WorkPageState extends State<WorkPage> {
             onSteer: isRunning ? (text) => _steerTurn(work, text) : null,
           ),
           Expanded(
-            child: entries.isEmpty
+            child: showHydrating
+                ? _HydratingHistoryCard(nodeName: activeNode.name)
+                : entries.isEmpty
                 ? _WorkEmptySessionStage(
                     node: activeNode,
-                    workspacePath: controller?.session.workspacePath ?? activeNode.defaultWorkspace,
+                    workspacePath: isNoProject ? '' : workspacePath,
                     onPickStarter: (prompt) => _composerKey.currentState?.setText(prompt),
                   )
                 : ListView.builder(
@@ -784,9 +1105,14 @@ class _WorkPageState extends State<WorkPage> {
             isRunning: isRunning,
             isOnline: isOnline,
             approvalPolicy: approvalPolicy,
+            reasoningEffort: reasoningEffort,
+            executionTier: executionTier,
             modelLabel: _resolveModelDisplay(context, controller, activeNode),
             pendingOutbox: outbox,
-            diffCount: diffs.length,
+            diffCount: filesChanged > 0 ? filesChanged : diffs.length,
+            filesChanged: filesChanged,
+            additions: additions,
+            deletions: deletions,
             sendOnEnter: sendOnEnter,
             onSend: (text) => _sendPrompt(work, text),
             onSteer: (text) => _steerTurn(work, text),
@@ -798,7 +1124,10 @@ class _WorkPageState extends State<WorkPage> {
                 unawaited(work.saveNode(activeNode.copyWith(defaultApprovalPolicy: policy)));
               }
             },
+            onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
+            onExecutionTierChanged: (tier) => unawaited(_updateExecutionTier(work, controller, activeNode, tier)),
             onPickModel: () => unawaited(_pickModel(work, controller)),
+            onOpenSkills: () => unawaited(_openSkillsManager(work, workspacePath)),
             onFlushOutbox: controller == null ? null : () => unawaited(controller.flushOutbox()),
             onCancelOutbox: controller == null ? null : (id) => unawaited(controller.cancelQueuedCommand(id)),
             onOpenInspector: hasPermanentInspector ? null : () => setState(() => _inspectorOpen = true),
@@ -840,6 +1169,10 @@ class _WorkPageState extends State<WorkPage> {
     ArtifactEntry() => WorkArtifactCard(artifact: entry.artifact),
     PreviewPortEntry() => WorkPreviewPortCard(preview: entry.preview),
     SystemNoticeEntry() => WorkSystemNoticeCard(entry: entry),
+    AgentActivityEntry() => WorkAgentActivityCard(
+      entry: entry,
+      onTap: () => unawaited(showAgentsInspectorSheet(context, work: work, controller: controller)),
+    ),
   };
 
   Widget _buildInspectorPane({
@@ -848,6 +1181,7 @@ class _WorkPageState extends State<WorkPage> {
     required WorkSessionController? controller,
     required WorkNode node,
     required String workspaceId,
+    required bool isNoProject,
     required List<WorkDiffFile> diffs,
     required String terminalOutput,
     required bool isRunning,
@@ -902,6 +1236,9 @@ class _WorkPageState extends State<WorkPage> {
                     : (path, hunkIndex) => transport.revertHunk(workspaceId, path: path, hunkIndex: hunkIndex),
                 onRefresh: transport == null ? null : () => transport.gitDiff(workspaceId),
                 onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
+                onOpenGitWorkflow: isNoProject
+                    ? null
+                    : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
               ),
               1 => FileTreePane(
                 workspaceId: workspaceId,
@@ -1015,6 +1352,395 @@ class _WorkPageState extends State<WorkPage> {
       ],
     );
   }
+}
+
+class _WorkTelemetryBar extends StatelessWidget {
+  const _WorkTelemetryBar({
+    required this.executionTier,
+    required this.activeAgentCount,
+    required this.isRunning,
+    required this.reasoningEffort,
+    required this.skillCount,
+    required this.filesChanged,
+    required this.additions,
+    required this.deletions,
+    required this.gitBranch,
+    required this.showGitPill,
+    required this.onOpenAgents,
+    required this.onReasoningChanged,
+    required this.onOpenSkills,
+    required this.onOpenDiff,
+    required this.onOpenGit,
+  });
+
+  final WorkExecutionTier executionTier;
+  final int activeAgentCount;
+  final bool isRunning;
+  final WorkReasoningEffort reasoningEffort;
+  final int skillCount;
+  final int filesChanged;
+  final int additions;
+  final int deletions;
+  final String gitBranch;
+  final bool showGitPill;
+  final VoidCallback onOpenAgents;
+  final ValueChanged<WorkReasoningEffort> onReasoningChanged;
+  final VoidCallback onOpenSkills;
+  final VoidCallback onOpenDiff;
+  final VoidCallback onOpenGit;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final isUltra = executionTier == WorkExecutionTier.ultra;
+    const ultraAccent = Color(0xFFB35F2C);
+    final agentLabel = isUltra
+        ? (activeAgentCount > 0
+              ? t('✦ Ultra · $activeAgentCount 智能体', '✦ Ultra · $activeAgentCount agents')
+              : '✦ Ultra')
+        : (activeAgentCount > 0 ? t('标准 · $activeAgentCount', 'Standard · $activeAgentCount') : t('标准', 'Standard'));
+    final showPulse = activeAgentCount > 0 || (isRunning && isUltra);
+
+    return SizedBox(
+      key: const ValueKey('work-telemetry-bar'),
+      height: 38,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 1. Ultra & Agent Count Pill
+            Material(
+              color: isUltra ? ultraAccent.withValues(alpha: dark ? 0.22 : 0.13) : mew.glassSurface,
+              shape: StadiumBorder(
+                side: BorderSide(color: isUltra ? ultraAccent.withValues(alpha: 0.50) : mew.cardBorder, width: 0.8),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('work-agents-pill'),
+                onTap: onOpenAgents,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (showPulse) ...[
+                        _PulsingDot(color: isUltra ? ultraAccent : mew.success),
+                        const SizedBox(width: 5),
+                      ] else ...[
+                        Icon(Icons.hub_outlined, size: 13.5, color: isUltra ? ultraAccent : scheme.onSurfaceVariant),
+                        const SizedBox(width: 4),
+                      ],
+                      Text(
+                        agentLabel,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: isUltra ? (dark ? const Color(0xFFF0AD7A) : ultraAccent) : scheme.onSurface,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            // 2. Reasoning Effort Pill
+            MewDropdownButton<WorkReasoningEffort>(
+              key: const ValueKey('work-reasoning-pill'),
+              value: reasoningEffort,
+              compact: true,
+              leadingIcon: Icons.psychology_outlined,
+              tint: scheme.tertiary,
+              title: t('思考强度', 'Reasoning effort'),
+              options: [
+                for (final effort in WorkReasoningEffort.values)
+                  MewDropdownOption(
+                    value: effort,
+                    label: effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn),
+                    icon: Icons.psychology_outlined,
+                  ),
+              ],
+              onChanged: onReasoningChanged,
+            ),
+            const SizedBox(width: 6),
+            // 3. Skills Pill
+            Material(
+              color: mew.glassSurface,
+              shape: StadiumBorder(side: BorderSide(color: mew.cardBorder, width: 0.8)),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('work-skills-pill'),
+                onTap: onOpenSkills,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.auto_fix_high_rounded, size: 13.5, color: scheme.primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        t('技能 ($skillCount)', 'Skills ($skillCount)'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
+            // 4. Modified Files & Lines Pill
+            Material(
+              color: filesChanged > 0 || additions > 0 || deletions > 0
+                  ? scheme.primary.withValues(alpha: 0.09)
+                  : mew.glassSurface,
+              shape: StadiumBorder(
+                side: BorderSide(
+                  color: filesChanged > 0 || additions > 0 || deletions > 0
+                      ? scheme.primary.withValues(alpha: 0.32)
+                      : mew.cardBorder,
+                  width: 0.8,
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('work-diff-stats-pill'),
+                onTap: onOpenDiff,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.difference_outlined, size: 13.5, color: scheme.primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        t('$filesChanged 文件', '$filesChanged files'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                          color: scheme.onSurface,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '+$additions',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: mew.success,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      const SizedBox(width: 3),
+                      Text(
+                        '-$deletions',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.error,
+                          fontWeight: FontWeight.w800,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (showGitPill) ...[
+              const SizedBox(width: 6),
+              // 5. Git / GitHub Pill
+              Material(
+                color: mew.glassSurface,
+                shape: StadiumBorder(side: BorderSide(color: mew.cardBorder, width: 0.8)),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  key: const ValueKey('work-git-pill'),
+                  onTap: onOpenGit,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '⎇ ${gitBranch.isNotEmpty ? gitBranch : 'main'} · ${t('提交/PR', 'Commit/PR')}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PulsingDot extends StatefulWidget {
+  const _PulsingDot({required this.color});
+
+  final Color color;
+
+  @override
+  State<_PulsingDot> createState() => _PulsingDotState();
+}
+
+class _PulsingDotState extends State<_PulsingDot> with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MewMotion.reduceMotion(context)) {
+      _ctrl.stop();
+      _ctrl.value = 1;
+    } else if (!_ctrl.isAnimating) {
+      unawaited(_ctrl.repeat(reverse: true));
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: _ctrl.drive(Tween<double>(begin: 0.35, end: 1.0)),
+    child: Container(
+      width: 7,
+      height: 7,
+      decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
+    ),
+  );
+}
+
+class _HydratingHistoryCard extends StatelessWidget {
+  const _HydratingHistoryCard({required this.nodeName});
+
+  final String nodeName;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: MewCard(
+          key: const ValueKey('work-hydrating-card'),
+          borderRadius: MewRadius.rLg,
+          padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 20),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2.2, color: scheme.primary),
+              ),
+              const SizedBox(width: 12),
+              Flexible(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('正在从云电脑同步完整历史记录…', 'Syncing full history from remote node…'),
+                      style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    if (nodeName.isNotEmpty)
+                      Text(nodeName, style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BudgetTopUpDialog extends StatefulWidget {
+  const _BudgetTopUpDialog();
+
+  @override
+  State<_BudgetTopUpDialog> createState() => _BudgetTopUpDialogState();
+}
+
+class _BudgetTopUpDialogState extends State<_BudgetTopUpDialog> {
+  final _ctrl = TextEditingController(text: '5');
+  String? _error;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final val = double.tryParse(_ctrl.text.trim());
+    if (val == null || val <= 0) {
+      setState(() => _error = t('请输入大于 0 的美元金额', 'Enter a USD amount greater than 0'));
+      return;
+    }
+    Navigator.of(context).pop(val);
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(t('追加任务预算 (+USD)', 'Top Up Session Budget (+USD)')),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final preset in ['2', '5', '10', '20'])
+              ChoiceChip(
+                selected: _ctrl.text.trim() == preset,
+                label: Text('+\$$preset'),
+                onSelected: (_) => setState(() {
+                  _ctrl.text = preset;
+                  _error = null;
+                }),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _ctrl,
+          autofocus: false,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(
+            prefixText: '\$ ',
+            labelText: t('追加金额 (USD)', 'Delta (USD)'),
+            errorText: _error,
+            isDense: true,
+          ),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(t('取消', 'Cancel'))),
+      FilledButton(onPressed: _submit, child: Text(t('确认追加', 'Top Up'))),
+    ],
+  );
 }
 
 class _ConnectionBanner extends StatelessWidget {

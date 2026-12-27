@@ -132,10 +132,28 @@ class WorkReasoningTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final start = DateTime.fromMillisecondsSinceEpoch(entry.tsMs);
     final end = entry.completed ? DateTime.fromMillisecondsSinceEpoch(entry.tsMs + (entry.durationMs ?? 0)) : null;
-    return ReasoningCard(
+    final card = ReasoningCard(
       part: ReasoningPart(entry.text, startedAt: start, finishedAt: end),
       streaming: !entry.completed,
       autoCollapse: autoCollapse,
+    );
+    final effortLabel = _effortBadgeLabel(entry.reasoningEffort);
+    if (effortLabel == null) return card;
+    final scheme = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 3),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              MewPillBadge(label: effortLabel, icon: Icons.psychology_outlined, color: scheme.tertiary, compact: true),
+            ],
+          ),
+        ),
+        card,
+      ],
     );
   }
 }
@@ -151,6 +169,7 @@ class WorkAssistantMessageCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     if (entry.text.trim().isEmpty && entry.completed) return const SizedBox.shrink();
+    final effortLabel = _effortBadgeLabel(entry.reasoningEffort);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -161,13 +180,26 @@ class WorkAssistantMessageCard extends StatelessWidget {
             children: [
               Icon(Icons.auto_awesome_rounded, size: 15, color: scheme.primary),
               const SizedBox(width: 6),
-              Text(
-                entry.modelId?.isNotEmpty == true ? entry.modelId! : t('远端代理', 'Remote Agent'),
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  fontWeight: FontWeight.w600,
+              Flexible(
+                child: Text(
+                  entry.modelId?.isNotEmpty == true ? entry.modelId! : t('远端代理', 'Remote Agent'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
+              if (effortLabel != null) ...[
+                const SizedBox(width: 6),
+                MewPillBadge(
+                  label: effortLabel,
+                  icon: Icons.psychology_outlined,
+                  color: scheme.tertiary,
+                  compact: true,
+                ),
+              ],
               if (!entry.completed) ...[const SizedBox(width: 8), TypingDots(size: 4.5, color: scheme.primary)],
               const Spacer(),
               if (entry.text.trim().isNotEmpty)
@@ -983,6 +1015,106 @@ class _StatusBadge extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Displays multi-agent spawn, progress, completion, or failure milestones cleanly.
+class WorkAgentActivityCard extends StatelessWidget {
+  const WorkAgentActivityCard({super.key, required this.entry, this.onTap});
+
+  final AgentActivityEntry entry;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final agent = entry.agent;
+    final (roleLabel, roleIcon, roleColor) = switch (agent.role.trim().toLowerCase()) {
+      'coordinator' => ('Coordinator', Icons.hub_rounded, const Color(0xFFB35F2C)),
+      'researcher' => ('Researcher', Icons.travel_explore_rounded, scheme.tertiary),
+      'planner' => ('Planner', Icons.architecture_rounded, scheme.primary),
+      'coder' => ('Coder', Icons.code_rounded, mew.success),
+      'verifier' => ('Verifier', Icons.verified_outlined, const Color(0xFF3E7CB1)),
+      _ => ('Subagent', Icons.smart_toy_outlined, scheme.secondary),
+    };
+    final eventType = entry.eventType.trim().toLowerCase();
+    final (statusLabel, statusColor) = switch (eventType) {
+      'agent.spawned' => (t('已派发', 'Spawned'), scheme.primary),
+      'agent.completed' => (t('已完成', 'Completed'), mew.success),
+      'agent.failed' => (t('已失败', 'Failed'), scheme.error),
+      'agent.cancelled' || 'agent.canceled' => (t('已取消', 'Cancelled'), mew.warning),
+      _ when agent.isActive => (t('协作中', 'Active'), scheme.primary),
+      _ => (t('已更新', 'Updated'), mew.warning),
+    };
+    final bodyText = entry.message.trim().isNotEmpty ? entry.message.trim() : agent.taskSummary.trim();
+    final effortLabel = _effortBadgeLabel(agent.reasoningEffort);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: MewCard(
+        key: ValueKey('agent-activity-${entry.id}'),
+        borderRadius: BorderRadius.circular(20),
+        borderColor: statusColor.withValues(alpha: 0.34),
+        onTap: onTap,
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            IconBadge(roleIcon, size: 30, iconSize: 15.5, color: roleColor),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        agent.name.isNotEmpty ? agent.name : roleLabel,
+                        style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      MewPillBadge(label: roleLabel, color: roleColor, compact: true),
+                      MewPillBadge(label: statusLabel, color: statusColor, dot: agent.isActive, compact: true),
+                      if (effortLabel != null)
+                        MewPillBadge(
+                          label: effortLabel,
+                          icon: Icons.psychology_outlined,
+                          color: scheme.tertiary,
+                          compact: true,
+                        ),
+                    ],
+                  ),
+                  if (bodyText.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      bodyText,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.38),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (onTap != null) ...[
+              const SizedBox(width: 4),
+              Icon(Icons.chevron_right_rounded, size: 18, color: scheme.onSurfaceVariant),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String? _effortBadgeLabel(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  final effort = WorkReasoningEffort.fromWire(trimmed);
+  return effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn);
 }
 
 String _formatDuration(int ms) {

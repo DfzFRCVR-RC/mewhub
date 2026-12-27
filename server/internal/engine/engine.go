@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mizaawa/mewhub/server/internal/sandbox"
 )
 
 const (
@@ -55,9 +57,10 @@ type LaunchConfig struct {
 	ProviderID       string // routed as http://<ProxyAddr>/p/<ProviderID>/v1
 	ModelID          string
 	ReasoningEffort  string
+	ExecutionTier    string // standard | ultra
 	SessionToken     string // ephemeral capability token mht_v1...
-	ApprovalPolicy   string // plan | ask | sandbox_auto
-	SandboxMode      string // workspace-write | read-only
+	ApprovalPolicy   string // plan | ask | sandbox_auto | full_bypass
+	SandboxMode      string // workspace-write | read-only | danger-full-access
 	SandboxNetwork   bool
 	MCPServers       []MCPProxyTarget
 	SkillsDirs       []string
@@ -73,6 +76,7 @@ type TurnRequest struct {
 	Images          []string `json:"images,omitempty"`
 	ModelID         string   `json:"model_id,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	ExecutionTier   string   `json:"execution_tier,omitempty"`
 	ApprovalPolicy  string   `json:"approval_policy,omitempty"`
 	ClientMsgID     string   `json:"client_msg_id,omitempty"`
 }
@@ -166,6 +170,45 @@ func (r *Registry) ListCapabilities() []EngineCapabilities {
 	return out
 }
 
+// NormalizeCodexApprovalPolicy maps MewHub approval policies to Codex CLI approval_policy values.
+func NormalizeCodexApprovalPolicy(policy string) string {
+	if sandbox.IsFullBypassPolicy(policy) {
+		return "never"
+	}
+	return "on-request"
+}
+
+// NormalizeCodexSandboxMode maps MewHub approval policies and optional overrides to Codex sandbox_mode values.
+func NormalizeCodexSandboxMode(policy, explicitMode string) string {
+	if sandbox.IsFullBypassPolicy(policy) {
+		return "danger-full-access"
+	}
+	if strings.EqualFold(strings.TrimSpace(policy), "plan") {
+		return "read-only"
+	}
+	if m := strings.TrimSpace(explicitMode); m != "" {
+		return m
+	}
+	return "workspace-write"
+}
+
+// NormalizeExecutionTier normalizes execution tier to "ultra" or "standard".
+func NormalizeExecutionTier(tier string) string {
+	if strings.EqualFold(strings.TrimSpace(tier), "ultra") {
+		return "ultra"
+	}
+	return "standard"
+}
+
+// NormalizeReasoningEffort returns a lowercase effort level, or "" if empty or "none".
+func NormalizeReasoningEffort(effort string) string {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "" || e == "none" {
+		return ""
+	}
+	return e
+}
+
 // WriteCodexConfigTOML generates an isolated CODEX_HOME/config.toml pointing exclusively to the local
 // Vault proxy (wire_api = "responses") with zero plaintext upstream API keys.
 func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
@@ -191,14 +234,10 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 		model = "gpt-5.3-codex"
 	}
 
-	approvalMode := "on-request"
-	if strings.EqualFold(cfg.ApprovalPolicy, "plan") {
-		approvalMode = "on-request"
-	}
-	sandboxMode := cfg.SandboxMode
-	if sandboxMode == "" {
-		sandboxMode = "workspace-write"
-	}
+	fullBypass := sandbox.IsFullBypassPolicy(cfg.ApprovalPolicy)
+	approvalMode := NormalizeCodexApprovalPolicy(cfg.ApprovalPolicy)
+	sandboxMode := NormalizeCodexSandboxMode(cfg.ApprovalPolicy, cfg.SandboxMode)
+	effort := NormalizeReasoningEffort(cfg.ReasoningEffort)
 
 	var b strings.Builder
 	b.WriteString("# Managed by MewHub Work Daemon — DO NOT store plaintext API keys here.\n")
@@ -206,8 +245,8 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	b.WriteString("model_provider = \"mewhub_vault\"\n")
 	fmt.Fprintf(&b, "approval_policy = %q\n", approvalMode)
 	fmt.Fprintf(&b, "sandbox_mode = %q\n", sandboxMode)
-	if cfg.ReasoningEffort != "" {
-		fmt.Fprintf(&b, "model_reasoning_effort = %q\n", cfg.ReasoningEffort)
+	if effort != "" {
+		fmt.Fprintf(&b, "model_reasoning_effort = %q\n", effort)
 	}
 	b.WriteString("\n[model_providers.mewhub_vault]\n")
 	b.WriteString("name = \"MewHub Vault Proxy\"\n")
@@ -216,7 +255,12 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	b.WriteString("env_key = \"MEWHUB_SESSION_TOKEN\"\n")
 	b.WriteString("supports_websockets = false\n")
 
-	if !cfg.SandboxNetwork {
+	if strings.EqualFold(strings.TrimSpace(cfg.ExecutionTier), "ultra") {
+		b.WriteString("\n[features]\n")
+		b.WriteString("multi_agent = true\n")
+	}
+
+	if !fullBypass && !cfg.SandboxNetwork {
 		b.WriteString("\n[sandbox_workspace_write]\n")
 		b.WriteString("network_access = false\n")
 	}
@@ -265,7 +309,7 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 		"NO_PROXY=127.0.0.1,localhost,::1,*.mewhub.internal",
 		"no_proxy=127.0.0.1,localhost,::1,*.mewhub.internal",
 	)
-	if !cfg.SandboxNetwork {
+	if !sandbox.IsFullBypassPolicy(cfg.ApprovalPolicy) && !cfg.SandboxNetwork {
 		env = append(env, "CODEX_SANDBOX_NETWORK_DISABLED=1")
 	}
 	env = append(env, cfg.ExtraEnv...)

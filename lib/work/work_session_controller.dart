@@ -35,9 +35,14 @@ class WorkSessionController extends ChangeNotifier {
   final Set<int> _seenSeqs = {};
   final Set<String> _recordedUsageEventIds = {};
   List<WorkOutboxItem> _pendingOutbox = const [];
+  List<WorkAgentInfo> _remoteAgents = const [];
+  List<WorkDiffFile> _remoteDiffs = const [];
+  WorkDiffSummary? _remoteDiffSummary;
+  bool _hasRemoteDiffs = false;
   WorkReducedState _state = const WorkReducedState();
   String? _lastError;
   bool _loaded = false;
+  bool _hydratingState = false;
   bool _backgroundActive = false;
   bool _disposed = false;
   bool _flushingOutbox = false;
@@ -49,14 +54,63 @@ class WorkSessionController extends ChangeNotifier {
   WorkReducedState get state => _state;
   String? get lastError => _lastError;
   bool get isLoaded => _loaded;
+  bool get isHydrating => _hydratingState;
 
   List<WorkTimelineEntry> get entries => _state.entries;
   List<WorkPlanStep> get planSteps => _state.planSteps;
   List<WorkApprovalRequest> get pendingApprovals => _state.pendingApprovals;
-  List<WorkDiffFile> get diffs => _state.diffs;
+  List<WorkDiffFile> get diffs => _hasRemoteDiffs ? List<WorkDiffFile>.unmodifiable(_remoteDiffs) : _state.diffs;
   List<WorkPreviewPort> get previewPorts => _state.previewPorts;
   List<WorkArtifact> get artifacts => _state.artifacts;
   List<WorkCheckpoint> get checkpoints => _state.checkpoints;
+
+  List<WorkAgentInfo> get agents {
+    if (_remoteAgents.isEmpty) return _state.agents;
+    if (_state.agents.isEmpty) return List<WorkAgentInfo>.unmodifiable(_remoteAgents);
+    final merged = <String, WorkAgentInfo>{for (final a in _remoteAgents) a.agentId: a};
+    for (final a in _state.agents) {
+      final prev = merged[a.agentId];
+      if (prev == null || a.updatedAtMs >= prev.updatedAtMs) {
+        merged[a.agentId] = a;
+      }
+    }
+    final list = merged.values.toList()
+      ..sort((a, b) {
+        final cmp = a.startedAtMs.compareTo(b.startedAtMs);
+        return cmp != 0 ? cmp : a.agentId.compareTo(b.agentId);
+      });
+    return List<WorkAgentInfo>.unmodifiable(list);
+  }
+
+  int get activeAgentCount {
+    final currentAgents = agents;
+    if (currentAgents.isNotEmpty) {
+      return currentAgents.where((a) => a.isActive).length;
+    }
+    return _session.activeAgentCount;
+  }
+
+  int get totalFilesChanged {
+    if (_hasRemoteDiffs && _remoteDiffSummary != null) return _remoteDiffSummary!.filesChanged;
+    if (_state.diffs.isNotEmpty || _state.totalFilesChanged > 0) return _state.totalFilesChanged;
+    return _session.filesChanged;
+  }
+
+  int get totalAdditions {
+    if (_hasRemoteDiffs && _remoteDiffSummary != null) return _remoteDiffSummary!.additions;
+    if (_state.diffs.isNotEmpty || _state.totalAdditions > 0) return _state.totalAdditions;
+    return _session.additions;
+  }
+
+  int get totalDeletions {
+    if (_hasRemoteDiffs && _remoteDiffSummary != null) return _remoteDiffSummary!.deletions;
+    if (_state.diffs.isNotEmpty || _state.totalDeletions > 0) return _state.totalDeletions;
+    return _session.deletions;
+  }
+
+  String get activeReasoningEffort =>
+      _state.activeReasoningEffort.isNotEmpty ? _state.activeReasoningEffort : _session.reasoningEffort.wire;
+
   WorkSessionState get sessionState => _state.sessionState;
   int get totalInputTokens => _state.totalInputTokens;
   int get totalOutputTokens => _state.totalOutputTokens;
@@ -81,20 +135,36 @@ class WorkSessionController extends ChangeNotifier {
     final changed =
         _session.title != remote.title ||
         _session.workspacePath != remote.workspacePath ||
+        _session.workspaceName != remote.workspaceName ||
         _session.gitBranch != remote.gitBranch ||
         _session.modelRef != remote.modelRef ||
         _session.approvalPolicy != remote.approvalPolicy ||
+        _session.reasoningEffort != remote.reasoningEffort ||
+        _session.executionTier != remote.executionTier ||
         _session.engineId != remote.engineId ||
         _session.pinned != remote.pinned ||
+        _session.lastPreview != remote.lastPreview ||
+        _session.activeAgentCount != remote.activeAgentCount ||
+        _session.filesChanged != remote.filesChanged ||
+        _session.additions != remote.additions ||
+        _session.deletions != remote.deletions ||
         (_events.isEmpty && _session.state != remote.state);
     _session = _session.copyWith(
       workspacePath: remote.workspacePath,
+      workspaceName: remote.workspaceName.isNotEmpty ? remote.workspaceName : _session.workspaceName,
       gitBranch: remote.gitBranch,
       title: remote.title,
       modelRef: remote.modelRef,
       approvalPolicy: remote.approvalPolicy,
+      reasoningEffort: remote.reasoningEffort,
+      executionTier: remote.executionTier,
       engineId: remote.engineId,
       pinned: remote.pinned,
+      lastPreview: remote.lastPreview.isNotEmpty ? remote.lastPreview : _session.lastPreview,
+      activeAgentCount: _events.isEmpty ? remote.activeAgentCount : _session.activeAgentCount,
+      filesChanged: _events.isEmpty ? remote.filesChanged : _session.filesChanged,
+      additions: _events.isEmpty ? remote.additions : _session.additions,
+      deletions: _events.isEmpty ? remote.deletions : _session.deletions,
       state: _events.isEmpty ? remote.state : _session.state,
       updatedAt: remote.updatedAt.isAfter(_session.updatedAt) ? remote.updatedAt : _session.updatedAt,
     );
@@ -152,19 +222,18 @@ class WorkSessionController extends ChangeNotifier {
     }
 
     final List<WorkEvent> newEvents;
+    List<WorkEvent>? replacedEvents;
     if (latestResetIndex >= 0) {
       final bySeq = <int, WorkEvent>{};
       for (var i = latestResetIndex; i < relevant.length; i++) {
         bySeq[relevant[i].seq] = relevant[i];
       }
       final replaced = bySeq.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
-      _events
-        ..clear()
-        ..addAll(replaced);
       _seenSeqs
         ..clear()
         ..addAll(replaced.map((e) => e.seq));
       newEvents = replaced;
+      replacedEvents = replaced;
       await _db.replaceWorkEvents(_session.id, replaced);
     } else {
       newEvents = <WorkEvent>[];
@@ -174,7 +243,6 @@ class WorkSessionController extends ChangeNotifier {
         }
       }
       if (newEvents.isEmpty) return 0;
-      _events.addAll(newEvents);
       await _db.insertWorkEvents(newEvents);
     }
 
@@ -203,6 +271,9 @@ class WorkSessionController extends ChangeNotifier {
 
     // Attribute remote token usage into MewHub's unified usage_stats table with source='work'.
     for (final event in newEvents) {
+      if (event.type == 'file.diff_updated' || event.type == 'file.diff' || event.type == 'session.snapshot_reset') {
+        _hasRemoteDiffs = false;
+      }
       if ((event.type == 'usage.metrics' || event.type == 'cost.metrics') &&
           _recordedUsageEventIds.add(event.eventId)) {
         final input = asInt(event.payload['input_tokens'] ?? event.payload['inputTokens'] ?? event.payload['input']);
@@ -224,6 +295,13 @@ class WorkSessionController extends ChangeNotifier {
     }
 
     if (_disposed) return newEvents.length;
+    if (replacedEvents != null) {
+      _events
+        ..clear()
+        ..addAll(replacedEvents);
+    } else {
+      _events.addAll(newEvents);
+    }
     _recomputeState();
 
     var maxSeq = _session.lastAckedSeq;
@@ -234,6 +312,19 @@ class WorkSessionController extends ChangeNotifier {
     }
     if (_state.lastSeq > maxSeq) maxSeq = _state.lastSeq;
 
+    var latestPreview = _session.lastPreview;
+    for (var i = _state.entries.length - 1; i >= 0; i--) {
+      final entry = _state.entries[i];
+      if (entry is AssistantMessageEntry && entry.text.trim().isNotEmpty) {
+        latestPreview = truncate(entry.text.trim().replaceAll(RegExp(r'\s+'), ' '), 120);
+        break;
+      }
+      if (entry is UserPromptEntry && entry.text.trim().isNotEmpty) {
+        latestPreview = truncate(entry.text.trim().replaceAll(RegExp(r'\s+'), ' '), 120);
+        break;
+      }
+    }
+
     _session = _session.copyWith(
       state: _state.sessionState,
       lastAckedSeq: maxSeq,
@@ -241,6 +332,11 @@ class WorkSessionController extends ChangeNotifier {
       totalInputTokens: _state.totalInputTokens,
       totalOutputTokens: _state.totalOutputTokens,
       estimatedUsd: _state.estimatedUsd,
+      lastPreview: latestPreview,
+      activeAgentCount: activeAgentCount,
+      filesChanged: totalFilesChanged,
+      additions: totalAdditions,
+      deletions: totalDeletions,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(maxTsMs),
     );
     await _db.saveWorkSession(_session);
@@ -265,24 +361,31 @@ class WorkSessionController extends ChangeNotifier {
     final transport = _transportProvider();
     if (_disposed || transport == null || !transport.isConnected) return 0;
 
+    _hydratingState = true;
+    notifyListeners();
     var totalApplied = 0;
-    var cursor = await _db.maxWorkEventSeq(_session.id);
-    const pageSize = 500;
-    while (!_disposed && transport.isConnected) {
-      final page = await transport.fetchSessionEvents(_session.id, afterSeq: cursor, limit: pageSize);
-      if (_disposed || page.events.isEmpty) break;
-      final applied = await applyBatchEvents(page.events);
-      totalApplied += applied;
-      final nextCursor = page.events.fold<int>(cursor, (m, e) => e.seq > m ? e.seq : m);
-      if (nextCursor <= cursor) break;
-      cursor = nextCursor;
-      if (!page.hasMore) break;
-    }
+    try {
+      var cursor = await _db.maxWorkEventSeq(_session.id);
+      const pageSize = 500;
+      while (!_disposed && transport.isConnected) {
+        final page = await transport.fetchSessionEvents(_session.id, afterSeq: cursor, limit: pageSize);
+        if (_disposed || page.events.isEmpty) break;
+        final applied = await applyBatchEvents(page.events);
+        totalApplied += applied;
+        final nextCursor = page.events.fold<int>(cursor, (m, e) => e.seq > m ? e.seq : m);
+        if (nextCursor <= cursor) break;
+        cursor = nextCursor;
+        if (!page.hasMore) break;
+      }
 
-    if (!_disposed && totalApplied > 0 && transport.isConnected && cursor > 0) {
-      unawaited(transport.sendAck(_session.id, cursor));
+      if (!_disposed && totalApplied > 0 && transport.isConnected && cursor > 0) {
+        unawaited(transport.sendAck(_session.id, cursor));
+      }
+      return totalApplied;
+    } finally {
+      _hydratingState = false;
+      if (!_disposed) notifyListeners();
     }
-    return totalApplied;
   }
 
   /// Sends a new user prompt turn, queueing idempotently in SQLite `work_outbox`
@@ -292,6 +395,7 @@ class WorkSessionController extends ChangeNotifier {
     List<String> attachments = const [],
     String? modelRef,
     String? reasoningEffort,
+    WorkExecutionTier? executionTier,
     WorkApprovalPolicy? approvalPolicy,
   }) async {
     final trimmed = prompt.trim();
@@ -301,13 +405,18 @@ class WorkSessionController extends ChangeNotifier {
     final clientMsgId = newUuidV7();
     final effectiveModel = _normalizeModelRef(modelRef ?? _session.modelRef);
     final effectivePolicy = approvalPolicy ?? _session.approvalPolicy;
+    final effectiveEffort = (reasoningEffort != null && reasoningEffort.trim().isNotEmpty)
+        ? reasoningEffort.trim()
+        : _session.reasoningEffort.wire;
+    final effectiveTier = executionTier ?? _session.executionTier;
     final params = <String, dynamic>{
       'session_id': _session.id,
       'client_msg_id': clientMsgId,
       'prompt': trimmed,
       if (attachments.isNotEmpty) 'attachments': attachments,
       if (effectiveModel.isNotEmpty) 'model_ref': effectiveModel,
-      if (reasoningEffort != null && reasoningEffort.isNotEmpty) 'reasoning_effort': reasoningEffort,
+      'reasoning_effort': effectiveEffort,
+      'execution_tier': effectiveTier.wire,
       'approval_policy': effectivePolicy.wire,
     };
 
@@ -414,6 +523,30 @@ class WorkSessionController extends ChangeNotifier {
     }
   }
 
+  /// Updates the session's reasoning effort and syncs it to the remote node.
+  Future<void> updateReasoningEffort(WorkReasoningEffort effort) async {
+    _session = _session.copyWith(reasoningEffort: effort, updatedAt: DateTime.now());
+    await _db.saveWorkSession(_session);
+    _onSessionChanged?.call(_session);
+    notifyListeners();
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.updateRemoteSession(_session.id, reasoningEffort: effort).catchError((Object _) => null));
+    }
+  }
+
+  /// Updates the session's execution tier (`standard` / `ultra`) and syncs it to the remote node.
+  Future<void> updateExecutionTier(WorkExecutionTier tier) async {
+    _session = _session.copyWith(executionTier: tier, updatedAt: DateTime.now());
+    await _db.saveWorkSession(_session);
+    _onSessionChanged?.call(_session);
+    notifyListeners();
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.updateRemoteSession(_session.id, executionTier: tier).catchError((Object _) => null));
+    }
+  }
+
   /// Updates the session's model reference and persists it.
   Future<void> updateModelRef(String modelRef) async {
     final canonical = _normalizeModelRef(modelRef);
@@ -438,6 +571,97 @@ class WorkSessionController extends ChangeNotifier {
     if (transport != null && transport.isConnected) {
       unawaited(transport.updateRemoteSession(_session.id, title: trimmed).catchError((Object _) => null));
     }
+  }
+
+  /// Refreshes workspace git diffs and summary line totals from the remote node.
+  Future<void> refreshDiffs() async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    final wid = _session.workspacePath.isEmpty ? '_none' : _session.workspacePath;
+    try {
+      final result = await transport.gitDiffSummary(wid);
+      if (_disposed) return;
+      _remoteDiffs = result.files;
+      _remoteDiffSummary = result.summary;
+      _hasRemoteDiffs = true;
+      _session = _session.copyWith(
+        filesChanged: result.summary.filesChanged,
+        additions: result.summary.additions,
+        deletions: result.summary.deletions,
+      );
+      await _db.saveWorkSession(_session);
+      _onSessionChanged?.call(_session);
+      notifyListeners();
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Refreshes active and historical agent records for this session.
+  Future<List<WorkAgentInfo>> refreshAgents() async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return agents;
+    try {
+      final list = await transport.listAgents(_session.id);
+      if (_disposed) return agents;
+      _remoteAgents = list;
+      _session = _session.copyWith(activeAgentCount: activeAgentCount);
+      await _db.saveWorkSession(_session);
+      _onSessionChanged?.call(_session);
+      notifyListeners();
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) notifyListeners();
+    }
+    return agents;
+  }
+
+  /// Spawns a helper sub-agent inside this session on the remote node.
+  Future<WorkAgentInfo?> spawnAgent({
+    required String name,
+    required String role,
+    required String prompt,
+    String? modelRef,
+    String? reasoningEffort,
+  }) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return null;
+    final created = await transport.spawnAgent(
+      _session.id,
+      name: name,
+      role: role,
+      prompt: prompt,
+      modelRef: modelRef ?? (_session.modelRef.isEmpty ? null : _session.modelRef),
+      reasoningEffort: reasoningEffort ?? _session.reasoningEffort.wire,
+    );
+    if (_disposed) return created;
+    final next = [..._remoteAgents];
+    final idx = next.indexWhere((a) => a.agentId == created.agentId);
+    if (idx >= 0) {
+      next[idx] = created;
+    } else {
+      next.add(created);
+    }
+    _remoteAgents = next;
+    _session = _session.copyWith(activeAgentCount: activeAgentCount);
+    await _db.saveWorkSession(_session);
+    _onSessionChanged?.call(_session);
+    notifyListeners();
+    return created;
+  }
+
+  /// Cancels a running sub-agent inside this session.
+  Future<void> cancelAgent(String agentId) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    await transport.cancelAgent(_session.id, agentId);
+    if (_disposed) return;
+    _remoteAgents = [for (final a in _remoteAgents) a.agentId == agentId ? a.copyWith(status: 'cancelled') : a];
+    _session = _session.copyWith(activeAgentCount: activeAgentCount);
+    await _db.saveWorkSession(_session);
+    _onSessionChanged?.call(_session);
+    notifyListeners();
   }
 
   /// Replays all queued offline commands in strict FIFO order once online.

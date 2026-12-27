@@ -680,6 +680,293 @@ func TestModelResolutionProviderSwitchSessionBroadcastsAndPagination(t *testing.
 	}
 }
 
+func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.ResolvePathsWithEnv(tmp, "linux", 1000)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "v210-node"
+	cfg.Workspaces = []config.WorkspaceConfig{} // intentionally empty to test _none fallback!
+	_ = config.EnsureNodeKeys(cfg)
+	secret, _ := auth.GenerateAccessSecret()
+	cfg.AccessSecretHash, _ = auth.HashAccessSecret(secret)
+	_ = config.Save(paths.ConfigFile, cfg)
+
+	store, err := protocol.OpenStore(protocol.StoreOptions{DBPath: paths.DBFile, NodeID: cfg.NodeID})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+	defer hub.Close()
+
+	vaultStore, err := vault.NewStore(paths.VaultDir, vault.ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("vault.NewStore: %v", err)
+	}
+	const ghPAT = "ghp_api_test_secret_token_888"
+	ghPayload, _ := json.Marshal(vault.GitHubAuthEntry{Token: ghPAT, Username: "devuser", Email: "dev@example.com"})
+	_, _, _ = vaultStore.ApplyDelta([]vault.SyncEntity{{EntityID: "github_auth:default", Kind: "github_auth", Payload: ghPayload}})
+
+	recAdapter := &recordingAdapter{}
+	reg := engine.NewRegistry()
+	reg.Register(recAdapter)
+	reg.Register(&engine.MockAdapter{})
+
+	var apiSrv *Server
+	authMgr, err := auth.NewManager(auth.ManagerOptions{
+		Config:       cfg,
+		ConfigPath:   paths.ConfigFile,
+		DB:           store.DB(),
+		CertPin:      "sha256/TEST",
+		CertPinShort: "TEST-PIN",
+		Capabilities: func() map[string]any { return apiSrv.CapabilitiesPayload() },
+	})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	apiSrv = NewServer(Options{
+		Config:     cfg,
+		ConfigPath: paths.ConfigFile,
+		Paths:      paths,
+		Auth:       authMgr,
+		Store:      store,
+		Hub:        hub,
+		Vault:      vaultStore,
+		Tokens:     vault.NewTokenManager(),
+		Engines:    reg,
+	})
+	defer apiSrv.Shutdown(context.Background())
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	devEdPub, devEdPriv, _ := ed25519.GenerateKey(rand.Reader)
+	devXPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	devID := "dev_v210"
+	connBody, _ := json.Marshal(auth.ConnectRequest{
+		AccessSecret: secret,
+		DeviceID:     devID,
+		Name:         "Desktop",
+		Platform:     "macos",
+		Ed25519Pub:   base64.RawURLEncoding.EncodeToString(devEdPub),
+		X25519Pub:    base64.RawURLEncoding.EncodeToString(devXPriv.PublicKey().Bytes()),
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/auth/connect", "application/json", bytes.NewReader(connBody))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("connect failed: %v %v", resp, err)
+	}
+	var connResp auth.ConnectResponse
+	_ = json.NewDecoder(resp.Body).Decode(&connResp)
+	_ = resp.Body.Close()
+
+	doAuthed := func(method, target string, body []byte) *http.Response {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+target, bytes.NewReader(body))
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		dpop, _ := auth.SignDPoPHeader(devID, devEdPriv, method, req.URL.Path, time.Now().Unix(), "")
+		req.Header.Set("Authorization", "Bearer "+connResp.AccessToken)
+		req.Header.Set(auth.DPoPHeaderName, dpop)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, target, err)
+		}
+		return r
+	}
+
+	// 1. Capabilities reports default PackVersion 2.1.0 & new features.
+	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
+	var caps map[string]any
+	_ = json.NewDecoder(capResp.Body).Decode(&caps)
+	_ = capResp.Body.Close()
+	if caps["pack_version"] != "2.1.0" {
+		t.Fatalf("expected pack_version 2.1.0, got %v", caps["pack_version"])
+	}
+
+	// 2. _none scratch workspace works automatically when no workspaces exist.
+	noneSessResp := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"_none","engine_id":"mock","execution_tier":"ultra","reasoning_effort":"high","pinned":true}`))
+	if noneSessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create _none session status %d", noneSessResp.StatusCode)
+	}
+	var noneSess protocol.Session
+	_ = json.NewDecoder(noneSessResp.Body).Decode(&noneSess)
+	_ = noneSessResp.Body.Close()
+	if noneSess.WorkspaceID != "_none" || noneSess.ExecutionTier != "ultra" || noneSess.ReasoningEffort != "high" || !noneSess.Pinned {
+		t.Fatalf("unexpected _none session: %+v", noneSess)
+	}
+
+	// 3. Skills CRUD + escaped frontmatter + sync to codex_home/skills.
+	createSkillResp := doAuthed(http.MethodPost, "/api/v1/skills", []byte(`{"slug":"lint-go","name":"Lint \"Go\"","description":"Run go vet","content":"Always run go vet."}`))
+	if createSkillResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create skill status %d", createSkillResp.StatusCode)
+	}
+	_ = createSkillResp.Body.Close()
+
+	// Create workspace with mode=create and git_init=true.
+	newWsPath := filepath.Join(tmp, "proj-new")
+	addWsResp := doAuthed(http.MethodPost, "/api/v1/workspaces", []byte(`{"id":"ws_new","name":"ProjNew","path":"`+newWsPath+`","mode":"create","git_init":true}`))
+	if addWsResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create workspace status %d", addWsResp.StatusCode)
+	}
+	_ = addWsResp.Body.Close()
+
+	// List skills -> includes lint-go enabled with unquoted name; disable it via PUT; verify deleted cleanly.
+	listSkillsResp := doAuthed(http.MethodGet, "/api/v1/skills?workspace_id=ws_new", nil)
+	var skillsOut struct {
+		Skills []SkillItem `json:"skills"`
+	}
+	_ = json.NewDecoder(listSkillsResp.Body).Decode(&skillsOut)
+	_ = listSkillsResp.Body.Close()
+	if len(skillsOut.Skills) == 0 || skillsOut.Skills[0].Slug != "lint-go" || skillsOut.Skills[0].Name != `Lint "Go"` || !skillsOut.Skills[0].Enabled {
+		t.Fatalf("unexpected skills list: %+v", skillsOut.Skills)
+	}
+
+	// 4. Ultra turn spawns coordinator/researcher/planner/coder/verifier & completes cleanly!
+	ultraTurnResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+noneSess.SessionID+"/turns", []byte(`{"prompt":"Analyze scratch workspace","execution_tier":"ultra"}`))
+	if ultraTurnResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("ultra turn status %d", ultraTurnResp.StatusCode)
+	}
+	_ = ultraTurnResp.Body.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		agResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+noneSess.SessionID+"/agents", nil)
+		var agOut struct {
+			Agents      []protocol.AgentRecord `json:"agents"`
+			ActiveCount int                    `json:"active_count"`
+			TotalCount  int                    `json:"total_count"`
+			Tier        string                 `json:"execution_tier"`
+		}
+		_ = json.NewDecoder(agResp.Body).Decode(&agOut)
+		_ = agResp.Body.Close()
+		if agOut.TotalCount >= 5 && agOut.ActiveCount == 0 && agOut.Tier == "ultra" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	allAgResp := doAuthed(http.MethodGet, "/api/v1/agents", nil)
+	var allAg struct {
+		TotalCount int `json:"total_count"`
+	}
+	_ = json.NewDecoder(allAgResp.Body).Decode(&allAg)
+	_ = allAgResp.Body.Close()
+	if allAg.TotalCount < 5 {
+		t.Fatalf("expected >=5 Ultra agents tracked, got %d", allAg.TotalCount)
+	}
+
+	// Spawn helper agent via RPC and cancel via REST.
+	spawnResp := doAuthed(http.MethodPost, "/api/v1/rpc", []byte(`{"id":"sp1","method":"agent.spawn","params":{"session_id":"`+noneSess.SessionID+`","name":"Helper","role":"researcher","prompt":"inspect"}}`))
+	if spawnResp.StatusCode != 200 {
+		t.Fatalf("agent.spawn rpc status %d", spawnResp.StatusCode)
+	}
+	_ = spawnResp.Body.Close()
+
+	// Disable & delete skill.
+	putSkResp := doAuthed(http.MethodPut, "/api/v1/skills/lint-go", []byte(`{"enabled":false,"content":"Updated body."}`))
+	if putSkResp.StatusCode != 200 {
+		t.Fatalf("PUT skill status %d", putSkResp.StatusCode)
+	}
+	_ = putSkResp.Body.Close()
+	delSkResp := doAuthed(http.MethodDelete, "/api/v1/skills/lint-go", nil)
+	if delSkResp.StatusCode != 200 {
+		t.Fatalf("DELETE skill status %d", delSkResp.StatusCode)
+	}
+	_ = delSkResp.Body.Close()
+
+	// 5. Worker restarts when approvalPolicy sandbox class, executionTier, or reasoningEffort changes!
+	recSessResp := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"ws_new","engine_id":"rec","approval_policy":"ask","execution_tier":"standard","reasoning_effort":"medium"}`))
+	var recSess protocol.Session
+	_ = json.NewDecoder(recSessResp.Body).Decode(&recSess)
+	_ = recSessResp.Body.Close()
+
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t1"}`)).Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t2","approval_policy":"full_bypass"}`)).Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t3","execution_tier":"ultra"}`)).Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t4","reasoning_effort":"xhigh"}`)).Body.Close()
+	if len(recAdapter.workers) != 4 {
+		t.Fatalf("expected worker restarts on policy/tier/effort changes (4 workers), got %d", len(recAdapter.workers))
+	}
+
+	// 6. Git stage, commit, branches, checkout, diff totals, and mock GitHub PR creation.
+	_ = os.WriteFile(filepath.Join(newWsPath, "note.md"), []byte("# Hello\nLine 2\n"), 0o644)
+	diffResp := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_new/git/diff", nil)
+	var diffOut map[string]any
+	_ = json.NewDecoder(diffResp.Body).Decode(&diffOut)
+	_ = diffResp.Body.Close()
+	if diffOut["files_changed"] != float64(1) || diffOut["total_additions"] != float64(2) {
+		t.Fatalf("unexpected git diff summary: %+v", diffOut)
+	}
+	stResp := doAuthed(http.MethodPost, "/api/v1/workspaces/ws_new/git/stage", []byte(`{"all":true}`))
+	if stResp.StatusCode != 200 {
+		t.Fatalf("git stage status %d", stResp.StatusCode)
+	}
+	_ = stResp.Body.Close()
+	cmResp := doAuthed(http.MethodPost, "/api/v1/workspaces/ws_new/git/commit", []byte(`{"message":"add note"}`))
+	if cmResp.StatusCode != 200 {
+		t.Fatalf("git commit status %d", cmResp.StatusCode)
+	}
+	_ = cmResp.Body.Close()
+	_ = doAuthed(http.MethodPost, "/api/v1/workspaces/ws_new/git/checkout", []byte(`{"branch":"feat/pr","create":true}`)).Body.Close()
+	brResp := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_new/git/branches", nil)
+	if brResp.StatusCode != 200 {
+		t.Fatalf("git branches status %d", brResp.StatusCode)
+	}
+	_ = brResp.Body.Close()
+
+	// Add GitHub remote URL (without token) and test /github/pr against httptest GitHub mock.
+	var sawAuth string
+	ghMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("Authorization")
+		if r.URL.Path == "/repos/mizaawa/demo/pulls" && r.Method == http.MethodPost {
+			writeJSON(w, http.StatusCreated, map[string]any{
+				"number":   42,
+				"title":    "Add note",
+				"html_url": "https://github.com/mizaawa/demo/pull/42",
+				"state":    "open",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer ghMock.Close()
+
+	_ = os.WriteFile(filepath.Join(newWsPath, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/mizaawa/demo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"), 0o644)
+
+	// Security regression check: overriding api_base while using vaulted PAT MUST be rejected with 403!
+	exfilResp := doAuthed(http.MethodPost, "/api/v1/workspaces/ws_new/github/pr", []byte(`{"title":"Exfil","base":"main","skip_push":true,"api_base":"https://evil.example"}`))
+	if exfilResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when overriding api_base with vaulted PAT, got %d", exfilResp.StatusCode)
+	}
+	_ = exfilResp.Body.Close()
+
+	// Pin mock APIBase in vault to test legitimate PR creation with vaulted PAT.
+	ghMockPayload, _ := json.Marshal(vault.GitHubAuthEntry{Token: ghPAT, Username: "devuser", Email: "dev@example.com", APIBase: ghMock.URL})
+	_, _, _ = vaultStore.ApplyDelta([]vault.SyncEntity{{EntityID: "github_auth:default", Kind: "github_auth", Payload: ghMockPayload}})
+
+	prResp := doAuthed(http.MethodPost, "/api/v1/workspaces/ws_new/github/pr", []byte(`{"title":"Add note","body":"desc","base":"main","skip_push":true}`))
+	if prResp.StatusCode != http.StatusCreated {
+		t.Fatalf("github/pr status %d", prResp.StatusCode)
+	}
+	var prOut map[string]any
+	_ = json.NewDecoder(prResp.Body).Decode(&prOut)
+	_ = prResp.Body.Close()
+	if prOut["number"] != float64(42) || sawAuth != "Bearer "+ghPAT {
+		t.Fatalf("unexpected PR response: %+v auth=%q", prOut, sawAuth)
+	}
+
+	// Delete workspace.
+	delWsResp := doAuthed(http.MethodDelete, "/api/v1/workspaces/ws_new", nil)
+	if delWsResp.StatusCode != 200 {
+		t.Fatalf("delete workspace status %d", delWsResp.StatusCode)
+	}
+	_ = delWsResp.Body.Close()
+}
+
 func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)

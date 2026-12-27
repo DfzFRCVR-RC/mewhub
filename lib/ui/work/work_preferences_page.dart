@@ -9,11 +9,13 @@ import '../../state/settings_store.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import 'work_install_guide_card.dart';
 
-/// Global Remote Work preferences: top-bar `>_` quick switch, default approval
-/// policy, background Webhook alert templates (with secrets stored via
+/// Global Remote Work preferences: top-bar `>_` quick switch, Codex defaults
+/// (approval policy including Full Bypass, reasoning effort, execution tier),
+/// background Webhook alert templates (secrets stored via
 /// `SettingsStore.saveWorkWebhookToken`), default download mirror, and a
 /// collapsible server installer card.
 class WorkPreferencesPage extends StatefulWidget {
@@ -125,37 +127,102 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
     final workState = maybeWatchWorkState(context);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
     final reduceMotion = MewMotion.reduceMotion(context);
 
     final activePolicy = WorkApprovalPolicy.fromWire(workPrefs.defaultApprovalPolicy);
+    final activeEffort = WorkReasoningEffort.fromWire(workPrefs.defaultReasoningEffort);
+    final activeTier = WorkExecutionTier.fromWire(workPrefs.defaultExecutionTier);
     final selectedMirrorValue = _useCustomMirror
         ? '_custom'
         : (workMirrorPresets.any((p) => p.prefix == workPrefs.preferredMirrorPrefix)
               ? workPrefs.preferredMirrorPrefix
               : '_custom');
+    final webhookProvider = WorkWebhookSettings.supportedProviders.contains(webhook.provider)
+        ? webhook.provider
+        : 'bark';
 
     return Scaffold(
-      appBar: AppBar(title: Text(t('工作偏好与提醒', 'Work preferences & alerts'))),
+      appBar: AppBar(title: Text(t('Codex 策略与工作偏好', 'Codex Policy & Preferences'))),
       body: ListView(
         padding: const EdgeInsets.only(bottom: 44),
         children: [
-          // Section 1: Interface & Default Policy
+          // Section 1: Entry, Policy, Reasoning Effort & Execution Tier
           SettingsGroup(
             index: 0,
-            title: t('入口与审批策略', 'Entry & approval policy'),
+            title: t('Codex 内置策略与档位', 'Codex policy & execution defaults'),
             children: [
               SwitchListTile(
                 key: const ValueKey('work-pref-header-switch'),
                 secondary: const IconBadge(Icons.terminal_rounded),
                 title: Text(t('顶栏显示 >_ 快捷切换按钮', 'Show >_ quick switch in top bar')),
                 subtitle: Text(
-                  t('在聊天顶栏显示一键切换图标，随时在聊天与远端工作区之间秒切', 'Show a compact toggle in the chat header to jump into Work Mode'),
+                  t('在聊天顶栏显示一键切换图标，随时在聊天与云电脑之间秒切', 'Show a compact toggle in the chat header to jump into Work Mode'),
                 ),
                 value: workPrefs.showHeaderSwitch,
                 onChanged: (v) => store.update((s) => s.copyWith(work: s.work.copyWith(showHeaderSwitch: v))),
               ),
+              ListTile(
+                leading: const IconBadge(Icons.psychology_outlined),
+                title: Text(t('默认思考强度', 'Default reasoning effort')),
+                subtitle: Text(t('新建会话时自动沿用', 'Applied to newly created sessions')),
+                trailing: MewDropdownButton<WorkReasoningEffort>(
+                  key: const ValueKey('work-pref-reasoning-dropdown'),
+                  compact: true,
+                  title: t('默认思考强度', 'Default reasoning effort'),
+                  value: activeEffort,
+                  options: [
+                    for (final effort in WorkReasoningEffort.values)
+                      MewDropdownOption<WorkReasoningEffort>(
+                        value: effort,
+                        label: I18n.isZh ? effort.labelZh : effort.labelEn,
+                        icon: Icons.bolt_outlined,
+                      ),
+                  ],
+                  onChanged: (v) =>
+                      store.update((s) => s.copyWith(work: s.work.copyWith(defaultReasoningEffort: v.wire))),
+                ),
+              ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('默认协作档位', 'Default execution tier'),
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<WorkExecutionTier>(
+                        key: const ValueKey('work-pref-tier-segment'),
+                        showSelectedIcon: false,
+                        segments: [
+                          ButtonSegment(
+                            value: WorkExecutionTier.standard,
+                            label: Text(t('Standard', 'Standard'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                          ),
+                          ButtonSegment(
+                            value: WorkExecutionTier.ultra,
+                            label: Text(
+                              t('✦ Ultra 多智能体协作', '✦ Ultra Multi-Agent'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                        selected: {activeTier},
+                        onSelectionChanged: (sel) => store.update(
+                          (s) => s.copyWith(work: s.work.copyWith(defaultExecutionTier: sel.first.wire)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -166,27 +233,47 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                     const SizedBox(height: 4),
                     Text(
                       _policyDescription(activePolicy),
-                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
                     ),
                     const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SegmentedButton<WorkApprovalPolicy>(
-                        key: const ValueKey('work-pref-policy-segment'),
-                        showSelectedIcon: false,
-                        segments: [
-                          ButtonSegment(value: WorkApprovalPolicy.plan, label: Text(t('仅规划', 'Plan'))),
-                          ButtonSegment(value: WorkApprovalPolicy.ask, label: Text(t('询问', 'Ask'))),
-                          ButtonSegment(value: WorkApprovalPolicy.sandboxAuto, label: Text(t('沙箱自动', 'Auto'))),
-                        ],
-                        selected: {activePolicy},
-                        onSelectionChanged: (selection) {
-                          store.update(
-                            (s) => s.copyWith(work: s.work.copyWith(defaultApprovalPolicy: selection.first.wire)),
-                          );
-                        },
-                      ),
+                    _ApprovalPolicyGrid(
+                      key: const ValueKey('work-pref-policy-segment'),
+                      selected: activePolicy,
+                      onSelected: (p) =>
+                          store.update((s) => s.copyWith(work: s.work.copyWith(defaultApprovalPolicy: p.wire))),
                     ),
+                    if (activePolicy == WorkApprovalPolicy.fullBypass) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        key: const ValueKey('work-pref-fullbypass-warning'),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(
+                          color: mew.warning.withValues(alpha: 0.14),
+                          borderRadius: MewRadius.rSm,
+                          border: Border.all(color: mew.warning.withValues(alpha: 0.45)),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(Icons.warning_amber_rounded, size: 18, color: mew.warning),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                t(
+                                  '高风险提示：完全放行（Full Bypass）下 L0–L3 所有读写、联网与破坏性命令都将直接自动执行，不再向手机请求确认。仅建议在隔离容器或临时云电脑使用。',
+                                  'High risk: Full Bypass auto-executes all L0–L3 actions (including destructive commands) without prompting. Use only inside isolated containers or disposable cloud boxes.',
+                                ),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: scheme.onSurface,
+                                  height: 1.4,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -227,23 +314,20 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
               ListTile(
                 leading: const IconBadge(Icons.hub_outlined),
                 title: Text(t('推送模板', 'Provider template')),
-                trailing: DropdownButton<String>(
+                trailing: MewDropdownButton<String>(
                   key: const ValueKey('work-pref-webhook-provider'),
-                  value: WorkWebhookSettings.supportedProviders.contains(webhook.provider) ? webhook.provider : 'bark',
-                  underline: const SizedBox.shrink(),
-                  borderRadius: MewRadius.rMd,
-                  items: [
+                  compact: true,
+                  title: t('推送模板', 'Provider template'),
+                  value: webhookProvider,
+                  options: [
                     for (final provider in WorkWebhookSettings.supportedProviders)
-                      DropdownMenuItem(value: provider, child: Text(_webhookProviderLabel(provider))),
+                      MewDropdownOption<String>(value: provider, label: _webhookProviderLabel(provider)),
                   ],
-                  onChanged: (v) {
-                    if (v == null) return;
-                    store.update(
-                      (s) => s.copyWith(
-                        work: s.work.copyWith(globalWebhook: s.work.globalWebhook.copyWith(provider: v)),
-                      ),
-                    );
-                  },
+                  onChanged: (v) => store.update(
+                    (s) => s.copyWith(
+                      work: s.work.copyWith(globalWebhook: s.work.globalWebhook.copyWith(provider: v)),
+                    ),
+                  ),
                 ),
               ),
               Padding(
@@ -318,7 +402,7 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                       key: const ValueKey('work-pref-webhook-chatid'),
                       controller: _chatIdCtrl,
                       autocorrect: false,
-                      decoration: InputDecoration(labelText: 'Telegram Chat ID', hintText: '-1001234567890'),
+                      decoration: const InputDecoration(labelText: 'Telegram Chat ID', hintText: '-1001234567890'),
                       onSubmitted: (_) => _saveWebhookFields(store),
                     ),
                   ),
@@ -353,18 +437,25 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
               ListTile(
                 leading: const IconBadge(Icons.rocket_launch_outlined),
                 title: Text(t('镜像源预设', 'Mirror preset')),
-                trailing: DropdownButton<String>(
+                trailing: MewDropdownButton<String>(
                   key: const ValueKey('work-pref-mirror-dropdown'),
+                  compact: true,
+                  title: t('镜像源预设', 'Mirror preset'),
                   value: selectedMirrorValue,
-                  underline: const SizedBox.shrink(),
-                  borderRadius: MewRadius.rMd,
-                  items: [
+                  options: [
                     for (final preset in workMirrorPresets)
-                      DropdownMenuItem(value: preset.prefix, child: Text(t(preset.labelZh, preset.labelEn))),
-                    DropdownMenuItem(value: '_custom', child: Text(t('自定义镜像前缀', 'Custom mirror prefix'))),
+                      MewDropdownOption<String>(
+                        value: preset.prefix,
+                        label: t(preset.labelZh, preset.labelEn),
+                        icon: preset.prefix.isEmpty ? Icons.public_rounded : Icons.bolt_rounded,
+                      ),
+                    MewDropdownOption<String>(
+                      value: '_custom',
+                      label: t('自定义镜像前缀', 'Custom mirror prefix'),
+                      icon: Icons.link_rounded,
+                    ),
                   ],
                   onChanged: (v) {
-                    if (v == null) return;
                     if (v == '_custom') {
                       setState(() => _useCustomMirror = true);
                     } else {
@@ -403,13 +494,25 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
             title: t('部署与文档', 'Deployment & docs'),
             children: [
               ListTile(
+                key: const ValueKey('work-pref-github-tile'),
+                leading: const IconBadge(Icons.code_rounded),
+                title: Text(t('GitHub 集成与凭据同步', 'GitHub Integration & Sync')),
+                subtitle: Text(
+                  workPrefs.githubUsername.isNotEmpty
+                      ? '@${workPrefs.githubUsername} · ${workPrefs.githubDefaultCloneDir}'
+                      : t('配置 PAT 以克隆私有仓库与发起 PR', 'Configure PAT for private clone & PRs'),
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).pushNamed('/work/github'),
+              ),
+              ListTile(
                 key: const ValueKey('work-pref-install-toggle'),
                 leading: const IconBadge(Icons.terminal_rounded),
-                title: Text(t('服务器端一键安装脚本与教程', 'Server one-line installer & docs')),
+                title: Text(t('SSH 自动部署与安装脚本', 'SSH Auto-Deploy & Installer')),
                 subtitle: Text(
                   _showInstallCard
-                      ? t('点击收起安装脚本生成器', 'Tap to collapse installer generator')
-                      : t('展开复制安装命令、管理命令或打开 GitHub 教程', 'Expand to copy install command or open GitHub docs'),
+                      ? t('点击收起部署卡片', 'Tap to collapse deploy card')
+                      : t('展开使用 SSH 一键部署或复制 CLI 安装命令', 'Expand for SSH deploy or CLI fallback'),
                 ),
                 trailing: Icon(_showInstallCard ? Icons.expand_less_rounded : Icons.expand_more_rounded),
                 onTap: () => setState(() => _showInstallCard = !_showInstallCard),
@@ -459,6 +562,10 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
       '在沙箱隔离内自动执行常规研发与测试，仅高危操作（L3）需滑动确认。',
       'Runs standard coding/tests in sandbox; L3 destructive ops still require slide confirmation.',
     ),
+    WorkApprovalPolicy.fullBypass => t(
+      'L0–L3 全部操作直接自动执行，不弹出任何审批确认。',
+      'All L0–L3 operations execute automatically without prompting.',
+    ),
   };
 
   String _webhookProviderLabel(String provider) => switch (provider) {
@@ -479,4 +586,71 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
     'pushdeer' => 'https://api2.pushdeer.com/message/push',
     _ => 'https://hooks.example.com/mewhub',
   };
+}
+
+class _ApprovalPolicyGrid extends StatelessWidget {
+  const _ApprovalPolicyGrid({super.key, required this.selected, required this.onSelected});
+
+  final WorkApprovalPolicy selected;
+  final ValueChanged<WorkApprovalPolicy> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final items = <(WorkApprovalPolicy, String, IconData, bool)>[
+      (WorkApprovalPolicy.plan, t('仅规划', 'Plan'), Icons.map_outlined, false),
+      (WorkApprovalPolicy.ask, t('询问', 'Ask'), Icons.help_outline_rounded, false),
+      (WorkApprovalPolicy.sandboxAuto, t('沙箱自动', 'Auto'), Icons.shield_outlined, false),
+      (WorkApprovalPolicy.fullBypass, t('完全放行', 'Full Bypass'), Icons.warning_amber_rounded, true),
+    ];
+
+    Widget chip((WorkApprovalPolicy, String, IconData, bool) item) {
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      final mew = MewThemeColors.of(context);
+      final isSelected = selected == item.$1;
+      final accent = item.$4 ? mew.warning : scheme.primary;
+      return Expanded(
+        child: Material(
+          color: isSelected ? accent.withValues(alpha: item.$4 ? 0.16 : 0.12) : scheme.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: MewRadius.rSm,
+            side: BorderSide(color: isSelected ? accent : mew.cardBorder, width: isSelected ? 1.3 : 0.85),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onSelected(item.$1),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(item.$3, size: 16, color: isSelected ? accent : scheme.onSurfaceVariant),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      item.$2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                        color: isSelected ? accent : scheme.onSurface,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      children: [
+        Row(children: [chip(items[0]), const SizedBox(width: 8), chip(items[1])]),
+        const SizedBox(height: 8),
+        Row(children: [chip(items[2]), const SizedBox(width: 8), chip(items[3])]),
+      ],
+    );
+  }
 }

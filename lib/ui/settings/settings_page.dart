@@ -9,6 +9,7 @@ import '../../work/work_models.dart';
 import '../chat/prompt_templates_sheet.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import '../work/work_install_guide_card.dart';
 import 'accent_color_picker.dart';
@@ -34,6 +35,15 @@ class SettingsPage extends StatelessWidget {
 
     // Remote Work dynamic status readouts (safe when WorkAppState is absent).
     final workNodes = work?.nodes ?? const <WorkNode>[];
+    final activeNode = work?.activeNode;
+    final activeNodeState = activeNode != null ? work?.connectionStateFor(activeNode.id) : null;
+    final activeNodeOnline =
+        activeNode != null &&
+        (activeNodeState == WorkConnectionState.connected ||
+            activeNodeState == WorkConnectionState.degradedSse ||
+            activeNode.online);
+    final activeNodeLatency = activeNode != null ? work?.latencyFor(activeNode.id) : null;
+
     var onlineWorkNodes = 0;
     int? bestWorkLatency;
     var workConflictCount = 0;
@@ -53,7 +63,7 @@ class SettingsPage extends StatelessWidget {
     }
     final syncedProviderIds = <String>{for (final ids in s.work.syncedProvidersByNode.values) ...ids};
     final workNodesSubtitle = workNodes.isEmpty
-        ? t('连接公网服务器，随时远程编程', 'Connect a remote server for coding')
+        ? t('SSH 自动部署或扫码连接云电脑', 'Auto-deploy via SSH or pair a node')
         : onlineWorkNodes > 0
         ? t(
             '$onlineWorkNodes/${workNodes.length} 在线${bestWorkLatency != null ? ' · ${bestWorkLatency}ms' : ''}',
@@ -65,9 +75,18 @@ class SettingsPage extends StatelessWidget {
         : syncedProviderIds.isNotEmpty
         ? t('已授权同步 ${syncedProviderIds.length} 个供应商', '${syncedProviderIds.length} provider(s) authorized')
         : t('按节点加密同步供应商与 MCP', 'E2EE sync for providers & MCP');
+    final activeTier = WorkExecutionTier.fromWire(s.work.defaultExecutionTier);
     final workPrefSubtitle =
         '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · '
-        '${s.work.globalWebhook.configured ? t('Webhook 已开启', 'Webhook on') : t('Webhook 未开启', 'Webhook off')}';
+        '${activeTier == WorkExecutionTier.ultra ? '✦ Ultra' : 'Standard'}';
+
+    final ghUsername = s.work.githubUsername.trim();
+    final ghSubtitle = ghUsername.isNotEmpty
+        ? t(
+            '@$ghUsername · ${s.work.syncGithubTokenToNodes ? 'E2EE 同步开启' : '仅本地'}',
+            '@$ghUsername · ${s.work.syncGithubTokenToNodes ? 'E2EE sync on' : 'Local only'}',
+          )
+        : t('配置 PAT 克隆私有仓库与发起 PR', 'Configure PAT for private clone & PRs');
 
     // Harmonized category tints calibrated for both milk-light and espresso-dark palettes.
     Color tint(Color light, Color night) => dark ? night : light;
@@ -110,6 +129,7 @@ class SettingsPage extends StatelessWidget {
           SliverAppBar.large(title: Text(t('设置', 'Settings'))),
           SliverList.list(
             children: [
+              // 3-card top status strip: 就绪供应商 / 当前云电脑 / GitHub
               EntranceFx(
                 index: 0,
                 child: Padding(
@@ -129,90 +149,40 @@ class SettingsPage extends StatelessWidget {
                       const SizedBox(width: 10),
                       Expanded(
                         child: _QuickStatusCard(
-                          icon: Icons.face_retouching_natural_outlined,
-                          tint: cRose,
-                          metric: '${s.assistants.length}',
-                          label: t('助手', 'Assistants'),
-                          detail: s.currentAssistant.name,
-                          onTap: () => Navigator.of(context).pushNamed('/assistants'),
+                          icon: Icons.dns_outlined,
+                          tint: cTeal,
+                          metric: activeNode != null ? activeNode.name : t('未连接', 'None'),
+                          label: t('当前云电脑', 'Cloud Server'),
+                          detail: activeNode == null
+                              ? t('点击部署', 'Tap to add')
+                              : activeNodeOnline
+                              ? (activeNodeLatency != null ? '${activeNodeLatency}ms' : t('在线', 'Online'))
+                              : t('离线', 'Offline'),
+                          onTap: () => Navigator.of(context).pushNamed('/work/nodes'),
                         ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: _QuickStatusCard(
-                          icon: Icons.cloud_sync_outlined,
-                          tint: cTeal,
-                          metric: s.webDav.configured
-                              ? 'WebDAV'
-                              : s.lastBackupAt != null
-                              ? t('已备份', 'Saved')
-                              : t('未备份', 'None'),
-                          label: t('备份', 'Backup'),
-                          detail: s.webDav.configured ? t('云端同步', 'Cloud sync') : t('点击管理', 'Manage'),
-                          onTap: () => Navigator.of(context).pushNamed('/settings/backup'),
+                          icon: Icons.code_rounded,
+                          tint: cIndigo,
+                          metric: ghUsername.isNotEmpty ? '@$ghUsername' : t('未连接', 'Unlinked'),
+                          label: 'GitHub',
+                          detail: ghUsername.isNotEmpty
+                              ? (s.work.syncGithubTokenToNodes ? t('E2EE 同步', 'E2EE sync') : t('仅本地', 'Local'))
+                              : t('配置 PAT', 'Set PAT'),
+                          onTap: () => Navigator.of(context).pushNamed('/work/github'),
                         ),
                       ),
                     ],
                   ),
                 ),
               ),
+
+              // Group 1: 模型与 AI 引擎
               SettingsGroup(
                 index: 1,
-                title: t('外观', 'Appearance'),
-                children: [
-                  ListTile(
-                    leading: IconBadge(Icons.contrast_rounded, color: cPrimary),
-                    title: Text(t('主题模式', 'Theme')),
-                    trailing: SegmentedButton<ThemeModePref>(
-                      showSelectedIcon: false,
-                      style: SegmentedButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        shape: const StadiumBorder(),
-                      ),
-                      segments: const [
-                        ButtonSegment(value: ThemeModePref.system, icon: Icon(Icons.brightness_auto_rounded, size: 18)),
-                        ButtonSegment(value: ThemeModePref.light, icon: Icon(Icons.light_mode_rounded, size: 18)),
-                        ButtonSegment(value: ThemeModePref.dark, icon: Icon(Icons.dark_mode_rounded, size: 18)),
-                      ],
-                      selected: {s.themeMode},
-                      onSelectionChanged: (v) => store.update((x) => x.copyWith(themeMode: v.first)),
-                    ),
-                  ),
-                  CollapsibleAccentColorPicker(
-                    selectedIndex: s.accentIndex,
-                    iconColor: cRose,
-                    onSelected: (index) => store.update((x) => x.copyWith(accentIndex: index)),
-                  ),
-                  ListTile(
-                    leading: IconBadge(Icons.language_rounded, color: cIndigo),
-                    title: Text(t('语言', 'Language')),
-                    trailing: DropdownButton<AppLang>(
-                      value: s.language,
-                      underline: const SizedBox.shrink(),
-                      borderRadius: MewRadius.rMd,
-                      items: [
-                        DropdownMenuItem(value: AppLang.system, child: Text(t('跟随系统', 'System'))),
-                        const DropdownMenuItem(value: AppLang.zh, child: Text('简体中文')),
-                        const DropdownMenuItem(value: AppLang.en, child: Text('English')),
-                      ],
-                      onChanged: (v) => store.update((x) => x.copyWith(language: v)),
-                    ),
-                  ),
-                  nav(
-                    Icons.chat_bubble_outline_rounded,
-                    t('聊天显示', 'Chat display'),
-                    '/settings/display',
-                    color: cTeal,
-                    subtitle: t(
-                      '字号 ${(s.display.fontScale * 100).round()}% · ${_fontLabel(s.display.chatFont)}',
-                      '${(s.display.fontScale * 100).round()}% font · ${_fontLabel(s.display.chatFont)}',
-                    ),
-                  ),
-                ],
-              ),
-              SettingsGroup(
-                index: 2,
-                title: t('模型与服务', 'Models & services'),
+                title: t('模型与 AI 引擎', 'Models & AI Engine'),
                 children: [
                   nav(
                     Icons.hub_outlined,
@@ -254,6 +224,111 @@ class SettingsPage extends StatelessWidget {
                     color: cViolet,
                     subtitle: t('${s.mcpServers.length} 个服务器', '${s.mcpServers.length} servers'),
                   ),
+                ],
+              ),
+
+              // Group 2: 云电脑与远端开发
+              SettingsGroup(
+                index: 2,
+                title: t('云电脑与远端开发', 'Cloud Server & Remote Dev'),
+                children: [
+                  nav(
+                    Icons.dns_outlined,
+                    t('云电脑节点', 'Cloud server nodes'),
+                    '/work/nodes',
+                    color: cTeal,
+                    subtitle: workNodesSubtitle,
+                  ),
+                  nav(
+                    Icons.code_rounded,
+                    t('GitHub 集成', 'GitHub Integration'),
+                    '/work/github',
+                    color: cIndigo,
+                    subtitle: ghSubtitle,
+                  ),
+                  nav(
+                    Icons.tune_rounded,
+                    t('Codex 策略与 Ultra 模式', 'Codex Policy & Ultra Mode'),
+                    '/work/preferences',
+                    color: cAmber,
+                    subtitle: workPrefSubtitle,
+                  ),
+                  nav(
+                    Icons.vpn_key_outlined,
+                    t('密钥与配置同步', 'Secrets & config sync'),
+                    '/work/sync',
+                    color: cViolet,
+                    subtitle: workSyncSubtitle,
+                  ),
+                ],
+              ),
+
+              // Group 3: 界面与交互体验
+              SettingsGroup(
+                index: 3,
+                title: t('界面与交互体验', 'Appearance & Interaction'),
+                children: [
+                  ListTile(
+                    leading: IconBadge(Icons.contrast_rounded, color: cPrimary),
+                    title: Text(t('主题模式', 'Theme')),
+                    trailing: SegmentedButton<ThemeModePref>(
+                      showSelectedIcon: false,
+                      style: SegmentedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        shape: const StadiumBorder(),
+                      ),
+                      segments: const [
+                        ButtonSegment(value: ThemeModePref.system, icon: Icon(Icons.brightness_auto_rounded, size: 18)),
+                        ButtonSegment(value: ThemeModePref.light, icon: Icon(Icons.light_mode_rounded, size: 18)),
+                        ButtonSegment(value: ThemeModePref.dark, icon: Icon(Icons.dark_mode_rounded, size: 18)),
+                      ],
+                      selected: {s.themeMode},
+                      onSelectionChanged: (v) => store.update((x) => x.copyWith(themeMode: v.first)),
+                    ),
+                  ),
+                  CollapsibleAccentColorPicker(
+                    selectedIndex: s.accentIndex,
+                    iconColor: cRose,
+                    onSelected: (index) => store.update((x) => x.copyWith(accentIndex: index)),
+                  ),
+                  ListTile(
+                    leading: IconBadge(Icons.language_rounded, color: cIndigo),
+                    title: Text(t('语言', 'Language')),
+                    trailing: MewDropdownButton<AppLang>(
+                      key: const ValueKey('settings-lang-dropdown'),
+                      compact: true,
+                      title: t('语言', 'Language'),
+                      value: s.language,
+                      options: [
+                        MewDropdownOption<AppLang>(
+                          value: AppLang.system,
+                          label: t('跟随系统', 'System'),
+                          icon: Icons.brightness_auto_outlined,
+                        ),
+                        const MewDropdownOption<AppLang>(
+                          value: AppLang.zh,
+                          label: '简体中文',
+                          icon: Icons.translate_rounded,
+                        ),
+                        const MewDropdownOption<AppLang>(
+                          value: AppLang.en,
+                          label: 'English',
+                          icon: Icons.translate_rounded,
+                        ),
+                      ],
+                      onChanged: (v) => store.update((x) => x.copyWith(language: v)),
+                    ),
+                  ),
+                  nav(
+                    Icons.chat_bubble_outline_rounded,
+                    t('聊天显示', 'Chat display'),
+                    '/settings/display',
+                    color: cTeal,
+                    subtitle: t(
+                      '字号 ${(s.display.fontScale * 100).round()}% · ${_fontLabel(s.display.chatFont)}',
+                      '${(s.display.fontScale * 100).round()}% font · ${_fontLabel(s.display.chatFont)}',
+                    ),
+                  ),
                   nav(
                     Icons.record_voice_over_outlined,
                     t('语音朗读', 'Text to speech'),
@@ -266,47 +341,12 @@ class SettingsPage extends StatelessWidget {
                   ),
                 ],
               ),
-              SettingsGroup(
-                index: 3,
-                title: t('远端工作', 'Remote Work'),
-                children: [
-                  nav(
-                    Icons.dns_outlined,
-                    t('工作节点', 'Work nodes'),
-                    '/work/nodes',
-                    color: cTeal,
-                    subtitle: workNodesSubtitle,
-                  ),
-                  nav(
-                    Icons.vpn_key_outlined,
-                    t('密钥与配置同步', 'Secrets & config sync'),
-                    '/work/sync',
-                    color: cIndigo,
-                    subtitle: workSyncSubtitle,
-                  ),
-                  nav(
-                    Icons.tune_rounded,
-                    t('工作偏好与提醒', 'Work preferences & alerts'),
-                    '/work/preferences',
-                    color: cAmber,
-                    subtitle: workPrefSubtitle,
-                  ),
-                ],
-              ),
+
+              // Group 4: 效率与提示词扩展
               SettingsGroup(
                 index: 4,
-                title: t('扩展', 'Extensions'),
+                title: t('效率与提示词扩展', 'Productivity & Prompt Extensions'),
                 children: [
-                  nav(
-                    Icons.menu_book_outlined,
-                    t('世界书 / 模式', 'Lorebooks & modes'),
-                    '/settings/prompts',
-                    color: cPlum,
-                    subtitle: t(
-                      '${s.lorebooks.length} 本世界书 · ${s.modes.length} 个模式',
-                      '${s.lorebooks.length} lorebooks · ${s.modes.length} modes',
-                    ),
-                  ),
                   ListTile(
                     leading: IconBadge(Icons.bolt_rounded, color: cAmber),
                     title: Text(MewL10n.quickPromptsTitle),
@@ -334,6 +374,16 @@ class SettingsPage extends StatelessWidget {
                         : t('${s.quickMessages.length} 条快捷短语', '${s.quickMessages.length} saved'),
                   ),
                   nav(
+                    Icons.menu_book_outlined,
+                    t('世界书 / 模式', 'Lorebooks & modes'),
+                    '/settings/prompts',
+                    color: cPlum,
+                    subtitle: t(
+                      '${s.lorebooks.length} 本世界书 · ${s.modes.length} 个模式',
+                      '${s.lorebooks.length} lorebooks · ${s.modes.length} modes',
+                    ),
+                  ),
+                  nav(
                     Icons.psychology_outlined,
                     t('记忆', 'Memories'),
                     '/settings/memory',
@@ -342,10 +392,24 @@ class SettingsPage extends StatelessWidget {
                   ),
                 ],
               ),
+
+              // Group 5: 网络、数据与系统
               SettingsGroup(
                 index: 5,
-                title: t('数据', 'Data'),
+                title: t('网络、数据与系统', 'Network, Data & System'),
                 children: [
+                  nav(
+                    Icons.wifi_tethering_rounded,
+                    t('网络与代理', 'Network & Proxy'),
+                    '/settings/network',
+                    color: cCerulean,
+                    subtitle: defaultProxy != null
+                        ? t('代理：${defaultProxy.displayName}', 'Proxy: ${defaultProxy.displayName}')
+                        : t(
+                            '直连 · 超时 ${s.network.responseTimeoutSeconds}s',
+                            'Direct · ${s.network.responseTimeoutSeconds}s timeout',
+                          ),
+                  ),
                   nav(
                     Icons.cloud_sync_outlined,
                     t('备份与恢复', 'Backup & restore'),
@@ -360,23 +424,6 @@ class SettingsPage extends StatelessWidget {
                     color: cIndigo,
                     subtitle: t('热力图、Token 与模型分布', 'Activity heatmap & token breakdown'),
                   ),
-                  nav(
-                    Icons.wifi_tethering_rounded,
-                    t('网络', 'Network'),
-                    '/settings/network',
-                    color: cCerulean,
-                    subtitle: defaultProxy != null
-                        ? t('代理：${defaultProxy.displayName}', 'Proxy: ${defaultProxy.displayName}')
-                        : t(
-                            '直连 · 超时 ${s.network.responseTimeoutSeconds}s',
-                            'Direct · ${s.network.responseTimeoutSeconds}s timeout',
-                          ),
-                  ),
-                ],
-              ),
-              SettingsGroup(
-                index: 6,
-                children: [
                   nav(
                     Icons.info_outline_rounded,
                     t('关于 MewHub', 'About MewHub'),
@@ -459,16 +506,13 @@ class _QuickStatusCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 8),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Text(
-                metric,
-                maxLines: 1,
-                style: tt.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
+            Text(
+              metric,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: tt.titleSmall?.copyWith(
+                fontWeight: FontWeight.w800,
+                fontFeatures: const [FontFeature.tabularFigures()],
               ),
             ),
             const SizedBox(height: 1),

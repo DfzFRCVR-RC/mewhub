@@ -1,6 +1,36 @@
 import '../core/util.dart';
 
-enum ProxyProtocol { http, socks5 }
+enum ProxyProtocol { http, https, socks5, socks4 }
+
+extension ProxyProtocolExt on ProxyProtocol {
+  String get label => switch (this) {
+    ProxyProtocol.http => 'HTTP',
+    ProxyProtocol.https => 'HTTPS',
+    ProxyProtocol.socks5 => 'SOCKS5',
+    ProxyProtocol.socks4 => 'SOCKS4',
+  };
+
+  String get pickerLabel => switch (this) {
+    ProxyProtocol.http => 'HTTP',
+    ProxyProtocol.https => 'HTTPS',
+    ProxyProtocol.socks5 => 'SOCKS5 / 5h',
+    ProxyProtocol.socks4 => 'SOCKS4 / 4a',
+  };
+
+  String get defaultScheme => switch (this) {
+    ProxyProtocol.http => 'http',
+    ProxyProtocol.https => 'https',
+    ProxyProtocol.socks5 => 'socks5',
+    ProxyProtocol.socks4 => 'socks4',
+  };
+
+  int get defaultPort => switch (this) {
+    ProxyProtocol.http => 80,
+    ProxyProtocol.https => 443,
+    ProxyProtocol.socks5 => 1080,
+    ProxyProtocol.socks4 => 1080,
+  };
+}
 
 class ProxyEndpoint {
   const ProxyEndpoint({
@@ -9,6 +39,7 @@ class ProxyEndpoint {
     required this.port,
     this.username = '',
     this.password = '',
+    this.scheme,
   });
 
   final ProxyProtocol protocol;
@@ -16,8 +47,11 @@ class ProxyEndpoint {
   final int port;
   final String username;
   final String password;
+  final String? scheme;
 
   bool get hasCredentials => username.isNotEmpty || password.isNotEmpty;
+
+  String get schemeLabel => (scheme ?? protocol.defaultScheme).toUpperCase();
 
   static ProxyEndpoint parse(String raw) {
     final value = raw.trim();
@@ -25,19 +59,18 @@ class ProxyEndpoint {
     final withScheme = value.contains('://') ? value : 'http://$value';
     final uri = Uri.tryParse(withScheme);
     if (uri == null || uri.host.isEmpty) throw const FormatException('Enter a valid proxy URL or host:port');
-    final protocol = switch (uri.scheme.toLowerCase()) {
+    final normalizedScheme = uri.scheme.toLowerCase();
+    final protocol = switch (normalizedScheme) {
       'http' => ProxyProtocol.http,
+      'https' => ProxyProtocol.https,
       'socks5' || 'socks5h' => ProxyProtocol.socks5,
-      _ => throw const FormatException('Proxy URL must use http:// or socks5://'),
+      'socks4' || 'socks4a' => ProxyProtocol.socks4,
+      _ => throw const FormatException('Proxy URL must use http://, https://, socks5://, or socks4://'),
     };
     if ((uri.path.isNotEmpty && uri.path != '/') || uri.hasQuery || uri.hasFragment) {
       throw const FormatException('A proxy URL cannot include a path, query, or fragment');
     }
-    final port = uri.hasPort
-        ? uri.port
-        : protocol == ProxyProtocol.socks5
-        ? 1080
-        : 80;
+    final port = uri.hasPort ? uri.port : protocol.defaultPort;
     if (port < 1 || port > 65535) throw const FormatException('Proxy port must be between 1 and 65535');
     final parts = uri.userInfo.split(':');
     return ProxyEndpoint(
@@ -46,6 +79,7 @@ class ProxyEndpoint {
       port: port,
       username: parts.isEmpty ? '' : Uri.decodeComponent(parts.first),
       password: parts.length < 2 ? '' : Uri.decodeComponent(parts.sublist(1).join(':')),
+      scheme: normalizedScheme,
     );
   }
 

@@ -137,17 +137,20 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request, _ *a
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	var req struct {
-		WorkspaceID    string `json:"workspace_id"`
-		Title          string `json:"title"`
-		EngineID       string `json:"engine_id"`
-		ModelRef       string `json:"model_ref"`
-		ApprovalPolicy string `json:"approval_policy"`
+		WorkspaceID     string `json:"workspace_id"`
+		Title           string `json:"title"`
+		EngineID        string `json:"engine_id"`
+		ModelRef        string `json:"model_ref"`
+		ApprovalPolicy  string `json:"approval_policy"`
+		ReasoningEffort string `json:"reasoning_effort"`
+		ExecutionTier   string `json:"execution_tier"`
+		Pinned          bool   `json:"pinned"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	sess, err := s.createSession(req.WorkspaceID, req.Title, req.EngineID, req.ModelRef, req.ApprovalPolicy)
+	sess, err := s.createSessionWithOpts(req.WorkspaceID, req.Title, req.EngineID, req.ModelRef, req.ApprovalPolicy, req.ReasoningEffort, req.ExecutionTier, req.Pinned)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -172,15 +175,25 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request, _ *aut
 func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	sid := r.PathValue("sid")
 	var req struct {
-		Title          *string `json:"title"`
-		ModelRef       *string `json:"model_ref"`
-		ApprovalPolicy *string `json:"approval_policy"`
+		Title           *string `json:"title"`
+		ModelRef        *string `json:"model_ref"`
+		ApprovalPolicy  *string `json:"approval_policy"`
+		ReasoningEffort *string `json:"reasoning_effort"`
+		ExecutionTier   *string `json:"execution_tier"`
+		Pinned          *bool   `json:"pinned"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	updated, err := s.updateSession(sid, req.Title, req.ModelRef, req.ApprovalPolicy)
+	updated, err := s.updateSessionFields(sid, protocol.SessionUpdate{
+		Title:           req.Title,
+		ModelRef:        req.ModelRef,
+		ApprovalPolicy:  req.ApprovalPolicy,
+		ReasoningEffort: req.ReasoningEffort,
+		ExecutionTier:   req.ExecutionTier,
+		Pinned:          req.Pinned,
+	})
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
@@ -241,6 +254,7 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 		ModelRef        string   `json:"model_ref"`
 		ModelID         string   `json:"model_id"`
 		ReasoningEffort string   `json:"reasoning_effort"`
+		ExecutionTier   string   `json:"execution_tier"`
 		ApprovalPolicy  string   `json:"approval_policy"`
 		ClientMsgID     string   `json:"client_msg_id"`
 	}
@@ -256,7 +270,7 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 	if modelRef == "" {
 		modelRef = req.ModelID
 	}
-	res, err := s.startTurn(r.Context(), sid, prompt, req.Images, modelRef, req.ReasoningEffort, req.ApprovalPolicy, req.ClientMsgID)
+	res, err := s.startTurnWithTier(r.Context(), sid, prompt, req.Images, modelRef, req.ReasoningEffort, req.ExecutionTier, req.ApprovalPolicy, req.ClientMsgID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -557,39 +571,126 @@ func (s *Server) materializeVaultSkills() {
 // --- Workspaces, Files, Git, Previews ---
 
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
-	writeJSON(w, http.StatusOK, map[string]any{"workspaces": s.cfg.Workspaces})
+	s.cfgMu.Lock()
+	list := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
+	s.cfgMu.Unlock()
+	if list == nil {
+		list = []config.WorkspaceConfig{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspaces": list})
 }
 
 func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	var ws config.WorkspaceConfig
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&ws); err != nil {
+	var req struct {
+		ID             string `json:"id"`
+		Name           string `json:"name"`
+		Path           string `json:"path"`
+		Mode           string `json:"mode"` // existing (default) | create | clone
+		RepoURL        string `json:"repo_url"`
+		Branch         string `json:"branch"`
+		GitInit        bool   `json:"git_init"`
+		GitHubToken    string `json:"github_token"`
+		DefaultEngine  string `json:"default_engine"`
+		DefaultModel   string `json:"default_model"`
+		ApprovalPolicy string `json:"approval_policy"`
+		SandboxNetwork bool   `json:"sandbox_network"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if strings.TrimSpace(ws.Path) == "" {
+	if strings.TrimSpace(req.ID) == NoProjectWorkspaceID {
+		writeError(w, http.StatusBadRequest, "workspace id _none is reserved")
+		return
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode == "" {
+		mode = "existing"
+	}
+
+	rawPath := expandUserPath(req.Path)
+	if mode == "clone" && rawPath == "" && strings.TrimSpace(req.RepoURL) != "" {
+		if _, repo, err := workspace.ParseRepoSlugFromURL(req.RepoURL); err == nil && repo != "" {
+			rawPath = expandUserPath(filepath.Join("~/projects", repo))
+		}
+	}
+	if rawPath == "" {
 		writeError(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	absPath, err := filepath.Abs(ws.Path)
+	absPath, err := filepath.Abs(rawPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if fi, err := os.Stat(absPath); err != nil || !fi.IsDir() {
-		writeError(w, http.StatusBadRequest, "workspace path must be an existing directory")
+
+	switch mode {
+	case "existing":
+		if fi, err := os.Stat(absPath); err != nil || !fi.IsDir() {
+			writeError(w, http.StatusBadRequest, "workspace path must be an existing directory")
+			return
+		}
+	case "create":
+		if err := os.MkdirAll(absPath, 0o755); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("create workspace dir: %v", err))
+			return
+		}
+		if req.GitInit {
+			if err := workspace.GitInit(r.Context(), absPath); err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+	case "clone":
+		if strings.TrimSpace(req.RepoURL) == "" {
+			writeError(w, http.StatusBadRequest, "repo_url is required for clone mode")
+			return
+		}
+		if _, err := os.Stat(absPath); err == nil {
+			writeError(w, http.StatusConflict, "destination path already exists")
+			return
+		}
+		ga := s.resolveGitAuth(req.GitHubToken)
+		if err := workspace.GitClone(r.Context(), req.RepoURL, absPath, req.Branch, ga); err != nil {
+			writeError(w, http.StatusBadGateway, s.scrubErrorText(err.Error(), req.GitHubToken))
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported workspace mode %q", req.Mode))
 		return
 	}
-	ws.Path = absPath
+
+	ws := config.WorkspaceConfig{
+		ID:             strings.TrimSpace(req.ID),
+		Name:           strings.TrimSpace(req.Name),
+		Path:           absPath,
+		DefaultEngine:  strings.TrimSpace(req.DefaultEngine),
+		DefaultModel:   strings.TrimSpace(req.DefaultModel),
+		ApprovalPolicy: strings.TrimSpace(req.ApprovalPolicy),
+		SandboxNetwork: req.SandboxNetwork,
+	}
 	if ws.ID == "" {
 		ws.ID = "ws_" + uuid.NewString()[:8]
 	}
 	if ws.Name == "" {
 		ws.Name = filepath.Base(absPath)
 	}
+
+	s.cfgMu.Lock()
+	for _, existing := range s.cfg.Workspaces {
+		if existing.ID == ws.ID {
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusConflict, fmt.Sprintf("workspace %q already exists", ws.ID))
+			return
+		}
+	}
 	s.cfg.Workspaces = append(s.cfg.Workspaces, ws)
 	if s.cfgPath != "" {
 		_ = config.Save(s.cfgPath, s.cfg)
 	}
+	s.cfgMu.Unlock()
+
 	writeJSON(w, http.StatusCreated, ws)
 }
 
@@ -752,9 +853,12 @@ func (s *Server) handleWorkspaceGitDiff(w http.ResponseWriter, r *http.Request, 
 	}
 	br := sandbox.AnalyzeBlastRadius(diffRes.RawDiff, changed, "unknown")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"files":        diffRes.Files,
-		"raw_diff":     diffRes.RawDiff,
-		"blast_radius": br,
+		"files":           diffRes.Files,
+		"raw_diff":        diffRes.RawDiff,
+		"files_changed":   diffRes.FilesChanged,
+		"total_additions": diffRes.TotalAdditions,
+		"total_deletions": diffRes.TotalDeletions,
+		"blast_radius":    br,
 	})
 }
 

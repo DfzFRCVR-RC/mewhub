@@ -275,3 +275,105 @@ func TestPreviewProxyStripsAuthBlocksReservedAndUpgradesWS(t *testing.T) {
 		t.Fatalf("ws HMR reply mismatch: %q err=%v", string(reply), err)
 	}
 }
+
+func TestGitDiffUntrackedAndGitOpsWithAskPassCleanup(t *testing.T) {
+	ctx := context.Background()
+	bareDir := filepath.Join(t.TempDir(), "remote.git")
+	if err := os.MkdirAll(bareDir, 0o755); err != nil {
+		t.Fatalf("mkdir bare: %v", err)
+	}
+	if _, err := runGit(ctx, bareDir, nil, nil, "init", "--bare", "-b", "main"); err != nil {
+		if _, err2 := runGit(ctx, bareDir, nil, nil, "init", "--bare"); err2 != nil {
+			t.Fatalf("init bare: %v", err2)
+		}
+	}
+
+	cloneDir := filepath.Join(t.TempDir(), "work")
+	if err := GitClone(ctx, bareDir, cloneDir, "", GitAuth{Token: "ghp_ephemeral_test_token_123"}); err != nil {
+		t.Fatalf("GitClone: %v", err)
+	}
+
+	// Ensure .git/config NEVER embeds token.
+	gitCfg, _ := os.ReadFile(filepath.Join(cloneDir, ".git", "config"))
+	if strings.Contains(string(gitCfg), "ghp_ephemeral_test_token_123") {
+		t.Fatalf("token leaked into .git/config!")
+	}
+
+	// Create untracked file and verify GitDiff synthesizes added hunk + counts.
+	if err := os.WriteFile(filepath.Join(cloneDir, "hello.txt"), []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
+	}
+	diffRes, err := GitDiff(ctx, cloneDir, "")
+	if err != nil {
+		t.Fatalf("GitDiff: %v", err)
+	}
+	if diffRes.FilesChanged != 1 || diffRes.TotalAdditions != 3 || diffRes.TotalDeletions != 0 {
+		t.Fatalf("unexpected untracked diff totals: %+v", diffRes)
+	}
+	if diffRes.Files[0].Status != "added" || len(diffRes.Files[0].Hunks) != 1 {
+		t.Fatalf("unexpected synthesized diff file: %+v", diffRes.Files[0])
+	}
+
+	// Stage, commit, push, branch checkout, pull.
+	if err := GitStage(ctx, cloneDir, nil, true); err != nil {
+		t.Fatalf("GitStage: %v", err)
+	}
+	commitRes, err := GitCommit(ctx, cloneDir, "initial commit", "Tester", "tester@example.com")
+	if err != nil || commitRes.SHA == "" {
+		t.Fatalf("GitCommit: %+v err=%v", commitRes, err)
+	}
+	if err := GitPush(ctx, cloneDir, "origin", commitRes.Branch, true, GitAuth{Token: "ghp_ephemeral_test_token_123"}); err != nil {
+		t.Fatalf("GitPush: %v", err)
+	}
+	if err := GitCheckout(ctx, cloneDir, "feat/demo", true); err != nil {
+		t.Fatalf("GitCheckout: %v", err)
+	}
+	branches, err := GitBranches(ctx, cloneDir)
+	if err != nil || len(branches) < 2 {
+		t.Fatalf("unexpected branches: %+v err=%v", branches, err)
+	}
+	if _, err := GitPull(ctx, cloneDir, "origin", commitRes.Branch, GitAuth{}); err != nil {
+		t.Fatalf("GitPull: %v", err)
+	}
+
+	// Check ParseRepoSlugFromURL variants.
+	for _, tc := range []struct {
+		url, owner, repo string
+	}{
+		{"https://github.com/mizaawa/mewhub.git", "mizaawa", "mewhub"},
+		{"git@github.com:mizaawa/mewhub.git", "mizaawa", "mewhub"},
+		{"ssh://git@github.com/org/project", "org", "project"},
+	} {
+		o, r, err := ParseRepoSlugFromURL(tc.url)
+		if err != nil || o != tc.owner || r != tc.repo {
+			t.Fatalf("ParseRepoSlugFromURL(%q) = (%q,%q,%v)", tc.url, o, r, err)
+		}
+	}
+
+	// Ensure askpass script is deleted immediately after cleanup and error scrubber removes token.
+	env, cleanup, err := withAskPassEnv(GitAuth{Token: "ghp_cleanup_secret_999"})
+	if err != nil {
+		t.Fatalf("withAskPassEnv: %v", err)
+	}
+	var askPassPath string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_ASKPASS=") {
+			askPassPath = strings.TrimPrefix(kv, "GIT_ASKPASS=")
+		}
+	}
+	if askPassPath == "" {
+		t.Fatalf("expected GIT_ASKPASS in env")
+	}
+	info, err := os.Stat(askPassPath)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected 0700 askpass script, got info=%v err=%v", info, err)
+	}
+	cleanup()
+	if _, err := os.Stat(askPassPath); !os.IsNotExist(err) {
+		t.Fatalf("askpass script was not removed by cleanup")
+	}
+	scrubbed := scrubGitErr(errors.New("fatal: bad token ghp_cleanup_secret_999"), "ghp_cleanup_secret_999")
+	if strings.Contains(scrubbed.Error(), "ghp_cleanup_secret_999") {
+		t.Fatalf("token leaked in scrubbed error: %v", scrubbed)
+	}
+}

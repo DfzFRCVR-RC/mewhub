@@ -10,6 +10,7 @@ import 'package:mewhub/state/settings_store.dart';
 import 'package:mewhub/ui/settings/provider_detail_page.dart';
 import 'package:mewhub/ui/settings/providers_page.dart';
 import 'package:mewhub/ui/theme.dart';
+import 'package:mewhub/ui/widgets/mew_dropdown.dart';
 import 'package:provider/provider.dart';
 
 void main() {
@@ -58,8 +59,8 @@ void main() {
   }
 
   Future<void> selectProtocol(WidgetTester tester, String label) async {
-    await tester.ensureVisible(find.byType(DropdownButton<String>));
-    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.ensureVisible(find.byType(MewDropdownButton<String>));
+    await tester.tap(find.byType(MewDropdownButton<String>));
     await tester.runAsync(store.flush);
     await tester.pumpAndSettle();
     await tester.tap(find.text(label).last);
@@ -85,7 +86,7 @@ void main() {
       expect(find.byType(ProviderDetailPage), findsOneWidget);
       expect(find.widgetWithText(TextField, 'API Key'), findsOneWidget);
       expect(find.widgetWithText(TextField, 'Base URL'), findsOneWidget);
-      expect(find.byType(DropdownButton<String>), findsOneWidget);
+      expect(find.byType(MewDropdownButton<String>), findsOneWidget);
       expect(find.byIcon(Icons.qr_code_scanner_rounded), findsOneWidget);
       expect(find.byIcon(Icons.content_paste_go_rounded), findsOneWidget);
 
@@ -169,7 +170,7 @@ void main() {
       await mount(tester, ProviderDetailPage(providerId: provider.id));
       await tester.enterText(find.widgetWithText(TextField, 'Base URL'), custom);
       // Keep the edit focused and unsubmitted while changing the protocol.
-      tester.widget<DropdownButton<String>>(find.byType(DropdownButton<String>)).onChanged!('anthropic');
+      tester.widget<MewDropdownButton<String>>(find.byType(MewDropdownButton<String>)).onChanged!('anthropic');
       await tester.runAsync(store.flush);
       await tester.pumpAndSettle();
       final afterFocusedSwitch = store.value.providers.firstWhere((provider) => provider.id == fixtureProviderId);

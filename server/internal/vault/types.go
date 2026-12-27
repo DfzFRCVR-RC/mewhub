@@ -76,6 +76,15 @@ type SkillEntry struct {
 	Content string `json:"content"`
 }
 
+// GitHubAuthEntry describes a synced GitHub Personal Access Token and account metadata.
+// It is stored sealed inside the vault and never persisted into git configs or logs.
+type GitHubAuthEntry struct {
+	Token    string `json:"token"`
+	Username string `json:"username,omitempty"`
+	Email    string `json:"email,omitempty"`
+	APIBase  string `json:"api_base,omitempty"`
+}
+
 // SyncEntity is an atomic unit in snapshot and delta sync payloads.
 type SyncEntity struct {
 	EntityID     string          `json:"entity_id"`
@@ -109,6 +118,7 @@ type VaultSummary struct {
 	MCPCount      int    `json:"mcp_count"`
 	SearchCount   int    `json:"search_count"`
 	SkillCount    int    `json:"skill_count"`
+	HasGitHubAuth bool   `json:"has_github_auth"`
 	ConflictCount int    `json:"conflict_count"`
 	UpdatedAt     int64  `json:"updated_at"`
 }

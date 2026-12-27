@@ -18,6 +18,7 @@ import 'ui/settings/providers_page.dart';
 import 'ui/settings/settings_page.dart';
 import 'ui/theme.dart';
 import 'ui/widgets/motion.dart';
+import 'ui/work/github_settings_page.dart';
 import 'ui/work/work_nodes_page.dart';
 import 'ui/work/work_preferences_page.dart';
 import 'ui/work/work_sync_overview_page.dart';
@@ -130,6 +131,7 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     '/search': (_) => const SearchPage(),
     '/work/nodes': (_) => const WorkNodesPage(),
     '/work/pair': (_) => const WorkNodeConnectPage(),
+    '/work/github': (_) => const GitHubSettingsPage(),
     '/work/sync': (_) => const WorkSyncOverviewPage(),
     '/work/preferences': (_) => const WorkPreferencesPage(),
   };

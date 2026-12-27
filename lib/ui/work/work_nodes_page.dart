@@ -14,6 +14,7 @@ import '../widgets/motion.dart';
 import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
 import 'work_node_detail_page.dart';
+import 'work_ssh_deploy_sheet.dart';
 
 /// Parsed host/address, port, and TLS scheme extracted from user input such as
 /// `work.example.com:8443`, `1.2.3.4:8443`, `https://work.example.com`, or
@@ -75,6 +76,10 @@ class WorkNodesPage extends StatelessWidget {
     Navigator.of(context).push(MewPageRoute<void>(builder: (_) => const WorkNodeConnectPage()));
   }
 
+  void _openSshDeploy(BuildContext context) {
+    unawaited(showWorkSshDeploySheet(context));
+  }
+
   void _openDetailPage(BuildContext context, String nodeId) {
     Navigator.of(context).push(MewPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: nodeId)));
   }
@@ -91,7 +96,7 @@ class WorkNodesPage extends StatelessWidget {
 
     return Scaffold(
       appBar: AppBar(
-        title: Text(t('工作节点', 'Work nodes')),
+        title: Text(t('云电脑节点', 'Cloud Server Nodes')),
         actions: [
           IconButton(
             key: const ValueKey('work-nodes-tutorial-btn'),
@@ -140,14 +145,14 @@ class WorkNodesPage extends StatelessWidget {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    t('连接你的第一台远端工作服务器', 'Connect your first remote work server'),
+                                    t('连接你的第一台云电脑服务器', 'Connect your first cloud server'),
                                     style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                                   ),
                                   const SizedBox(height: 2),
                                   Text(
                                     t(
-                                      '一键安装 mewhubd 后扫码或填表，手机即可端到端加密驱动远端 Codex CLI',
-                                      'Install mewhubd in one line, scan QR or enter credentials, and drive remote Codex CLI',
+                                      '通过 SSH 自动部署 mewhubd 或扫码配对，端到端加密驱动远端 Codex CLI',
+                                      'Auto-deploy mewhubd via SSH or scan QR to drive remote Codex CLI',
                                     ),
                                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                                   ),
@@ -160,10 +165,20 @@ class WorkNodesPage extends StatelessWidget {
                         SizedBox(
                           width: double.infinity,
                           child: FilledButton.icon(
+                            key: const ValueKey('work-nodes-ssh-deploy-btn'),
+                            onPressed: () => _openSshDeploy(context),
+                            icon: const Icon(Icons.rocket_launch_rounded, size: 18),
+                            label: Text(t('SSH 自动部署新服务器', 'Auto-Deploy via SSH')),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
                             key: const ValueKey('work-nodes-empty-add-btn'),
                             onPressed: () => _openConnectPage(context),
-                            icon: const Icon(Icons.add_link_rounded),
-                            label: Text(t('添加节点', 'Add node')),
+                            icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                            label: Text(t('扫码 / 手动连接', 'QR / Manual connect')),
                           ),
                         ),
                       ],
@@ -180,9 +195,33 @@ class WorkNodesPage extends StatelessWidget {
           : ListView(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 40),
               children: [
+                EntranceFx(
+                  index: 0,
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          key: const ValueKey('work-nodes-ssh-deploy-btn'),
+                          onPressed: () => _openSshDeploy(context),
+                          icon: const Icon(Icons.rocket_launch_rounded, size: 18),
+                          label: Text(t('SSH 自动部署新服务器', 'Auto-Deploy via SSH')),
+                        ),
+                        OutlinedButton.icon(
+                          key: const ValueKey('work-nodes-manual-add-btn'),
+                          onPressed: () => _openConnectPage(context),
+                          icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                          label: Text(t('扫码 / 手动连接', 'QR / Manual')),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
                 for (var i = 0; i < nodes.length; i++)
                   EntranceFx(
-                    index: i,
+                    index: i + 1,
                     child: Padding(
                       padding: const EdgeInsets.only(bottom: 12),
                       child: _WorkNodeCard(
@@ -190,13 +229,17 @@ class WorkNodesPage extends StatelessWidget {
                         work: work!,
                         syncedProviderCount: settings.work.syncedProvidersFor(nodes[i].id).length,
                         isActive: work.activeNodeId == nodes[i].id,
+                        onSelect: () {
+                          unawaited(HapticFeedback.selectionClick());
+                          work.selectNode(nodes[i].id);
+                        },
                         onTap: () => _openDetailPage(context, nodes[i].id),
                       ),
                     ),
                   ),
                 const SizedBox(height: 6),
                 EntranceFx(
-                  index: nodes.length,
+                  index: nodes.length + 1,
                   child: WorkInstallGuideCard(compact: true, initialMirrorPrefix: settings.work.preferredMirrorPrefix),
                 ),
               ],
@@ -211,6 +254,7 @@ class _WorkNodeCard extends StatelessWidget {
     required this.work,
     required this.syncedProviderCount,
     required this.isActive,
+    required this.onSelect,
     required this.onTap,
   });
 
@@ -218,6 +262,7 @@ class _WorkNodeCard extends StatelessWidget {
   final WorkAppState work;
   final int syncedProviderCount;
   final bool isActive;
+  final VoidCallback onSelect;
   final VoidCallback onTap;
 
   @override
@@ -257,7 +302,7 @@ class _WorkNodeCard extends StatelessWidget {
       key: ValueKey('work-node-card-${node.id}'),
       padding: const EdgeInsets.all(15),
       borderRadius: MewRadius.rLg,
-      borderColor: isActive ? scheme.primary.withValues(alpha: 0.45) : null,
+      borderColor: isActive ? scheme.primary.withValues(alpha: 0.55) : null,
       onTap: onTap,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -289,21 +334,11 @@ class _WorkNodeCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            node.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                        ),
-                        if (isActive) ...[
-                          const SizedBox(width: 6),
-                          MewPillBadge(label: t('当前', 'Active'), compact: true, color: scheme.primary),
-                        ],
-                      ],
+                    Text(
+                      node.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     const SizedBox(height: 2),
                     Text(
@@ -318,11 +353,53 @@ class _WorkNodeCard extends StatelessWidget {
                   ],
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 6),
               Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant.withValues(alpha: 0.7)),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          // Single-active-node selector pill row
+          Row(
+            children: [
+              Material(
+                key: ValueKey('work-node-select-${node.id}'),
+                color: isActive ? scheme.primary.withValues(alpha: 0.14) : scheme.surfaceContainerLow,
+                shape: RoundedRectangleBorder(
+                  borderRadius: MewRadius.rPill,
+                  side: BorderSide(
+                    color: isActive ? scheme.primary.withValues(alpha: 0.6) : mew.cardBorder,
+                    width: isActive ? 1.1 : 0.85,
+                  ),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: isActive ? null : onSelect,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          isActive ? Icons.radio_button_checked_rounded : Icons.radio_button_unchecked_rounded,
+                          size: 15,
+                          color: isActive ? scheme.primary : scheme.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          isActive ? t('当前使用中', 'Active') : t('切换至此', 'Switch here'),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: isActive ? scheme.primary : scheme.onSurface,
+                            fontWeight: isActive ? FontWeight.w700 : FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
           Wrap(
             spacing: 6,
             runSpacing: 6,

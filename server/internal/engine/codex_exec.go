@@ -111,6 +111,25 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 		args = append(args, "resume", tid)
 	}
 	args = append(args, "--json")
+
+	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
+	if effectivePolicy == "" {
+		effectivePolicy = w.cfg.ApprovalPolicy
+	}
+	if sandbox.IsFullBypassPolicy(effectivePolicy) {
+		args = append(args, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
+	} else if strings.EqualFold(effectivePolicy, "sandbox_auto") {
+		args = append(args, "--full-auto")
+	}
+
+	effRaw := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+	if effRaw == "" {
+		effRaw = strings.ToLower(strings.TrimSpace(w.cfg.ReasoningEffort))
+	}
+	if effRaw != "" && effRaw != "none" {
+		args = append(args, "-c", "model_reasoning_effort="+effRaw)
+	}
+
 	if req.ModelID != "" {
 		args = append(args, "--model", req.ModelID)
 	}
@@ -164,7 +183,13 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 				}
 			case "item.started":
 				item, _ := raw["item"].(map[string]any)
-				w.emit(protocol.EventToolStarted, turnID, firstString(item, "id"), item)
+				it := firstString(item, "type")
+				iid := firstString(item, "id")
+				if IsCollabItemType(it) {
+					w.emit(protocol.EventAgentSpawned, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "running"))
+				} else {
+					w.emit(protocol.EventToolStarted, turnID, iid, item)
+				}
 			case "item.completed":
 				item, _ := raw["item"].(map[string]any)
 				if item == nil {
@@ -172,7 +197,14 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 				}
 				it := firstString(item, "type")
 				iid := firstString(item, "id")
-				if it == "agent_message" || it == "agentMessage" {
+				if IsCollabItemType(it) {
+					st := strings.ToLower(firstString(item, "status"))
+					if st == "failed" || st == "error" || st == "cancelled" {
+						w.emit(protocol.EventAgentFailed, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, st))
+					} else {
+						w.emit(protocol.EventAgentCompleted, turnID, iid, BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "completed"))
+					}
+				} else if it == "agent_message" || it == "agentMessage" {
 					w.emit(protocol.EventMessageCompleted, turnID, iid, map[string]any{"text": firstString(item, "text")})
 				} else if it == "reasoning" {
 					w.emit(protocol.EventReasoningCompleted, turnID, iid, map[string]any{"text": firstString(item, "text")})

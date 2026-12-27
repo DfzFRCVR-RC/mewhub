@@ -7,11 +7,14 @@ import '../../core/i18n.dart';
 import '../../core/util.dart';
 import '../../work/work.dart';
 import '../theme.dart';
+import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
-/// approval policy switching, model switching, mid-turn Steer, red Kill Switch,
-/// and dashed offline outbox queue cards (`work_outbox`).
+/// anchored [MewDropdownButton] approval policy & reasoning effort selectors,
+/// Ultra multi-agent toggle, skills picker, live diff stats chip, mid-turn
+/// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
   const WorkComposer({
     super.key,
@@ -30,6 +33,14 @@ class WorkComposer extends StatefulWidget {
     this.diffCount = 0,
     this.onOpenInspector,
     this.sendOnEnter = false,
+    this.reasoningEffort = WorkReasoningEffort.medium,
+    this.onReasoningChanged,
+    this.executionTier = WorkExecutionTier.standard,
+    this.onExecutionTierChanged,
+    this.onOpenSkills,
+    this.filesChanged = 0,
+    this.additions = 0,
+    this.deletions = 0,
   });
 
   final bool isRunning;
@@ -47,6 +58,14 @@ class WorkComposer extends StatefulWidget {
   final int diffCount;
   final VoidCallback? onOpenInspector;
   final bool sendOnEnter;
+  final WorkReasoningEffort reasoningEffort;
+  final ValueChanged<WorkReasoningEffort>? onReasoningChanged;
+  final WorkExecutionTier executionTier;
+  final ValueChanged<WorkExecutionTier>? onExecutionTierChanged;
+  final VoidCallback? onOpenSkills;
+  final int filesChanged;
+  final int additions;
+  final int deletions;
 
   @override
   State<WorkComposer> createState() => WorkComposerState();
@@ -83,11 +102,18 @@ class WorkComposerState extends State<WorkComposer> {
     _text.selection = TextSelection.collapsed(offset: value.length);
   }
 
-  /// Appends a file reference or snippet into the draft without stealing focus.
+  /// Appends a file reference or snippet onto a new line without stealing focus.
   void appendSnippet(String snippet) {
     final current = _text.text;
     final next = current.trim().isEmpty ? snippet : '$current\n$snippet';
     setText(next);
+  }
+
+  /// Inserts an inline token (such as `/skill-slug `) without stealing focus.
+  void insertInline(String token) {
+    final current = _text.text;
+    final needsSpace = current.isNotEmpty && !current.endsWith(' ') && !current.endsWith('\n');
+    setText(needsSpace ? '$current $token' : '$current$token');
   }
 
   void unfocus() {
@@ -114,71 +140,66 @@ class WorkComposerState extends State<WorkComposer> {
     }
   }
 
-  Future<void> _pickPolicy() async {
-    unfocus();
-    final selected = await showModalBottomSheet<WorkApprovalPolicy>(
-      context: context,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
-                child: Text(
-                  t('审批策略', 'Approval policy'),
-                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-                ),
-              ),
-              _policyTile(
-                ctx,
-                WorkApprovalPolicy.plan,
-                Icons.architecture_rounded,
-                t('仅规划 (Plan)', 'Plan only'),
-                t('仅分析与生成修改计划，不直接改动文件或执行写入命令', 'Analyze and plan only without mutating files'),
-              ),
-              _policyTile(
-                ctx,
-                WorkApprovalPolicy.ask,
-                Icons.verified_user_outlined,
-                t('逐项审批 (Ask)', 'Ask before risky actions'),
-                t('L0 只读探查自动放行，L1–L3 变更和命令均需你确认（推荐）', 'Auto-run L0 reads; prompt on L1–L3 actions (Recommended)'),
-              ),
-              _policyTile(
-                ctx,
-                WorkApprovalPolicy.sandboxAuto,
-                Icons.bolt_rounded,
-                t('沙盒自动 (Sandbox Auto)', 'Sandbox auto'),
-                t('在隔离沙盒内自动放行 L0–L1；L2–L3 高危操作仍强制审批', 'Auto-allow L0–L1 inside sandbox; L2–L3 always ask'),
-              ),
-            ],
-          ),
+  Future<void> _handlePolicySelected(WorkApprovalPolicy policy) async {
+    if (policy == widget.approvalPolicy) return;
+    if (policy == WorkApprovalPolicy.fullBypass) {
+      unfocus();
+      final ok = await confirm(
+        context,
+        t('启用「完全放行」模式？', 'Enable Full Bypass mode?'),
+        message: t(
+          '警告：L0–L3 所有文件修改、Shell 命令和危险操作都将直接自动执行，不再弹窗审批。请仅在受信任的隔离环境中使用。',
+          'Warning: All L0–L3 file edits and commands will execute automatically without asking for approval. Use only in trusted isolated environments.',
         ),
-      ),
-    );
-    if (selected != null && mounted) {
-      widget.onPolicyChanged(selected);
+        ok: t('确认完全放行', 'Enable Full Bypass'),
+        destructive: true,
+      );
+      if (!ok || !mounted) return;
     }
+    widget.onPolicyChanged(policy);
   }
 
-  Widget _policyTile(BuildContext ctx, WorkApprovalPolicy policy, IconData icon, String title, String subtitle) {
-    final selected = widget.approvalPolicy == policy;
-    final scheme = Theme.of(ctx).colorScheme;
-    return ListTile(
-      shape: RoundedRectangleBorder(borderRadius: MewRadius.rSm),
-      selected: selected,
-      selectedTileColor: scheme.secondaryContainer.withValues(alpha: 0.65),
-      leading: Icon(icon, color: selected ? scheme.primary : scheme.onSurfaceVariant),
-      title: Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-      subtitle: Text(subtitle),
-      trailing: selected ? Icon(Icons.check_rounded, color: scheme.primary) : null,
-      onTap: () => Navigator.of(ctx).pop(policy),
-    );
-  }
+  List<MewDropdownOption<WorkApprovalPolicy>> _policyOptions(ColorScheme scheme, MewThemeColors mew) => [
+    MewDropdownOption(
+      value: WorkApprovalPolicy.plan,
+      label: t('规划', 'Plan'),
+      subtitle: t('仅分析与生成计划，不改动文件', 'Plan only without editing files'),
+      icon: Icons.architecture_rounded,
+      accentColor: scheme.tertiary,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.ask,
+      label: t('审批', 'Ask'),
+      subtitle: t('L0 只读放行，L1–L3 需确认（推荐）', 'Auto L0; confirm L1–L3'),
+      icon: Icons.verified_user_outlined,
+      accentColor: scheme.primary,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.sandboxAuto,
+      label: t('自动', 'Auto'),
+      subtitle: t('沙盒放行 L0–L1，高危仍审批', 'Auto L0–L1 inside sandbox'),
+      icon: Icons.bolt_rounded,
+      accentColor: mew.success,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.fullBypass,
+      label: t('完全放行', 'Full Bypass'),
+      subtitle: t('L0–L3 全部自动执行，不弹窗审批', 'Auto-run L0–L3 without prompting'),
+      icon: Icons.gpp_maybe_rounded,
+      badge: t('高危', 'Risk'),
+      accentColor: _kBypassTint,
+      dividerBefore: true,
+    ),
+  ];
+
+  List<MewDropdownOption<WorkReasoningEffort>> _reasoningOptions() => [
+    for (final effort in WorkReasoningEffort.values)
+      MewDropdownOption(
+        value: effort,
+        label: effort == WorkReasoningEffort.xhigh ? t('超高', 'xHigh') : t(effort.labelZh, effort.labelEn),
+        icon: Icons.psychology_outlined,
+      ),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -187,6 +208,13 @@ class WorkComposerState extends State<WorkComposer> {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final focused = _focus.hasFocus;
+    final isUltra = widget.executionTier == WorkExecutionTier.ultra;
+    final policyTint = switch (widget.approvalPolicy) {
+      WorkApprovalPolicy.plan => scheme.tertiary,
+      WorkApprovalPolicy.ask => scheme.primary,
+      WorkApprovalPolicy.sandboxAuto => mew.success,
+      WorkApprovalPolicy.fullBypass => _kBypassTint,
+    };
 
     return SafeArea(
       top: false,
@@ -213,6 +241,8 @@ class WorkComposerState extends State<WorkComposer> {
                 border: Border.all(
                   color: focused
                       ? scheme.primary.withValues(alpha: 0.55)
+                      : widget.approvalPolicy == WorkApprovalPolicy.fullBypass
+                      ? _kBypassTint.withValues(alpha: 0.48)
                       : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.96),
                   width: focused ? 1.25 : 0.9,
                 ),
@@ -251,34 +281,88 @@ class WorkComposerState extends State<WorkComposer> {
                     padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
                     child: Row(
                       children: [
-                        _PolicyChip(
-                          key: const ValueKey('work-composer-policy'),
-                          policy: widget.approvalPolicy,
-                          onTap: _pickPolicy,
+                        Expanded(
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                MewDropdownButton<WorkApprovalPolicy>(
+                                  key: const ValueKey('work-composer-policy'),
+                                  value: widget.approvalPolicy,
+                                  options: _policyOptions(scheme, mew),
+                                  compact: true,
+                                  tint: policyTint,
+                                  title: t('审批策略', 'Approval policy'),
+                                  maxPopoverWidth: 268,
+                                  onChanged: (policy) => unawaited(_handlePolicySelected(policy)),
+                                ),
+                                const SizedBox(width: 6),
+                                _UltraToggleChip(
+                                  key: const ValueKey('work-composer-ultra'),
+                                  isUltra: isUltra,
+                                  onTap: () {
+                                    unfocus();
+                                    widget.onExecutionTierChanged?.call(
+                                      isUltra ? WorkExecutionTier.standard : WorkExecutionTier.ultra,
+                                    );
+                                  },
+                                ),
+                                const SizedBox(width: 6),
+                                MewDropdownButton<WorkReasoningEffort>(
+                                  key: const ValueKey('work-composer-reasoning'),
+                                  value: widget.reasoningEffort,
+                                  options: _reasoningOptions(),
+                                  compact: true,
+                                  leadingIcon: Icons.psychology_outlined,
+                                  tint: scheme.tertiary,
+                                  title: t('思考强度', 'Reasoning effort'),
+                                  onChanged: widget.onReasoningChanged == null
+                                      ? null
+                                      : (effort) => widget.onReasoningChanged!(effort),
+                                ),
+                                const SizedBox(width: 6),
+                                ConstrainedBox(
+                                  constraints: const BoxConstraints(maxWidth: 164),
+                                  child: _CompactChip(
+                                    key: const ValueKey('work-composer-model'),
+                                    icon: Icons.auto_awesome_rounded,
+                                    label: widget.modelLabel.isEmpty ? t('默认模型', 'Default') : widget.modelLabel,
+                                    onTap: () {
+                                      unfocus();
+                                      widget.onPickModel();
+                                    },
+                                  ),
+                                ),
+                                if (widget.onOpenSkills != null) ...[
+                                  const SizedBox(width: 6),
+                                  _CompactChip(
+                                    key: const ValueKey('work-composer-skills'),
+                                    icon: Icons.auto_fix_high_rounded,
+                                    label: t('技能', 'Skills'),
+                                    onTap: () {
+                                      unfocus();
+                                      widget.onOpenSkills!();
+                                    },
+                                  ),
+                                ],
+                                if (widget.onOpenInspector != null) ...[
+                                  const SizedBox(width: 6),
+                                  _InspectorQuickButton(
+                                    diffCount: widget.filesChanged > 0 ? widget.filesChanged : widget.diffCount,
+                                    additions: widget.additions,
+                                    deletions: widget.deletions,
+                                    onTap: () {
+                                      unfocus();
+                                      widget.onOpenInspector!();
+                                    },
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
                         ),
                         const SizedBox(width: 6),
-                        Flexible(
-                          child: _CompactChip(
-                            key: const ValueKey('work-composer-model'),
-                            icon: Icons.auto_awesome_rounded,
-                            label: widget.modelLabel.isEmpty ? t('默认模型', 'Default') : widget.modelLabel,
-                            onTap: () {
-                              unfocus();
-                              widget.onPickModel();
-                            },
-                          ),
-                        ),
-                        if (widget.onOpenInspector != null) ...[
-                          const SizedBox(width: 6),
-                          _InspectorQuickButton(
-                            diffCount: widget.diffCount,
-                            onTap: () {
-                              unfocus();
-                              widget.onOpenInspector!();
-                            },
-                          ),
-                        ],
-                        const Spacer(),
                         if (widget.isRunning) ...[
                           if (_hasText) ...[
                             FilledButton.tonalIcon(
@@ -350,6 +434,8 @@ class WorkComposerState extends State<WorkComposer> {
     );
   }
 }
+
+const Color _kBypassTint = Color(0xFFD9532F);
 
 class _OutboxQueueStrip extends StatelessWidget {
   const _OutboxQueueStrip({required this.items, required this.isOnline, this.onFlush, this.onCancel});
@@ -481,31 +567,10 @@ class _DashedBorderPainter extends CustomPainter {
   bool shouldRepaint(_DashedBorderPainter oldDelegate) => oldDelegate.color != color || oldDelegate.radius != radius;
 }
 
-class _PolicyChip extends StatelessWidget {
-  const _PolicyChip({super.key, required this.policy, required this.onTap});
+class _UltraToggleChip extends StatelessWidget {
+  const _UltraToggleChip({super.key, required this.isUltra, required this.onTap});
 
-  final WorkApprovalPolicy policy;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final mew = MewThemeColors.of(context);
-    final (label, icon, tint) = switch (policy) {
-      WorkApprovalPolicy.plan => (t('规划', 'Plan'), Icons.architecture_rounded, scheme.tertiary),
-      WorkApprovalPolicy.ask => (t('审批', 'Ask'), Icons.verified_user_outlined, scheme.primary),
-      WorkApprovalPolicy.sandboxAuto => (t('自动', 'Auto'), Icons.bolt_rounded, mew.success),
-    };
-    return _CompactChip(icon: icon, label: label, tint: tint, onTap: onTap);
-  }
-}
-
-class _CompactChip extends StatelessWidget {
-  const _CompactChip({super.key, required this.icon, required this.label, this.tint, required this.onTap});
-
-  final IconData icon;
-  final String label;
-  final Color? tint;
+  final bool isUltra;
   final VoidCallback onTap;
 
   @override
@@ -513,12 +578,51 @@ class _CompactChip extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final color = tint ?? scheme.onSurfaceVariant;
+    final dark = theme.brightness == Brightness.dark;
+    const ultraAccent = Color(0xFFB35F2C);
+
     return Material(
-      color: tint != null ? color.withValues(alpha: 0.11) : mew.cardSurface,
+      color: isUltra ? ultraAccent.withValues(alpha: dark ? 0.24 : 0.14) : mew.cardSurface,
       shape: StadiumBorder(
-        side: BorderSide(color: tint != null ? color.withValues(alpha: 0.28) : mew.cardBorder, width: 0.8),
+        side: BorderSide(
+          color: isUltra ? ultraAccent.withValues(alpha: 0.62) : mew.cardBorder,
+          width: isUltra ? 1.0 : 0.8,
+        ),
       ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6.5),
+          child: Text(
+            isUltra ? '✦ Ultra' : t('标准', 'Standard'),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: isUltra ? (dark ? const Color(0xFFF0AD7A) : ultraAccent) : scheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+              fontSize: 12,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CompactChip extends StatelessWidget {
+  const _CompactChip({super.key, required this.icon, required this.label, required this.onTap});
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    return Material(
+      color: mew.cardSurface,
+      shape: StadiumBorder(side: BorderSide(color: mew.cardBorder, width: 0.8)),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
@@ -527,14 +631,17 @@ class _CompactChip extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 14, color: color),
+              Icon(icon, size: 14, color: scheme.onSurfaceVariant),
               const SizedBox(width: 4),
               Flexible(
                 child: Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelSmall?.copyWith(color: color, fontWeight: FontWeight.w600),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: scheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
             ],
@@ -546,21 +653,30 @@ class _CompactChip extends StatelessWidget {
 }
 
 class _InspectorQuickButton extends StatelessWidget {
-  const _InspectorQuickButton({required this.diffCount, required this.onTap});
+  const _InspectorQuickButton({
+    required this.diffCount,
+    required this.additions,
+    required this.deletions,
+    required this.onTap,
+  });
 
   final int diffCount;
+  final int additions;
+  final int deletions;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
+    final hasLineStats = additions > 0 || deletions > 0;
+    final hasChanges = diffCount > 0 || hasLineStats;
     return Tooltip(
       message: t('检视器（文件 / Diff / 终端）', 'Inspector (Files / Diff / Terminal)'),
       child: Material(
-        color: diffCount > 0 ? scheme.primary.withValues(alpha: 0.12) : mew.cardSurface,
+        color: hasChanges ? scheme.primary.withValues(alpha: 0.12) : mew.cardSurface,
         shape: StadiumBorder(
-          side: BorderSide(color: diffCount > 0 ? scheme.primary.withValues(alpha: 0.35) : mew.cardBorder, width: 0.8),
+          side: BorderSide(color: hasChanges ? scheme.primary.withValues(alpha: 0.35) : mew.cardBorder, width: 0.8),
         ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
@@ -571,17 +687,35 @@ class _InspectorQuickButton extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  Icons.difference_outlined,
-                  size: 14,
-                  color: diffCount > 0 ? scheme.primary : scheme.onSurfaceVariant,
-                ),
-                if (diffCount > 0) ...[
+                Icon(Icons.difference_outlined, size: 14, color: hasChanges ? scheme.primary : scheme.onSurfaceVariant),
+                if (hasLineStats) ...[
+                  const SizedBox(width: 4),
+                  Text(
+                    '+$additions',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: mew.success,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Text(
+                    '-$deletions',
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: scheme.error,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ] else if (diffCount > 0) ...[
                   const SizedBox(width: 4),
                   Text(
                     '$diffCount',
-                    style: Theme.of(context).textTheme.labelSmall
-                        ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: scheme.primary,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
                 ],
               ],

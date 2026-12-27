@@ -12,6 +12,7 @@ import '../../data/models_misc.dart';
 import '../../state/settings_store.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import 'backup_restore.dart';
 
@@ -754,9 +755,7 @@ class _Pager extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
-    final text = Theme.of(context).textTheme;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
       decoration: BoxDecoration(
@@ -778,27 +777,16 @@ class _Pager extends StatelessWidget {
           ),
           Expanded(
             child: Center(
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<int>(
-                  value: page,
-                  isDense: true,
-                  borderRadius: MewRadius.rMd,
-                  style: text.labelLarge?.copyWith(
-                    color: scheme.onSurface,
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                  ),
-                  selectedItemBuilder: (_) => [
-                    for (var i = 0; i < pages; i++)
-                      Center(child: Text(t('第 ${i + 1} / $pages 页', 'Page ${i + 1} of $pages'))),
-                  ],
-                  items: [
-                    for (var i = 0; i < pages; i++)
-                      DropdownMenuItem(value: i, child: Text(t('第 ${i + 1} 页', 'Page ${i + 1}'))),
-                  ],
-                  onChanged: (value) {
-                    if (value != null) onJump(value);
-                  },
-                ),
+              child: MewDropdownButton<int>(
+                value: page,
+                compact: true,
+                title: t('跳转页码', 'Jump to page'),
+                labelOverride: t('第 ${page + 1} / $pages 页', 'Page ${page + 1} of $pages'),
+                options: [
+                  for (var i = 0; i < pages; i++)
+                    MewDropdownOption(value: i, label: t('第 ${i + 1} 页', 'Page ${i + 1}')),
+                ],
+                onChanged: onJump,
               ),
             ),
           ),

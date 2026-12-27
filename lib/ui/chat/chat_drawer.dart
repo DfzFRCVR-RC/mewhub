@@ -17,6 +17,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
 import '../work/work_drawer_panel.dart';
+import '../work/work_node_switcher_popover.dart';
 import '../work/workspace_shell.dart';
 import 'assistant_popover.dart';
 import 'bookmarks_page.dart';
@@ -329,7 +330,10 @@ class _ChatDrawerState extends State<ChatDrawer> {
             onTap: () => _editProfile(context.read<SettingsStore>()),
           ),
           SidebarReleaseNotice(releaseUpdate: widget.releaseUpdate),
-          const SidebarTodayUsage(),
+          if (work != null && isWork)
+            SidebarQuickNodeSwitcher(work: work, onClose: _close)
+          else
+            const SidebarTodayUsage(),
           if (work != null)
             SidebarModeToggle(
               mode: effectiveMode,

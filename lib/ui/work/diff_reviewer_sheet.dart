@@ -40,6 +40,7 @@ Future<void> showDiffReviewerSheet(
   Future<void> Function(String path, int hunkIndex)? onRevertHunk,
   Future<void> Function(String reviewPrompt)? onSendReviewFeedback,
   Future<List<WorkDiffFile>> Function()? onRefresh,
+  VoidCallback? onOpenGitWorkflow,
 }) => showModalBottomSheet<void>(
   context: context,
   isScrollControlled: true,
@@ -75,6 +76,12 @@ Future<void> showDiffReviewerSheet(
             initialPath: initialPath,
             onRevertHunk: onRevertHunk,
             onRefresh: onRefresh,
+            onOpenGitWorkflow: onOpenGitWorkflow == null
+                ? null
+                : () {
+                    Navigator.of(sheetCtx).pop();
+                    onOpenGitWorkflow();
+                  },
             onSendReviewFeedback: onSendReviewFeedback == null
                 ? null
                 : (prompt) async {
@@ -98,6 +105,7 @@ class DiffReviewerView extends StatefulWidget {
     this.onRevertHunk,
     this.onSendReviewFeedback,
     this.onRefresh,
+    this.onOpenGitWorkflow,
   });
 
   final List<WorkDiffFile> files;
@@ -105,6 +113,7 @@ class DiffReviewerView extends StatefulWidget {
   final Future<void> Function(String path, int hunkIndex)? onRevertHunk;
   final Future<void> Function(String reviewPrompt)? onSendReviewFeedback;
   final Future<List<WorkDiffFile>> Function()? onRefresh;
+  final VoidCallback? onOpenGitWorkflow;
 
   @override
   State<DiffReviewerView> createState() => _DiffReviewerViewState();
@@ -240,12 +249,77 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final file = _activeFile;
+    final totalAdditions = _files.fold<int>(0, (sum, f) => sum + f.additions);
+    final totalDeletions = _files.fold<int>(0, (sum, f) => sum + f.deletions);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        Container(
+          key: const ValueKey('diff-summary-bar'),
+          margin: const EdgeInsets.fromLTRB(12, 8, 12, 2),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: mew.cardSurface,
+            borderRadius: MewRadius.rSm,
+            border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.85),
+          ),
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    t('共 ${_files.length} 个修改文件', '${_files.length} files changed'),
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Text(
+                    t('+$totalAdditions 行', '+$totalAdditions'),
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: mew.success,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    t('-$totalDeletions 行', '-$totalDeletions'),
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: scheme.error,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.onOpenGitWorkflow != null)
+                FilledButton.tonalIcon(
+                  key: const ValueKey('diff-open-git-btn'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    shape: const StadiumBorder(),
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                  ),
+                  onPressed: widget.onOpenGitWorkflow,
+                  icon: const Icon(Icons.commit_rounded, size: 15),
+                  label: Text(
+                    t('提交 / 推送 (Git)', 'Commit / Push (Git)'),
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+            ],
+          ),
+        ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
+          padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
           child: Row(
             children: [
               SegmentedButton<DiffViewMode>(
@@ -301,14 +375,38 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
                     children: [
                       Text(baseName, style: const TextStyle(fontSize: 12)),
                       const SizedBox(width: 5),
-                      Text(
-                        '+${f.additions}',
-                        style: TextStyle(fontSize: 10.5, color: mew.success, fontWeight: FontWeight.w700),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: mew.success.withValues(alpha: 0.12),
+                          borderRadius: MewRadius.rPill,
+                        ),
+                        child: Text(
+                          '+${f.additions}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: mew.success,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ),
                       const SizedBox(width: 3),
-                      Text(
-                        '-${f.deletions}',
-                        style: TextStyle(fontSize: 10.5, color: scheme.error, fontWeight: FontWeight.w700),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: scheme.error.withValues(alpha: 0.12),
+                          borderRadius: MewRadius.rPill,
+                        ),
+                        child: Text(
+                          '-${f.deletions}',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            color: scheme.error,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ),
                     ],
                   ),

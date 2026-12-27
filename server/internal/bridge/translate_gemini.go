@@ -104,10 +104,20 @@ func (p *Proxy) buildGeminiRequest(
 		genCfg["maxOutputTokens"] = v
 	}
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
-		if budget := effortToAnthropicBudget(asString(reasoning["effort"])); budget > 0 {
-			genCfg["thinkingConfig"] = map[string]any{
-				"includeThoughts": true,
-				"thinkingBudget":  budget,
+		effort := normalizeReasoningEffort(asString(reasoning["effort"]))
+		if effort != "" && effort != "none" {
+			if strings.Contains(strings.ToLower(model), "gemini-3") {
+				if level := effortToGeminiThinkingLevel(effort); level != "" {
+					genCfg["thinkingConfig"] = map[string]any{
+						"includeThoughts": true,
+						"thinkingLevel":   level,
+					}
+				}
+			} else if budget := effortToAnthropicBudget(effort); budget > 0 {
+				genCfg["thinkingConfig"] = map[string]any{
+					"includeThoughts": true,
+					"thinkingBudget":  budget,
+				}
 			}
 		}
 	}

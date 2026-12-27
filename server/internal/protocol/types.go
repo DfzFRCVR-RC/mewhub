@@ -52,6 +52,12 @@ const (
 	EventPackUpdateProgress = "pack.update_progress"
 	EventPackUpdated        = "pack.updated"
 	EventPackRolledBack     = "pack.rolled_back"
+
+	EventAgentSpawned   = "agent.spawned"
+	EventAgentUpdated   = "agent.updated"
+	EventAgentOutput    = "agent.output"
+	EventAgentCompleted = "agent.completed"
+	EventAgentFailed    = "agent.failed"
 )
 
 // NodeSessionID is the reserved pseudo-session ID for node-level broadcast events (pack updates, sync conflicts).
@@ -84,20 +90,54 @@ type EventEnvelope struct {
 
 // Session represents a persistent work session in SQLite.
 type Session struct {
-	SessionID      string `json:"session_id"`
-	WorkspaceID    string `json:"workspace_id"`
-	Title          string `json:"title"`
-	EngineID       string `json:"engine_id"`
-	ThreadID       string `json:"thread_id,omitempty"`
-	State          string `json:"state"`
-	ModelRef       string `json:"model_ref,omitempty"`
-	ApprovalPolicy string `json:"approval_policy"`
-	WorktreePath   string `json:"worktree_path,omitempty"`
-	LastSeq        int64  `json:"last_seq"`
-	CreatedAt      int64  `json:"created_at"`
-	UpdatedAt      int64  `json:"updated_at"`
-	Archived       bool   `json:"archived"`
-	MetaJSON       string `json:"meta_json,omitempty"`
+	SessionID         string  `json:"session_id"`
+	WorkspaceID       string  `json:"workspace_id"`
+	WorkspaceName     string  `json:"workspace_name,omitempty"`
+	WorkspacePath     string  `json:"workspace_path,omitempty"`
+	GitBranch         string  `json:"git_branch,omitempty"`
+	Title             string  `json:"title"`
+	EngineID          string  `json:"engine_id"`
+	ThreadID          string  `json:"thread_id,omitempty"`
+	State             string  `json:"state"`
+	ModelRef          string  `json:"model_ref,omitempty"`
+	ApprovalPolicy    string  `json:"approval_policy"`
+	ReasoningEffort   string  `json:"reasoning_effort,omitempty"`
+	ExecutionTier     string  `json:"execution_tier,omitempty"`
+	Pinned            bool    `json:"pinned"`
+	WorktreePath      string  `json:"worktree_path,omitempty"`
+	LastSeq           int64   `json:"last_seq"`
+	TotalInputTokens  int64   `json:"total_input_tokens"`
+	TotalOutputTokens int64   `json:"total_output_tokens"`
+	EstimatedUSD      float64 `json:"estimated_usd"`
+	LastPreview       string  `json:"last_preview,omitempty"`
+	ActiveAgentCount  int     `json:"active_agent_count"`
+	FilesChanged      int     `json:"files_changed"`
+	Additions         int     `json:"additions"`
+	Deletions         int     `json:"deletions"`
+	CreatedAt         int64   `json:"created_at"`
+	UpdatedAt         int64   `json:"updated_at"`
+	Archived          bool    `json:"archived"`
+	MetaJSON          string  `json:"meta_json,omitempty"`
+}
+
+// AgentRecord tracks a primary, coordinator, or helper sub-agent inside a session.
+type AgentRecord struct {
+	AgentID         string `json:"agent_id"`
+	SessionID       string `json:"session_id"`
+	TurnID          string `json:"turn_id,omitempty"`
+	ParentAgentID   string `json:"parent_agent_id,omitempty"`
+	Name            string `json:"name"`
+	Role            string `json:"role"`
+	Status          string `json:"status"`
+	ModelRef        string `json:"model_ref,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	TaskSummary     string `json:"task_summary,omitempty"`
+	CurrentAction   string `json:"current_action,omitempty"`
+	OutputPreview   string `json:"output_preview,omitempty"`
+	TokensUsed      int64  `json:"tokens_used,omitempty"`
+	StartedAt       int64  `json:"started_at"`
+	UpdatedAt       int64  `json:"updated_at"`
+	CompletedAt     int64  `json:"completed_at,omitempty"`
 }
 
 // PendingApproval represents a persisted interactive approval request awaiting mobile decision.

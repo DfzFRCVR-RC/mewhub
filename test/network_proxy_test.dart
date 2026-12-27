@@ -27,16 +27,46 @@ void main() {
   });
 
   group('ProxyEndpoint', () {
-    test('accepts HTTP URLs, SOCKS5 URLs, and legacy host:port without exposing credentials', () {
+    test('accepts HTTP, HTTPS, SOCKS5/5h, SOCKS4/4a URLs, IPv6, and legacy host:port', () {
       final http = ProxyEndpoint.parse('user:p%40ss@proxy.example:8080');
+      final https = ProxyEndpoint.parse('https://alice:s%3Aecret@tls-proxy.example');
       final socks = ProxyEndpoint.parse('socks5://user:pass@127.0.0.1:1080');
+      final socks5h = ProxyEndpoint.parse('socks5h://[::1]:1081');
+      final socks4 = ProxyEndpoint.parse('socks4://user@127.0.0.1');
+      final socks4a = ProxyEndpoint.parse('socks4a://bob@127.0.0.1:1088');
       final legacy = ProxyEndpoint.parse('127.0.0.1:7890');
 
       expect(http.protocol, ProxyProtocol.http);
       expect(http.username, 'user');
       expect(http.password, 'p@ss');
+      expect(http.schemeLabel, 'HTTP');
+
+      expect(https.protocol, ProxyProtocol.https);
+      expect(https.port, 443);
+      expect(https.username, 'alice');
+      expect(https.password, 's:ecret');
+      expect(https.schemeLabel, 'HTTPS');
+
       expect(socks.protocol, ProxyProtocol.socks5);
       expect(socks.node, '127.0.0.1:1080');
+      expect(socks.schemeLabel, 'SOCKS5');
+
+      expect(socks5h.protocol, ProxyProtocol.socks5);
+      expect(socks5h.host, '::1');
+      expect(socks5h.port, 1081);
+      expect(socks5h.node, '[::1]:1081');
+      expect(socks5h.schemeLabel, 'SOCKS5H');
+
+      expect(socks4.protocol, ProxyProtocol.socks4);
+      expect(socks4.port, 1080);
+      expect(socks4.username, 'user');
+      expect(socks4.schemeLabel, 'SOCKS4');
+
+      expect(socks4a.protocol, ProxyProtocol.socks4);
+      expect(socks4a.port, 1088);
+      expect(socks4a.username, 'bob');
+      expect(socks4a.schemeLabel, 'SOCKS4A');
+
       expect(legacy.port, 7890);
       expect(ProxyConfig(name: '', url: 'socks5://127.0.0.1:1080').displayName, '127.0.0.1:1080');
     });
@@ -224,6 +254,183 @@ void main() {
     });
   });
 
+  test('HTTPS proxy performs TLS CONNECT with Basic auth and nests inner HTTPS cleanly', () async {
+    await _realHttp(() async {
+      const certificate = 'test/fixtures/proxy_tls/cert.pem';
+      SecurityContext.defaultContext.setTrustedCertificates(certificate);
+      final context = SecurityContext()
+        ..useCertificateChain(certificate)
+        ..usePrivateKey('test/fixtures/proxy_tls/key.pem');
+      final target = await HttpServer.bindSecure(InternetAddress.loopbackIPv4, 0, context);
+      target.listen((request) async {
+        request.response.write('nested-https-ok');
+        await request.response.close();
+      });
+      addTearDown(() => target.close(force: true));
+
+      final proxy = await SecureServerSocket.bind(InternetAddress.loopbackIPv4, 0, context);
+      final connectLines = <String>[];
+      final authHeaders = <String?>[];
+      proxy.listen((client) async {
+        try {
+          final reader = _SocketBuffer(client);
+          final headerText = await reader.readHttpHeaders();
+          final lines = const LineSplitter().convert(headerText);
+          connectLines.add(lines.first);
+          String? auth;
+          for (final line in lines.skip(1)) {
+            if (line.toLowerCase().startsWith('proxy-authorization:')) {
+              auth = line.substring(line.indexOf(':') + 1).trim();
+            }
+          }
+          authHeaders.add(auth);
+          final expectedAuth = 'Basic ${base64Encode(utf8.encode('tlsuser:tlspass'))}';
+          if (auth != expectedAuth) {
+            client.write('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+            await client.flush();
+            client.destroy();
+            return;
+          }
+          final upstream = await Socket.connect(InternetAddress.loopbackIPv4, target.port);
+          client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          await client.flush();
+          reader.forwardTo(upstream);
+          upstream.listen(client.add, onError: (Object _, StackTrace _) => client.destroy(), onDone: client.close);
+        } catch (_) {
+          client.destroy();
+        }
+      });
+      addTearDown(proxy.close);
+
+      NetConfig.providerProxies = {'https-proxy': 'https://tlsuser:tlspass@127.0.0.1:${proxy.port}'};
+      Net.reconfigure();
+      final body = await Net.text(
+        'GET',
+        Uri.parse('https://localhost:${target.port}/nested'),
+        providerId: 'https-proxy',
+      ).timeout(const Duration(seconds: 10));
+      expect(body, 'nested-https-ok');
+      expect(connectLines.first, 'CONNECT localhost:${target.port} HTTP/1.1');
+      expect(authHeaders.first, 'Basic ${base64Encode(utf8.encode('tlsuser:tlspass'))}');
+
+      final elapsed = await Net.probeProxy(
+        'https://tlsuser:tlspass@127.0.0.1:${proxy.port}',
+        timeout: const Duration(seconds: 5),
+      );
+      expect(elapsed.inMicroseconds, greaterThanOrEqualTo(0));
+      expect(connectLines.last, 'CONNECT example.com:443 HTTP/1.1');
+    });
+  });
+
+  test('SOCKS5h proxy sends ATYP=0x03 for remote domain resolution', () async {
+    await _realHttp(() async {
+      final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      target.listen((request) async {
+        request.response.write('through-socks5h');
+        await request.response.close();
+      });
+      addTearDown(() => target.close(force: true));
+
+      final proxy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final atypValues = <int>[];
+      final destinations = <String>[];
+      proxy.listen((client) async {
+        try {
+          final reader = _SocketBuffer(client);
+          final greeting = await reader.readBytes(2);
+          await reader.readBytes(greeting[1]);
+          client.add([5, 0]);
+          await client.flush();
+          final header = await reader.readBytes(4);
+          atypValues.add(header[3]);
+          final hostLen = (await reader.readBytes(1)).single;
+          final host = utf8.decode(await reader.readBytes(hostLen));
+          final portBytes = await reader.readBytes(2);
+          final port = portBytes[0] * 256 + portBytes[1];
+          destinations.add('$host:$port');
+          final upstream = await Socket.connect(InternetAddress.loopbackIPv4, target.port);
+          client.add([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]);
+          await client.flush();
+          reader.forwardTo(upstream);
+          upstream.listen(client.add, onError: (Object _, StackTrace _) => client.destroy(), onDone: client.close);
+        } catch (_) {
+          client.destroy();
+        }
+      });
+      addTearDown(proxy.close);
+
+      NetConfig.proxy = 'socks5h://127.0.0.1:${proxy.port}';
+      Net.reconfigure();
+      final body = await Net.text('GET', Uri.parse('http://localhost:${target.port}/remote-dns'));
+      expect(body, 'through-socks5h');
+      expect(atypValues, [3]);
+      expect(destinations, ['localhost:${target.port}']);
+    });
+  });
+
+  test('SOCKS4 and SOCKS4a proxies tunnel IPv4 and domain requests and support probing', () async {
+    await _realHttp(() async {
+      final target = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      target.listen((request) async {
+        request.response.write('through-socks4');
+        await request.response.close();
+      });
+      addTearDown(() => target.close(force: true));
+
+      final proxy = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      final recorded = <({List<int> dstIp, String userId, String? domain, int port})>[];
+      proxy.listen((client) async {
+        try {
+          final reader = _SocketBuffer(client);
+          final header = await reader.readBytes(8);
+          expect(header[0], 0x04);
+          expect(header[1], 0x01);
+          final port = header[2] * 256 + header[3];
+          final dstIp = header.sublist(4, 8);
+          final userId = await reader.readNullTerminated();
+          String? domain;
+          if (dstIp[0] == 0 && dstIp[1] == 0 && dstIp[2] == 0 && dstIp[3] != 0) {
+            domain = await reader.readNullTerminated();
+          }
+          recorded.add((dstIp: dstIp, userId: userId, domain: domain, port: port));
+          client.add([0x00, 0x5a, 0x00, 0x00, 127, 0, 0, 1]);
+          await client.flush();
+          if (domain == 'example.com' && port == 443) {
+            return;
+          }
+          final upstream = await Socket.connect(InternetAddress.loopbackIPv4, target.port);
+          reader.forwardTo(upstream);
+          upstream.listen(client.add, onError: (Object _, StackTrace _) => client.destroy(), onDone: client.close);
+        } catch (_) {
+          client.destroy();
+        }
+      });
+      addTearDown(proxy.close);
+
+      NetConfig.proxy = 'socks4://alice@127.0.0.1:${proxy.port}';
+      Net.reconfigure();
+      expect(await Net.text('GET', Uri.parse('http://127.0.0.1:${target.port}/v4')), 'through-socks4');
+      expect(recorded.last.dstIp, [127, 0, 0, 1]);
+      expect(recorded.last.userId, 'alice');
+      expect(recorded.last.domain, isNull);
+
+      NetConfig.proxy = 'socks4a://bob@127.0.0.1:${proxy.port}';
+      Net.reconfigure();
+      expect(await Net.text('GET', Uri.parse('http://localhost:${target.port}/v4a')), 'through-socks4');
+      expect(recorded.last.dstIp, [0, 0, 0, 1]);
+      expect(recorded.last.userId, 'bob');
+      expect(recorded.last.domain, 'localhost');
+
+      final elapsed = await Net.probeProxy(
+        'socks4a://bob@127.0.0.1:${proxy.port}',
+        timeout: const Duration(seconds: 5),
+      );
+      expect(elapsed.inMicroseconds, greaterThanOrEqualTo(0));
+      expect(recorded.last.domain, 'example.com');
+      expect(recorded.last.port, 443);
+    });
+  });
+
   group('proxy settings UI', () {
     late Directory temp;
     late SettingsStore store;
@@ -402,6 +609,30 @@ class _SocketBuffer {
       await ready.future;
     }
     return List.generate(length, (_) => _buffer.removeAt(0));
+  }
+
+  Future<String> readNullTerminated() async {
+    final bytes = <int>[];
+    while (true) {
+      final next = (await readBytes(1)).single;
+      if (next == 0) return utf8.decode(bytes);
+      bytes.add(next);
+    }
+  }
+
+  Future<String> readHttpHeaders() async {
+    final bytes = <int>[];
+    while (true) {
+      bytes.add((await readBytes(1)).single);
+      final len = bytes.length;
+      if (len >= 4 &&
+          bytes[len - 4] == 0x0d &&
+          bytes[len - 3] == 0x0a &&
+          bytes[len - 2] == 0x0d &&
+          bytes[len - 1] == 0x0a) {
+        return latin1.decode(bytes);
+      }
+    }
   }
 
   void forwardTo(Socket destination) {

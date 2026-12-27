@@ -28,6 +28,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/image_viewer.dart';
 import '../widgets/markdown_view.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import 'backup_browser_page.dart';
 import 'backup_restore.dart';
@@ -444,12 +445,12 @@ class _TranslatorPageState extends State<TranslatorPage> {
             child: Row(
               children: [
                 Expanded(
-                  child: DropdownButtonFormField<String>(
-                    initialValue: _target,
-                    decoration: InputDecoration(labelText: t('目标语言', 'Target language')),
-                    items: [for (final e in _langs.entries) DropdownMenuItem(value: e.key, child: Text(e.value))],
+                  child: MewDropdownField<String>(
+                    labelText: t('目标语言', 'Target language'),
+                    leadingIcon: Icons.translate_rounded,
+                    value: _target,
+                    options: [for (final e in _langs.entries) MewDropdownOption(value: e.key, label: e.value)],
                     onChanged: (v) {
-                      if (v == null) return;
                       setState(() => _target = v);
                       context.read<SettingsStore>().update((s) => s.copyWith(translateTarget: v));
                     },
@@ -605,18 +606,31 @@ class _ImageGenPageState extends State<ImageGenPage> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      DropdownButton<String>(
+                      MewDropdownButton<String>(
                         value: size,
-                        underline: const SizedBox.shrink(),
-                        borderRadius: MewRadius.rMd,
-                        items: const [
-                          DropdownMenuItem(value: '1024x1024', child: Text('1:1')),
-                          DropdownMenuItem(value: '1024x1536', child: Text('2:3')),
-                          DropdownMenuItem(value: '1536x1024', child: Text('3:2')),
+                        compact: true,
+                        title: t('画面比例', 'Aspect ratio'),
+                        options: const [
+                          MewDropdownOption(
+                            value: '1024x1024',
+                            label: '1:1',
+                            subtitle: '1024 × 1024',
+                            icon: Icons.crop_square_rounded,
+                          ),
+                          MewDropdownOption(
+                            value: '1024x1536',
+                            label: '2:3',
+                            subtitle: '1024 × 1536',
+                            icon: Icons.crop_portrait_rounded,
+                          ),
+                          MewDropdownOption(
+                            value: '1536x1024',
+                            label: '3:2',
+                            subtitle: '1536 × 1024',
+                            icon: Icons.crop_landscape_rounded,
+                          ),
                         ],
-                        onChanged: (v) {
-                          if (v != null) context.read<SettingsStore>().update((s) => s.copyWith(lastImageGenSize: v));
-                        },
+                        onChanged: (v) => context.read<SettingsStore>().update((s) => s.copyWith(lastImageGenSize: v)),
                       ),
                       const SizedBox(width: 8),
                       FilledButton(
@@ -757,24 +771,28 @@ class _SearchPageState extends State<SearchPage> {
           SliverAppBar.large(
             title: Text(t('搜索消息', 'Search messages')),
             actions: [
-              PopupMenuButton<ConversationSearchSort>(
+              MewPopupMenuButton<ConversationSearchSort>(
                 key: const ValueKey('message-search-sort'),
                 tooltip: t('排序', 'Sort results'),
-                initialValue: _sort,
+                title: t('排序方式', 'Sort results'),
+                selectedValue: _sort,
                 onSelected: _changeSort,
                 icon: const Icon(Icons.sort_rounded),
-                itemBuilder: (context) => [
-                  PopupMenuItem(
+                options: [
+                  MewDropdownOption(
                     value: ConversationSearchSort.relevance,
-                    child: _sortLabel(ConversationSearchSort.relevance, t('相关度', 'Relevance')),
+                    label: t('相关度', 'Relevance'),
+                    icon: Icons.auto_awesome_rounded,
                   ),
-                  PopupMenuItem(
+                  MewDropdownOption(
                     value: ConversationSearchSort.newest,
-                    child: _sortLabel(ConversationSearchSort.newest, t('最新优先', 'Newest first')),
+                    label: t('最新优先', 'Newest first'),
+                    icon: Icons.arrow_downward_rounded,
                   ),
-                  PopupMenuItem(
+                  MewDropdownOption(
                     value: ConversationSearchSort.oldest,
-                    child: _sortLabel(ConversationSearchSort.oldest, t('最早优先', 'Oldest first')),
+                    label: t('最早优先', 'Oldest first'),
+                    icon: Icons.arrow_upward_rounded,
                   ),
                 ],
               ),
@@ -898,13 +916,6 @@ class _SearchPageState extends State<SearchPage> {
       ),
     );
   }
-
-  Widget _sortLabel(ConversationSearchSort sort, String label) => Row(
-    children: [
-      Expanded(child: Text(label)),
-      if (_sort == sort) const Icon(Icons.check_rounded, size: 18),
-    ],
-  );
 }
 
 class _Highlighted extends StatelessWidget {

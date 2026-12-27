@@ -444,6 +444,163 @@ func TestCodexAppServer0180NotificationsAndTurnMeta(t *testing.T) {
 	}
 }
 
+func TestWriteCodexConfigTOMLPoliciesEffortAndUltra(t *testing.T) {
+	// full_bypass -> never + danger-full-access + no network disabled + ultra multi_agent + effort high
+	homeBypass := t.TempDir()
+	pathBypass, err := WriteCodexConfigTOML(LaunchConfig{
+		CodexHome:       homeBypass,
+		ApprovalPolicy:  "full_bypass",
+		ReasoningEffort: "high",
+		ExecutionTier:   "ultra",
+		SandboxNetwork:  false,
+	})
+	if err != nil {
+		t.Fatalf("WriteCodexConfigTOML full_bypass: %v", err)
+	}
+	rawBypass, _ := os.ReadFile(pathBypass)
+	txtBypass := string(rawBypass)
+	for _, want := range []string{
+		`approval_policy = "never"`,
+		`sandbox_mode = "danger-full-access"`,
+		`model_reasoning_effort = "high"`,
+		`[features]`,
+		`multi_agent = true`,
+	} {
+		if !strings.Contains(txtBypass, want) {
+			t.Fatalf("full_bypass config.toml missing %q:\n%s", want, txtBypass)
+		}
+	}
+	if strings.Contains(txtBypass, "network_access = false") {
+		t.Fatalf("full_bypass must NOT disable sandbox network:\n%s", txtBypass)
+	}
+	for _, kv := range BuildSubprocessEnv(LaunchConfig{CodexHome: homeBypass, ApprovalPolicy: "full_bypass"}) {
+		if strings.HasPrefix(kv, "CODEX_SANDBOX_NETWORK_DISABLED=") {
+			t.Fatalf("full_bypass env must NOT set CODEX_SANDBOX_NETWORK_DISABLED")
+		}
+	}
+
+	// plan -> on-request + read-only + effort "none" omitted
+	homePlan := t.TempDir()
+	pathPlan, err := WriteCodexConfigTOML(LaunchConfig{
+		CodexHome:       homePlan,
+		ApprovalPolicy:  "plan",
+		ReasoningEffort: "none",
+		ExecutionTier:   "standard",
+	})
+	if err != nil {
+		t.Fatalf("WriteCodexConfigTOML plan: %v", err)
+	}
+	rawPlan, _ := os.ReadFile(pathPlan)
+	txtPlan := string(rawPlan)
+	for _, want := range []string{`approval_policy = "on-request"`, `sandbox_mode = "read-only"`, `network_access = false`} {
+		if !strings.Contains(txtPlan, want) {
+			t.Fatalf("plan config.toml missing %q:\n%s", want, txtPlan)
+		}
+	}
+	if strings.Contains(txtPlan, "model_reasoning_effort") || strings.Contains(txtPlan, "multi_agent") {
+		t.Fatalf("plan standard none config.toml should omit effort and multi_agent:\n%s", txtPlan)
+	}
+}
+
+func TestCodexExecArgsAndCollabNotificationInterception(t *testing.T) {
+	// Capture args passed to fake codex exec binary.
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	fakeBin := filepath.Join(t.TempDir(), "fake-exec")
+	script := "#!/usr/bin/env python3\nimport sys, json\nwith open(" + `"` + argsFile + `"` + ", 'w') as f:\n    f.write('\\n'.join(sys.argv[1:]))\nprint(json.dumps({'type':'item.started','item':{'id':'sub1','type':'spawn_agent','name':'Helper','role':'researcher','task':'scan'}}), flush=True)\nprint(json.dumps({'type':'item.completed','item':{'id':'sub1','type':'spawn_agent','name':'Helper','role':'researcher','status':'completed','output':'done'}}), flush=True)\nprint(json.dumps({'type':'turn.completed'}), flush=True)\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake exec: %v", err)
+	}
+
+	var mu sync.Mutex
+	var events []Event
+	ad := &CodexExecAdapter{DefaultBinaryPath: fakeBin}
+	w, err := ad.StartWorker(context.Background(), LaunchConfig{
+		SessionID:       "ses_exec",
+		WorkspacePath:   t.TempDir(),
+		CodexHome:       t.TempDir(),
+		ApprovalPolicy:  "full_bypass",
+		ReasoningEffort: "xhigh",
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker exec: %v", err)
+	}
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "run test"}); err != nil {
+		t.Fatalf("StartTurn exec: %v", err)
+	}
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		var spawned, completed bool
+		for _, e := range events {
+			if e.Type == protocol.EventAgentSpawned {
+				spawned = true
+			}
+			if e.Type == protocol.EventAgentCompleted {
+				completed = true
+			}
+		}
+		return spawned && completed
+	}, "codex exec collab agent events")
+
+	rawArgs, _ := os.ReadFile(argsFile)
+	argsStr := string(rawArgs)
+	for _, want := range []string{"--ask-for-approval", "never", "--sandbox", "danger-full-access", "-c", "model_reasoning_effort=xhigh"} {
+		if !strings.Contains(argsStr, want) {
+			t.Fatalf("codex exec args missing %q:\n%s", want, argsStr)
+		}
+	}
+
+	// Verify app-server collabAgentToolCall interception too.
+	events = nil
+	aw := &codexAppServerWorker{
+		cfg:          LaunchConfig{SessionID: "ses_app_collab"},
+		pendingTurns: make(map[string]*pendingTurnMeta),
+		cb: Callbacks{
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		},
+	}
+	aw.handleNotification("item/started", []byte(`{"turnId":"t1","item":{"id":"c1","type":"collabAgentToolCall","agentName":"Analyzer","role":"researcher","prompt":"inspect"}}`))
+	aw.handleNotification("item/completed", []byte(`{"turnId":"t1","item":{"id":"c1","type":"collabAgentToolCall","status":"failed","output":"err"}}`))
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 || events[0].Type != protocol.EventAgentSpawned || events[1].Type != protocol.EventAgentFailed {
+		t.Fatalf("unexpected appserver collab events: %+v", events)
+	}
+}
+
+func TestUltraOrchestratorHelpers(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/demo\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644)
+
+	scan := ScanWorkspace(context.Background(), ws)
+	if len(scan.Stacks) != 1 || scan.Stacks[0] != "Go" || scan.FileCount != 2 {
+		t.Fatalf("unexpected scan: %+v", scan)
+	}
+	plan := BuildUltraPlan("Add feature X", scan)
+	if !strings.Contains(plan, "Add feature X") || !strings.Contains(plan, "Go") {
+		t.Fatalf("unexpected plan: %s", plan)
+	}
+	wrapped := BuildCoderContext("Add feature X", scan, plan)
+	if !strings.Contains(wrapped, "[User Request]\nAdd feature X") {
+		t.Fatalf("unexpected coder context: %s", wrapped)
+	}
+	ver := VerifyWorkspaceChanges(context.Background(), ws)
+	if ver.IsGitRepo || ver.Summary == "" {
+		t.Fatalf("unexpected non-git verification: %+v", ver)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

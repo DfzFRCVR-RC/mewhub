@@ -12,13 +12,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/mizaawa/mewhub/server/internal/vault"
+	xproxy "golang.org/x/net/proxy"
 )
 
 // UsageEvent reports normalized token and USD consumption for a single upstream
@@ -35,7 +35,8 @@ type UsageEvent struct {
 }
 
 // Proxy is the loopback zero-leak Vault & Protocol Bridge serving OpenAI
-// Responses endpoints, a built-in /responses/compact fallback, and an MCP proxy.
+// Responses, Chat Completions, Anthropic Messages, Gemini generateContent,
+// a built-in /responses/compact fallback, and an MCP proxy.
 type Proxy struct {
 	store   *vault.Store
 	tokens  *vault.TokenManager
@@ -45,6 +46,10 @@ type Proxy struct {
 	baseClient *http.Client
 	respCache  *boundedResponseCache
 	sigSide    *signatureSideTable
+
+	proxyMu              sync.RWMutex
+	defaultUpstreamProxy string
+	proxyClients         map[string]*http.Client
 
 	stickyMu  sync.Mutex
 	stickyIdx map[string]int
@@ -70,20 +75,35 @@ func NewProxy(
 		baseClient: &http.Client{
 			Timeout: 10 * time.Minute,
 		},
-		respCache:  newBoundedResponseCache(512),
-		sigSide:    newSignatureSideTable(1024),
-		stickyIdx:  make(map[string]int),
-		mcpRateWin: make(map[string][]time.Time),
+		respCache:    newBoundedResponseCache(512),
+		sigSide:      newSignatureSideTable(1024),
+		proxyClients: make(map[string]*http.Client),
+		stickyIdx:    make(map[string]int),
+		mcpRateWin:   make(map[string][]time.Time),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", p.handleHealthz)
+	mux.HandleFunc("GET /p/{provider_id}/v1/models", p.handleModels)
 	mux.HandleFunc("POST /p/{provider_id}/v1/responses", p.handleResponses)
 	mux.HandleFunc("POST /p/{provider_id}/v1/responses/compact", p.handleCompact)
+	mux.HandleFunc("POST /p/{provider_id}/v1/chat/completions", p.handleChatCompletions)
+	mux.HandleFunc("POST /p/{provider_id}/v1/messages", p.handleAnthropicMessages)
+	mux.HandleFunc("POST /p/{provider_id}/v1beta/models/{model_action}", p.handleGeminiGenerateContent)
 	mux.HandleFunc("/mcp/{mcp_id}", p.handleMCP)
 	mux.HandleFunc("/mcp/{mcp_id}/{rest...}", p.handleMCP)
 	p.mux = mux
 	return p
+}
+
+// SetDefaultUpstreamProxy configures the fallback outbound proxy URL
+// (supporting http://, https://, socks5://, and socks5h:// with optional
+// user:pass authentication) used when a provider has no per-provider
+// UpstreamProxy set.
+func (p *Proxy) SetDefaultUpstreamProxy(proxyURL string) {
+	p.proxyMu.Lock()
+	defer p.proxyMu.Unlock()
+	p.defaultUpstreamProxy = strings.TrimSpace(proxyURL)
 }
 
 // Handler returns the HTTP handler for direct use in unit tests.
@@ -152,30 +172,8 @@ func (p *Proxy) newScrubber() *vault.Scrubber {
 
 func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
-	scope, ok := p.authenticateRequest(r)
+	scope, providerID, provider, ok := p.authorizeProviderRequest(w, r, scrubber)
 	if !ok {
-		writeBridgeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired MewHub session token", scrubber)
-		return
-	}
-
-	providerID := r.PathValue("provider_id")
-	if len(scope.AllowedProviders) > 0 && !slices.Contains(scope.AllowedProviders, providerID) {
-		writeBridgeError(w, http.StatusForbidden, "provider_not_allowed", "provider not allowed for this session token", scrubber)
-		return
-	}
-
-	if err := p.tokens.CheckBudget(scope.SessionID); err != nil {
-		writeBridgeError(w, http.StatusPaymentRequired, "mewhub_budget_exceeded", err.Error(), scrubber)
-		return
-	}
-
-	if p.store == nil {
-		writeBridgeError(w, http.StatusServiceUnavailable, "vault_unavailable", "vault store is not initialized", scrubber)
-		return
-	}
-	provider, ok := p.store.GetProvider(providerID)
-	if !ok {
-		writeBridgeError(w, http.StatusNotFound, "provider_not_found", fmt.Sprintf("provider %q not found in vault", providerID), scrubber)
 		return
 	}
 
@@ -205,149 +203,16 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 		delete(req, "previous_response_id")
 	}
 
-	modelID := asString(req["model"])
-	var modelCfg *vault.ModelEntry
-	for i := range provider.Models {
-		if provider.Models[i].ID == modelID || (provider.Models[i].LocalID != "" && provider.Models[i].LocalID == modelID) {
-			m := provider.Models[i]
-			modelCfg = &m
-			if m.ID != "" && m.ID != modelID {
-				modelID = m.ID
-				req["model"] = modelID
-			}
-			break
-		}
-	}
-
+	modelID, modelCfg := resolveModelConfig(provider, req)
 	stream := asBool(req["stream"], false)
-	kind := normalizeProviderKind(provider)
-	keys := provider.Keys
-	if len(keys) == 0 {
-		keys = []string{""}
-	}
-	startIdx := p.stickyKeyIndex(scope.SessionID, providerID, len(keys))
-	client := p.clientForProvider(provider)
 
-	var (
-		upstreamResp  *http.Response
-		usedKey       string
-		usedKeyIdx    int
-		freeformTools map[string]bool
-	)
-
-	for attempt := 0; attempt < len(keys); attempt++ {
-		idx := (startIdx + attempt) % len(keys)
-		apiKey := keys[idx]
-		kd := keyDomainHash(providerID, apiKey)
-
-		upReq, ff, buildErr := p.buildUpstreamRequest(r.Context(), kind, provider, modelCfg, req, apiKey, kd, stream)
-		if buildErr != nil {
-			writeBridgeError(w, http.StatusBadRequest, "build_request_failed", buildErr.Error(), scrubber)
-			return
-		}
-		freeformTools = ff
-
-		resp, doErr := client.Do(upReq)
-		if doErr != nil {
-			if attempt+1 < len(keys) {
-				continue
-			}
-			writeBridgeError(w, http.StatusBadGateway, "upstream_unreachable", doErr.Error(), scrubber)
-			return
-		}
-
-		if shouldFailoverStatus(resp.StatusCode) && attempt+1 < len(keys) {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			continue
-		}
-
-		upstreamResp = resp
-		usedKey = apiKey
-		usedKeyIdx = idx
-		break
-	}
-
-	if upstreamResp == nil {
-		writeBridgeError(w, http.StatusBadGateway, "upstream_failed", "no upstream response available", scrubber)
+	upstreamResp, kind, kd, freeformTools, ok := p.dispatchUpstream(w, r, scope, providerID, provider, modelCfg, req, stream, scrubber)
+	if !ok {
 		return
 	}
 	defer upstreamResp.Body.Close()
 
-	// Update sticky key index so subsequent turns stay warm on the healthy key.
-	p.setStickyKeyIndex(scope.SessionID, providerID, usedKeyIdx)
-
-	if upstreamResp.StatusCode >= 400 {
-		rawErr, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 1<<20))
-		scrubbedErr := scrubber.ScrubBytes(rawErr)
-		ct := upstreamResp.Header.Get("Content-Type")
-		if ct == "" {
-			ct = "application/json; charset=utf-8"
-		}
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(upstreamResp.StatusCode)
-		_, _ = w.Write(scrubbedErr)
-		return
-	}
-
-	kd := keyDomainHash(providerID, usedKey)
-	var (
-		respID      string
-		outputItems []any
-		usage       UsageEvent
-		transErr    error
-	)
-
-	switch kind {
-	case "openai_responses":
-		if stream {
-			respID, outputItems, usage, transErr = p.passthroughResponsesStream(w, upstreamResp.Body, scrubber)
-		} else {
-			raw, readErr := io.ReadAll(upstreamResp.Body)
-			if readErr != nil {
-				transErr = readErr
-			} else {
-				respID, outputItems, usage, transErr = p.passthroughResponsesJSON(w, raw, scrubber)
-			}
-		}
-	case "openai_chat":
-		if stream {
-			respID, outputItems, usage, transErr = p.streamChatToResponses(w, upstreamResp.Body, modelID, freeformTools, scrubber)
-		} else {
-			raw, readErr := io.ReadAll(upstreamResp.Body)
-			if readErr != nil {
-				transErr = readErr
-			} else {
-				respID, outputItems, usage, transErr = p.nonStreamChatToResponses(w, raw, modelID, freeformTools, scrubber)
-			}
-		}
-	case "anthropic":
-		if stream {
-			respID, outputItems, usage, transErr = p.streamAnthropicToResponses(w, upstreamResp.Body, modelID, kd, freeformTools, scrubber)
-		} else {
-			raw, readErr := io.ReadAll(upstreamResp.Body)
-			if readErr != nil {
-				transErr = readErr
-			} else {
-				respID, outputItems, usage, transErr = p.nonStreamAnthropicToResponses(w, raw, modelID, kd, freeformTools, scrubber)
-			}
-		}
-	case "google":
-		if stream {
-			respID, outputItems, usage, transErr = p.streamGeminiToResponses(w, upstreamResp.Body, modelID, kd, freeformTools, scrubber)
-		} else {
-			raw, readErr := io.ReadAll(upstreamResp.Body)
-			if readErr != nil {
-				transErr = readErr
-			} else {
-				respID, outputItems, usage, transErr = p.nonStreamGeminiToResponses(w, raw, modelID, kd, freeformTools, scrubber)
-			}
-		}
-	default:
-		writeBridgeError(w, http.StatusBadRequest, "unsupported_provider_kind", "unsupported provider kind "+provider.Kind, scrubber)
-		return
-	}
-
+	respID, outputItems, usage, transErr := p.runCanonicalTranslator(w, kind, upstreamResp.Body, modelID, kd, freeformTools, stream, scrubber)
 	if transErr != nil && !stream {
 		writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
 		return
@@ -365,16 +230,7 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Record usage & notify callback.
-	usage.SessionID = scope.SessionID
-	usage.ProviderID = providerID
-	usage.ModelID = modelID
-	usage.EstimatedUSD = p.pricing.EstimateUSD(modelID, usage.InputTokens, usage.CachedTokens, usage.OutputTokens, usage.ReasoningTokens)
-	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.ReasoningTokens > 0 {
-		_ = p.tokens.RecordUsage(scope.SessionID, usage.InputTokens, usage.CachedTokens, usage.OutputTokens, usage.EstimatedUSD)
-		if p.onUsage != nil {
-			p.onUsage(usage)
-		}
-	}
+	p.recordUsage(scope, providerID, modelID, usage)
 }
 
 func (p *Proxy) buildUpstreamRequest(
@@ -403,6 +259,29 @@ func (p *Proxy) buildUpstreamRequest(
 		targetURL = joinBaseAndPath(provider.BaseURL, path)
 		payload = shallowCloneMap(req)
 		payload["store"] = false
+		if reasoning, ok := payload["reasoning"].(map[string]any); ok {
+			effort := normalizeReasoningEffort(asString(reasoning["effort"]))
+			if effort == "none" {
+				delete(payload, "reasoning")
+			} else if effort != "" {
+				rClone := shallowCloneMap(reasoning)
+				rClone["effort"] = effort
+				if asString(rClone["summary"]) == "" {
+					rClone["summary"] = "auto"
+				}
+				payload["reasoning"] = rClone
+			}
+		} else if effort := normalizeReasoningEffort(asString(payload["reasoning_effort"])); effort != "" {
+			delete(payload, "reasoning_effort")
+			if effort == "none" {
+				delete(payload, "reasoning")
+			} else {
+				payload["reasoning"] = map[string]any{
+					"effort":  effort,
+					"summary": "auto",
+				}
+			}
+		}
 		mergeCustomBodies(payload, provider.CustomBodies)
 		if modelCfg != nil {
 			mergeCustomBodies(payload, modelCfg.CustomBodies)
@@ -900,33 +779,118 @@ func (p *Proxy) setStickyKeyIndex(sessionID, providerID string, idx int) {
 }
 
 func (p *Proxy) clientForProvider(provider vault.ProviderEntry) *http.Client {
-	if strings.TrimSpace(provider.UpstreamProxy) == "" {
+	rawProxy := strings.TrimSpace(provider.UpstreamProxy)
+	p.proxyMu.RLock()
+	if rawProxy == "" {
+		rawProxy = p.defaultUpstreamProxy
+	}
+	if rawProxy == "" {
+		p.proxyMu.RUnlock()
 		return p.baseClient
 	}
-	u, err := url.Parse(strings.TrimSpace(provider.UpstreamProxy))
-	if err != nil || u.Scheme == "" {
+	if cached, ok := p.proxyClients[rawProxy]; ok {
+		p.proxyMu.RUnlock()
+		return cached
+	}
+	p.proxyMu.RUnlock()
+
+	client, err := buildProxyClient(rawProxy)
+	if err != nil {
 		return p.baseClient
 	}
+
+	p.proxyMu.Lock()
+	defer p.proxyMu.Unlock()
+	if existing, ok := p.proxyClients[rawProxy]; ok {
+		client.CloseIdleConnections()
+		return existing
+	}
+	if p.proxyClients == nil {
+		p.proxyClients = make(map[string]*http.Client)
+	}
+	p.proxyClients[rawProxy] = client
+	return client
+}
+
+func buildProxyClient(rawURL string) (*http.Client, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("bridge: parse proxy url: %w", err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme == "" || strings.TrimSpace(u.Host) == "" {
+		return nil, fmt.Errorf("bridge: proxy url missing scheme or host")
+	}
+
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = http.ProxyURL(u)
+	switch scheme {
+	case "http", "https":
+		tr.Proxy = http.ProxyURL(u)
+	case "socks5", "socks5h":
+		var auth *xproxy.Auth
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			auth = &xproxy.Auth{
+				User:     u.User.Username(),
+				Password: pw,
+			}
+		}
+		addr := u.Host
+		if u.Port() == "" {
+			addr = net.JoinHostPort(u.Hostname(), "1080")
+		}
+		baseDialer := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		dialer, err := xproxy.SOCKS5("tcp", addr, auth, baseDialer)
+		if err != nil {
+			return nil, fmt.Errorf("bridge: create socks5 dialer: %w", err)
+		}
+		// Never let ambient HTTP_PROXY env vars override an explicit SOCKS5 proxy.
+		tr.Proxy = nil
+		if ctxDialer, ok := dialer.(xproxy.ContextDialer); ok {
+			tr.DialContext = ctxDialer.DialContext
+		} else {
+			tr.DialContext = func(_ context.Context, network, address string) (net.Conn, error) {
+				return dialer.Dial(network, address)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("bridge: unsupported proxy scheme %q", scheme)
+	}
+
 	return &http.Client{
 		Transport: tr,
 		Timeout:   10 * time.Minute,
-	}
+	}, nil
 }
 
 func normalizeProviderKind(provider vault.ProviderEntry) string {
 	k := strings.ToLower(strings.TrimSpace(provider.Kind))
-	if provider.Vertex || k == "google" || k == "gemini" || k == "vertex" {
+	if provider.Vertex {
 		return "google"
 	}
-	if k == "anthropic" || k == "claude" {
+	switch k {
+	case "google", "gemini", "vertex":
+		return "google"
+	case "anthropic", "claude":
 		return "anthropic"
-	}
-	if provider.UseResponsesAPI {
+	case "openai_responses", "responses":
 		return "openai_responses"
+	case "openai_chat", "chat":
+		return "openai_chat"
+	case "openai", "openrouter", "deepseek", "zhipu", "moonshot", "dashscope", "volc", "siliconflow", "xai", "azure", "custom":
+		if provider.UseResponsesAPI {
+			return "openai_responses"
+		}
+		return "openai_chat"
+	default:
+		if provider.UseResponsesAPI {
+			return "openai_responses"
+		}
+		return "openai_chat"
 	}
-	return "openai_chat"
 }
 
 func shouldFailoverStatus(code int) bool {
@@ -991,7 +955,8 @@ func extractReasoningText(item map[string]any) string {
 	if s := asString(item["text"]); s != "" {
 		return s
 	}
-	if summary, ok := item["summary"].([]any); ok {
+	switch summary := item["summary"].(type) {
+	case []any:
 		var b strings.Builder
 		for _, elem := range summary {
 			if m, ok := elem.(map[string]any); ok {
@@ -1001,6 +966,17 @@ func extractReasoningText(item map[string]any) string {
 					}
 					b.WriteString(txt)
 				}
+			}
+		}
+		return b.String()
+	case []map[string]any:
+		var b strings.Builder
+		for _, m := range summary {
+			if txt := asString(m["text"]); txt != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(txt)
 			}
 		}
 		return b.String()
@@ -1022,6 +998,17 @@ func extractPlainText(content any) string {
 					}
 					b.WriteString(txt)
 				}
+			}
+		}
+		return b.String()
+	case []map[string]any:
+		var b strings.Builder
+		for _, m := range c {
+			if txt := asString(m["text"]); txt != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(txt)
 			}
 		}
 		return b.String()

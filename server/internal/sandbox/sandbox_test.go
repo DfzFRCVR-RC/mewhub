@@ -62,6 +62,16 @@ func TestShouldAutoApproveNeverAllowsL3(t *testing.T) {
 	}
 }
 
+func TestShouldAutoApproveFullBypassAliases(t *testing.T) {
+	for _, policy := range []string{"full_bypass", "never", "full_access", "yolo", "danger_full_access", "FULL_BYPASS"} {
+		for _, lvl := range []RiskLevel{RiskL0, RiskL1, RiskL2, RiskL3} {
+			if !ShouldAutoApprove(policy, lvl) {
+				t.Fatalf("expected full bypass policy %q to auto-approve %s", policy, lvl)
+			}
+		}
+	}
+}
+
 func TestAnalyzeBlastRadius(t *testing.T) {
 	diff := `--- a/internal/auth/auth.go
 +++ b/internal/auth/auth.go

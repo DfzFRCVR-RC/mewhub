@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version            = "2.0.0"
+	version            = "2.1.0"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
@@ -232,6 +232,9 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 			apiSrv.PublishUsageEvent(ev)
 		}
 	})
+	if cfg.UpstreamProxy != "" {
+		bridgeProxy.SetDefaultUpstreamProxy(cfg.UpstreamProxy)
+	}
 	proxyAddr, err := bridgeProxy.Start(ctx)
 	if err != nil {
 		return fmt.Errorf("start loopback vault bridge: %w", err)

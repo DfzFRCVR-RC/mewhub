@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/i18n.dart';
 import '../theme.dart';
 import '../widgets/motion.dart';
+import 'compact_popover.dart';
 
 /// Keep the message gradient visible between the floating controls.
 class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
@@ -22,6 +23,10 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.onCloseMap,
     this.focusReading = false,
     this.onSwitchToWork,
+    this.onPickWorkNode,
+    this.activeWorkNodeName,
+    this.activeWorkNodeOnline = false,
+    this.workNodeCount = 0,
     this.workBadgeCount = 0,
     this.workRunning = false,
     this.enableWorkHandoff = false,
@@ -35,6 +40,10 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   final bool inMap, hasMessages;
   final bool focusReading;
   final VoidCallback? onSwitchToWork;
+  final void Function(Rect anchorRect)? onPickWorkNode;
+  final String? activeWorkNodeName;
+  final bool activeWorkNodeOnline;
+  final int workNodeCount;
   final int workBadgeCount;
   final bool workRunning;
   final bool enableWorkHandoff;
@@ -189,15 +198,34 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                   Stack(
                     clipBehavior: Clip.none,
                     children: [
-                      _HeaderActionButton(
-                        key: const ValueKey('chat-header-work-switch'),
-                        tooltip: t('切换到工作区', 'Switch to Work Mode'),
-                        onTap: () => _unfocusAnd(onSwitchToWork),
-                        child: CustomPaint(
-                          size: const Size.square(19),
-                          painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
+                      if (onPickWorkNode != null && workNodeCount > 0)
+                        _WorkSplitSwitchPill(
+                          onSwitchToWork: () => _unfocusAnd(onSwitchToWork),
+                          onPickWorkNode: (rect) {
+                            FocusManager.instance.primaryFocus?.unfocus();
+                            onPickWorkNode!(rect);
+                          },
+                          activeNodeName: activeWorkNodeName,
+                          activeNodeOnline: activeWorkNodeOnline,
+                        )
+                      else
+                        Builder(
+                          builder: (btnContext) => _HeaderActionButton(
+                            key: const ValueKey('chat-header-work-switch'),
+                            tooltip: t('切换到工作区', 'Switch to Work Mode'),
+                            onTap: () => _unfocusAnd(onSwitchToWork),
+                            onLongPress: onPickWorkNode == null
+                                ? null
+                                : () {
+                                    FocusManager.instance.primaryFocus?.unfocus();
+                                    onPickWorkNode!(anchorRectOf(btnContext));
+                                  },
+                            child: CustomPaint(
+                              size: const Size.square(19),
+                              painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
+                            ),
+                          ),
                         ),
-                      ),
                       if (workBadgeCount > 0)
                         Positioned(
                           right: -2,
@@ -334,10 +362,17 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
 
 /// Tactile soft-tonal circular icon button with subtle rim & shadow.
 class _HeaderActionButton extends StatelessWidget {
-  const _HeaderActionButton({super.key, required this.tooltip, required this.onTap, required this.child});
+  const _HeaderActionButton({
+    super.key,
+    required this.tooltip,
+    required this.onTap,
+    this.onLongPress,
+    required this.child,
+  });
 
   final String tooltip;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final Widget child;
 
   @override
@@ -354,6 +389,7 @@ class _HeaderActionButton extends StatelessWidget {
         message: tooltip,
         child: MewPressScale(
           onTap: onTap,
+          onLongPress: onLongPress,
           scale: 0.90,
           child: Container(
             width: 39,
@@ -365,6 +401,110 @@ class _HeaderActionButton extends StatelessWidget {
               boxShadow: MewShadows.soft(context),
             ),
             child: Center(child: child),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Compact split pill combining 1-tap switch into Work Mode (`>_`) with a
+/// quick cloud computer switcher chevron anchored to the whole capsule.
+class _WorkSplitSwitchPill extends StatelessWidget {
+  const _WorkSplitSwitchPill({
+    required this.onSwitchToWork,
+    required this.onPickWorkNode,
+    this.activeNodeName,
+    this.activeNodeOnline = false,
+  });
+
+  final VoidCallback onSwitchToWork;
+  final void Function(Rect anchorRect) onPickWorkNode;
+  final String? activeNodeName;
+  final bool activeNodeOnline;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final nodeLabel = (activeNodeName ?? '').trim();
+    final pickerTooltip = nodeLabel.isEmpty
+        ? t('切换云电脑', 'Switch cloud computer')
+        : t('切换云电脑 · $nodeLabel', 'Switch node · $nodeLabel');
+
+    return Builder(
+      builder: (capsuleContext) => Container(
+        height: 39,
+        decoration: BoxDecoration(
+          color: mew.glassSurface.withValues(alpha: dark ? 0.9 : 0.95),
+          borderRadius: MewRadius.rPill,
+          border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.85),
+          boxShadow: MewShadows.soft(context),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: MewRadius.rPill,
+          clipBehavior: Clip.antiAlias,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Semantics(
+                button: true,
+                label: t('切换到工作区', 'Switch to Work Mode'),
+                child: Tooltip(
+                  message: t('切换到工作区', 'Switch to Work Mode'),
+                  child: InkWell(
+                    key: const ValueKey('chat-header-work-switch'),
+                    onTap: onSwitchToWork,
+                    onLongPress: () => onPickWorkNode(anchorRectOf(capsuleContext)),
+                    child: SizedBox(
+                      width: 35,
+                      height: 39,
+                      child: Stack(
+                        alignment: Alignment.center,
+                        children: [
+                          CustomPaint(
+                            size: const Size.square(18),
+                            painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
+                          ),
+                          Positioned(
+                            right: 5,
+                            bottom: 7,
+                            child: Container(
+                              width: 5.5,
+                              height: 5.5,
+                              decoration: BoxDecoration(
+                                color: activeNodeOnline ? mew.success : colors.outline,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              Container(width: 0.75, height: 18, color: mew.cardBorder.withValues(alpha: 0.80)),
+              Semantics(
+                button: true,
+                label: pickerTooltip,
+                child: Tooltip(
+                  message: pickerTooltip,
+                  child: InkWell(
+                    key: const ValueKey('chat-header-work-node-picker'),
+                    onTap: () => onPickWorkNode(anchorRectOf(capsuleContext)),
+                    child: SizedBox(
+                      width: 24,
+                      height: 39,
+                      child: Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: colors.onSurfaceVariant),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

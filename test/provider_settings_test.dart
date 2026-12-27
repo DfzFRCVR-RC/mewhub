@@ -181,8 +181,9 @@ void main() {
       await tester.pumpWidget(app(const SettingsPage(), dark: dark));
       await tester.pumpAndSettle();
       expect(find.text('MewHub'), findsNothing);
-      expect(find.text('外观'), findsOneWidget);
       expect(find.text('供应商'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('界面与交互体验'), 260, scrollable: find.byType(Scrollable).first);
+      expect(find.text('界面与交互体验'), findsOneWidget);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
@@ -289,6 +290,7 @@ void main() {
 
       // Starts collapsed: toggle header visible, palette grid & swatches hidden.
       final toggle = find.byKey(const ValueKey('accent-picker-toggle'));
+      await tester.scrollUntilVisible(toggle, 260, scrollable: find.byType(Scrollable).first);
       await tester.ensureVisible(toggle);
       await tester.pumpAndSettle();
       expect(toggle, findsOneWidget);
@@ -316,6 +318,7 @@ void main() {
       final scrollable = tester.state<ScrollableState>(find.byType(Scrollable).first);
       scrollable.position.jumpTo(0);
       await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(toggle, 260, scrollable: find.byType(Scrollable).first);
       await tester.ensureVisible(toggle);
       await tester.pumpAndSettle();
       await tester.tap(toggle);

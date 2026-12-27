@@ -254,13 +254,20 @@ class WorkPreferences {
     this.syncSearchByNode = const {},
     this.syncPromptsByNode = const {},
     this.preferredMirrorPrefix = '',
+    this.activeNodeId = '',
+    this.defaultReasoningEffort = 'medium',
+    this.defaultExecutionTier = 'standard',
+    this.githubUsername = '',
+    this.githubAvatarUrl = '',
+    this.githubDefaultCloneDir = '~/projects',
+    this.syncGithubTokenToNodes = true,
   });
 
-  static const supportedPolicies = ['plan', 'ask', 'sandbox_auto'];
+  static const supportedPolicies = ['plan', 'ask', 'sandbox_auto', 'full_bypass'];
 
   final bool showHeaderSwitch;
 
-  /// One of: `'plan'`, `'ask'`, `'sandbox_auto'`.
+  /// One of: `'plan'`, `'ask'`, `'sandbox_auto'`, `'full_bypass'`.
   final String defaultApprovalPolicy;
   final WorkWebhookSettings globalWebhook;
   final Map<String, List<String>> syncedProvidersByNode;
@@ -268,6 +275,13 @@ class WorkPreferences {
   final Map<String, bool> syncSearchByNode;
   final Map<String, bool> syncPromptsByNode;
   final String preferredMirrorPrefix;
+  final String activeNodeId;
+  final String defaultReasoningEffort;
+  final String defaultExecutionTier;
+  final String githubUsername;
+  final String githubAvatarUrl;
+  final String githubDefaultCloneDir;
+  final bool syncGithubTokenToNodes;
 
   List<String> syncedProvidersFor(String nodeId) => syncedProvidersByNode[nodeId] ?? const [];
   List<String> syncedMcpFor(String nodeId) => syncedMcpByNode[nodeId] ?? const [];
@@ -283,6 +297,13 @@ class WorkPreferences {
     Map<String, bool>? syncSearchByNode,
     Map<String, bool>? syncPromptsByNode,
     String? preferredMirrorPrefix,
+    String? activeNodeId,
+    String? defaultReasoningEffort,
+    String? defaultExecutionTier,
+    String? githubUsername,
+    String? githubAvatarUrl,
+    String? githubDefaultCloneDir,
+    bool? syncGithubTokenToNodes,
   }) => WorkPreferences(
     showHeaderSwitch: showHeaderSwitch ?? this.showHeaderSwitch,
     defaultApprovalPolicy: defaultApprovalPolicy ?? this.defaultApprovalPolicy,
@@ -292,10 +313,20 @@ class WorkPreferences {
     syncSearchByNode: syncSearchByNode ?? this.syncSearchByNode,
     syncPromptsByNode: syncPromptsByNode ?? this.syncPromptsByNode,
     preferredMirrorPrefix: preferredMirrorPrefix ?? this.preferredMirrorPrefix,
+    activeNodeId: activeNodeId ?? this.activeNodeId,
+    defaultReasoningEffort: defaultReasoningEffort ?? this.defaultReasoningEffort,
+    defaultExecutionTier: defaultExecutionTier ?? this.defaultExecutionTier,
+    githubUsername: githubUsername ?? this.githubUsername,
+    githubAvatarUrl: githubAvatarUrl ?? this.githubAvatarUrl,
+    githubDefaultCloneDir: githubDefaultCloneDir ?? this.githubDefaultCloneDir,
+    syncGithubTokenToNodes: syncGithubTokenToNodes ?? this.syncGithubTokenToNodes,
   );
 
   factory WorkPreferences.fromJson(Map<String, dynamic> j) {
     final rawPolicy = asStr(j['defaultApprovalPolicy'], 'ask').trim().toLowerCase();
+    final rawCloneDir = asStr(j['githubDefaultCloneDir'], '~/projects').trim();
+    final rawEffort = asStr(j['defaultReasoningEffort'], 'medium').trim().toLowerCase();
+    final rawTier = asStr(j['defaultExecutionTier'], 'standard').trim().toLowerCase();
     return WorkPreferences(
       showHeaderSwitch: asBool(j['showHeaderSwitch'], true),
       defaultApprovalPolicy: supportedPolicies.contains(rawPolicy) ? rawPolicy : 'ask',
@@ -305,6 +336,13 @@ class WorkPreferences {
       syncSearchByNode: _parseBoolMap(j['syncSearchByNode']),
       syncPromptsByNode: _parseBoolMap(j['syncPromptsByNode']),
       preferredMirrorPrefix: asStr(j['preferredMirrorPrefix']),
+      activeNodeId: asStr(j['activeNodeId']),
+      defaultReasoningEffort: rawEffort.isEmpty ? 'medium' : rawEffort,
+      defaultExecutionTier: rawTier == 'ultra' ? 'ultra' : 'standard',
+      githubUsername: asStr(j['githubUsername']),
+      githubAvatarUrl: asStr(j['githubAvatarUrl']),
+      githubDefaultCloneDir: rawCloneDir.isEmpty ? '~/projects' : rawCloneDir,
+      syncGithubTokenToNodes: asBool(j['syncGithubTokenToNodes'], true),
     );
   }
 
@@ -317,6 +355,13 @@ class WorkPreferences {
     'syncSearchByNode': syncSearchByNode,
     'syncPromptsByNode': syncPromptsByNode,
     'preferredMirrorPrefix': preferredMirrorPrefix,
+    'activeNodeId': activeNodeId,
+    'defaultReasoningEffort': defaultReasoningEffort,
+    'defaultExecutionTier': defaultExecutionTier,
+    'githubUsername': githubUsername,
+    'githubAvatarUrl': githubAvatarUrl,
+    'githubDefaultCloneDir': githubDefaultCloneDir,
+    'syncGithubTokenToNodes': syncGithubTokenToNodes,
   };
 
   static Map<String, List<String>> _parseStringListMap(dynamic raw) {

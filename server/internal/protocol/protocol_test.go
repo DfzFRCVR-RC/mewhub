@@ -251,3 +251,83 @@ func TestWSS_SSE_And_RPCFallback(t *testing.T) {
 		t.Fatalf("SSE Last-Event-ID replay mismatch: id=%q event=%q", sawID, sawEvent)
 	}
 }
+
+func TestLegacySchemaMigrationAndEnrichedSessionSync(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+
+	// Simulate an older v2.0.0 sessions table missing all v2.1.0 columns.
+	rawStore, err := OpenStore(StoreOptions{DBPath: dbPath, NodeID: "n1"})
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	_ = rawStore.Close()
+
+	// Create a true minimal legacy DB file from scratch.
+	legacyPath := filepath.Join(t.TempDir(), "v200.db")
+	stTmp, err := OpenStore(StoreOptions{DBPath: legacyPath, NodeID: "n1"})
+	if err != nil {
+		t.Fatalf("open legacy tmp: %v", err)
+	}
+	_, _ = stTmp.DB().Exec(`DROP TABLE sessions;`)
+	_, err = stTmp.DB().Exec(`CREATE TABLE sessions (
+		session_id TEXT PRIMARY KEY,
+		workspace_id TEXT NOT NULL,
+		title TEXT NOT NULL DEFAULT '',
+		engine_id TEXT NOT NULL DEFAULT 'codex-appserver',
+		thread_id TEXT NOT NULL DEFAULT '',
+		state TEXT NOT NULL DEFAULT 'idle',
+		model_ref TEXT NOT NULL DEFAULT '',
+		approval_policy TEXT NOT NULL DEFAULT 'ask',
+		worktree_path TEXT NOT NULL DEFAULT '',
+		last_seq INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		archived INTEGER NOT NULL DEFAULT 0,
+		meta_json TEXT NOT NULL DEFAULT '{}'
+	);`)
+	if err != nil {
+		t.Fatalf("recreate legacy table: %v", err)
+	}
+	_, err = stTmp.DB().Exec(`INSERT INTO sessions (session_id, workspace_id, title, created_at, updated_at) VALUES ('ses_old', 'ws1', 'Old Session', 100, 100);`)
+	if err != nil {
+		t.Fatalf("insert legacy row: %v", err)
+	}
+	_ = stTmp.Close()
+
+	// Re-open with v2.1.0 OpenStore twice to verify idempotent ALTER TABLE migration.
+	for i := 0; i < 2; i++ {
+		st, err := OpenStore(StoreOptions{DBPath: legacyPath, NodeID: "n1"})
+		if err != nil {
+			t.Fatalf("reopen %d failed: %v", i, err)
+		}
+		got, err := st.GetSession("ses_old")
+		if err != nil {
+			t.Fatalf("GetSession (pass %d): %v", i, err)
+		}
+		if i == 0 {
+			if got.ReasoningEffort != "medium" || got.ExecutionTier != "standard" || got.Pinned {
+				t.Fatalf("unexpected migrated defaults (pass 0): %+v", got)
+			}
+			pinned := true
+			tier := "ultra"
+			effort := "xhigh"
+			_, err = st.UpdateSessionFields("ses_old", SessionUpdate{Pinned: &pinned, ExecutionTier: &tier, ReasoningEffort: &effort})
+			if err != nil {
+				t.Fatalf("UpdateSessionFields: %v", err)
+			}
+			_ = st.AddSessionUsage("ses_old", 100, 50, 0.25)
+			_ = st.UpdateSessionDiffStats("ses_old", 3, 12, 4, "feat/v21")
+			_ = st.UpdateSessionActiveAgents("ses_old", 2)
+			_ = st.UpdateSessionLastPreview("ses_old", "Done scanning workspace")
+		}
+		if i == 1 {
+			if !got.Pinned || got.ExecutionTier != "ultra" || got.ReasoningEffort != "xhigh" ||
+				got.TotalInputTokens != 100 || got.TotalOutputTokens != 50 || got.EstimatedUSD != 0.25 ||
+				got.FilesChanged != 3 || got.Additions != 12 || got.Deletions != 4 || got.GitBranch != "feat/v21" ||
+				got.ActiveAgentCount != 2 || got.LastPreview != "Done scanning workspace" {
+				t.Fatalf("enriched session fields did not persist: %+v", got)
+			}
+		}
+		_ = st.Close()
+	}
+}

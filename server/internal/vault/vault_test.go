@@ -344,3 +344,82 @@ func TestScrubberVariantsAndCrossChunkSplitting(t *testing.T) {
 		t.Fatalf("unexpected streamed output: %q", streamed)
 	}
 }
+
+func TestGitHubAuthVaultLifecycleAndScrubbing(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const pat = "ghp_TESTTOKEN1234567890SECRET"
+	ghJSON, _ := json.Marshal(GitHubAuthEntry{
+		Token:    pat,
+		Username: "octocat",
+		Email:    "octo@example.com",
+		APIBase:  "https://api.github.com",
+	})
+	if _, _, err := st.ApplyDelta([]SyncEntity{{
+		EntityID:     "github_auth:default",
+		Kind:         "github_auth",
+		HLC:          "2026-12-27T01:00:00Z#1",
+		WriterDevice: "dev-a",
+		Payload:      ghJSON,
+	}}); err != nil {
+		t.Fatalf("ApplyDelta github_auth: %v", err)
+	}
+	if !st.Summary().HasGitHubAuth {
+		t.Fatalf("expected HasGitHubAuth=true in summary: %+v", st.Summary())
+	}
+
+	// Ensure secret is NOT plaintext on disk and IS reloaded from sealed vault.
+	encBytes, _ := os.ReadFile(filepath.Join(dir, vaultFileName))
+	if bytes.Contains(encBytes, []byte(pat)) {
+		t.Fatalf("GitHub PAT leaked in plaintext inside secrets.vault.enc")
+	}
+	reloaded, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	gh, ok := reloaded.GetGitHubAuth()
+	if !ok || gh.Token != pat || gh.Username != "octocat" {
+		t.Fatalf("unexpected reloaded github auth: %+v ok=%v", gh, ok)
+	}
+	if !strings.Contains(strings.Join(reloaded.AllActiveSecrets(), ","), pat) {
+		t.Fatalf("AllActiveSecrets missing GitHub PAT")
+	}
+
+	// Conflict masking must never expose raw PAT.
+	ghConflict, _ := json.Marshal(GitHubAuthEntry{Token: "ghp_OTHERSECRET999999999", Username: "other"})
+	_, conflicts, err := reloaded.ApplyDelta([]SyncEntity{{
+		EntityID:     "github_auth:default",
+		Kind:         "github_auth",
+		BaseHash:     "stale-hash",
+		WriterDevice: "dev-b",
+		Payload:      ghConflict,
+	}})
+	if err != nil || len(conflicts) != 1 {
+		t.Fatalf("expected conflict on github_auth: err=%v conflicts=%+v", err, conflicts)
+	}
+	if strings.Contains(conflicts[0].ExistingMask, pat) || strings.Contains(conflicts[0].IncomingMask, "ghp_OTHERSECRET999999999") {
+		t.Fatalf("conflict mask leaked GitHub PAT: %+v", conflicts[0])
+	}
+
+	// Revoke removes github_auth.
+	if err := reloaded.RevokeEntities([]string{"github_auth:default"}); err != nil {
+		t.Fatalf("RevokeEntities: %v", err)
+	}
+	if reloaded.Summary().HasGitHubAuth {
+		t.Fatalf("expected HasGitHubAuth=false after revoke")
+	}
+	if _, ok := reloaded.GetGitHubAuth(); ok {
+		t.Fatalf("expected GetGitHubAuth false after revoke")
+	}
+
+	// Wipe clears github_auth and counts it.
+	_, _, _ = reloaded.ApplyDelta([]SyncEntity{{EntityID: "github_auth:default", Kind: "github_auth", Payload: ghJSON}})
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	rec, err := reloaded.Wipe(priv)
+	if err != nil || rec.EntitiesCleared != 1 || reloaded.Summary().HasGitHubAuth {
+		t.Fatalf("unexpected wipe result: rec=%+v err=%v sum=%+v", rec, err, reloaded.Summary())
+	}
+}

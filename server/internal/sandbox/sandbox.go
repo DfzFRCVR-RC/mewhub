@@ -261,9 +261,22 @@ func splitShellSegments(cmd string) []string {
 	return out
 }
 
+// IsFullBypassPolicy reports whether policy disables approval gating across all risk levels (L0..L3).
+func IsFullBypassPolicy(policy string) bool {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "full_bypass", "never", "full_access", "yolo", "danger_full_access":
+		return true
+	default:
+		return false
+	}
+}
+
 // ShouldAutoApprove returns whether approval policy permits automatic approval of the given risk level.
-// L3 is NEVER auto-approved under any policy.
+// Standard policies (plan, ask, sandbox_auto) NEVER auto-approve L3; only explicit full_bypass aliases do.
 func ShouldAutoApprove(policy string, level RiskLevel) bool {
+	if IsFullBypassPolicy(policy) {
+		return true
+	}
 	if level == RiskL3 {
 		return false
 	}

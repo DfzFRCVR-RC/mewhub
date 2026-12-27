@@ -233,12 +233,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Manual CLI fallback starts collapsed in v2.1.0; expand it before checking command text.
+      expect(find.byKey(const ValueKey('install-command-text')), findsNothing);
+      await tester.ensureVisible(find.byKey(const ValueKey('install-manual-cli-toggle')));
+      await tester.tap(find.byKey(const ValueKey('install-manual-cli-toggle')));
+      await tester.pumpAndSettle();
+
       SelectableText commandWidget() =>
           tester.widget<SelectableText>(find.byKey(const ValueKey('install-command-text')));
 
       expect(commandWidget().data, 'curl -fsSL $installScriptUrl | bash -s -- --port 8443');
 
       // Customize port, domain, mirror, docker, dev-tools
+      await tester.ensureVisible(find.byKey(const ValueKey('install-port-field')));
       await tester.enterText(find.byKey(const ValueKey('install-port-field')), '9443');
       await tester.enterText(find.byKey(const ValueKey('install-domain-field')), 'work.example.com');
       await tester.tap(find.byKey(const ValueKey('install-mirror-dropdown')));
@@ -764,11 +771,12 @@ void main() {
       // Without WorkAppState (legacy test tree compatibility)
       await tester.pumpWidget(wrapApp(const SettingsPage(), includeWork: false));
       await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(find.text('远端工作'), 260, scrollable: find.byType(Scrollable).first);
-      expect(find.text('远端工作'), findsOneWidget);
-      expect(find.text('工作节点'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('云电脑与远端开发'), 260, scrollable: find.byType(Scrollable).first);
+      expect(find.text('云电脑与远端开发'), findsOneWidget);
+      expect(find.text('云电脑节点'), findsOneWidget);
+      expect(find.text('GitHub 集成'), findsOneWidget);
       expect(find.text('密钥与配置同步'), findsOneWidget);
-      expect(find.text('工作偏好与提醒'), findsOneWidget);
+      expect(find.text('Codex 策略与 Ultra 模式'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // With WorkAppState populated
@@ -790,7 +798,7 @@ void main() {
 
       await tester.pumpWidget(wrapApp(const SettingsPage(), includeWork: true));
       await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(find.text('工作节点'), 260, scrollable: find.byType(Scrollable).first);
+      await tester.scrollUntilVisible(find.text('云电脑节点'), 260, scrollable: find.byType(Scrollable).first);
       expect(find.text('1/1 在线 · 28ms'), findsOneWidget);
       expect(find.text('已授权同步 1 个供应商'), findsOneWidget);
       expect(tester.takeException(), isNull);

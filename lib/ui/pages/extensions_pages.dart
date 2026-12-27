@@ -15,6 +15,7 @@ import '../../state/settings_store.dart';
 import '../../tools/mcp.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 
 class McpPage extends StatelessWidget {
@@ -628,17 +629,38 @@ class LorebookPage extends StatelessWidget {
                   value: regex,
                   onChanged: (v) => set(() => regex = v ?? false),
                 ),
-                DropdownButtonFormField<InjectPosition>(
-                  initialValue: pos,
-                  decoration: InputDecoration(labelText: t('注入位置', 'Position')),
-                  items: [
-                    DropdownMenuItem(value: InjectPosition.beforeSystem, child: Text(t('系统提示词之前', 'Before system'))),
-                    DropdownMenuItem(value: InjectPosition.afterSystem, child: Text(t('系统提示词之后', 'After system'))),
-                    DropdownMenuItem(value: InjectPosition.topOfChat, child: Text(t('对话开头', 'Top of chat'))),
-                    DropdownMenuItem(value: InjectPosition.bottomOfChat, child: Text(t('最新消息之前', 'Before latest'))),
-                    DropdownMenuItem(value: InjectPosition.atDepth, child: Text(t('指定深度', 'At depth'))),
+                MewDropdownField<InjectPosition>(
+                  labelText: t('注入位置', 'Position'),
+                  leadingIcon: Icons.vertical_align_center_rounded,
+                  value: pos,
+                  options: [
+                    MewDropdownOption(
+                      value: InjectPosition.beforeSystem,
+                      label: t('系统提示词之前', 'Before system'),
+                      icon: Icons.vertical_align_top_rounded,
+                    ),
+                    MewDropdownOption(
+                      value: InjectPosition.afterSystem,
+                      label: t('系统提示词之后', 'After system'),
+                      icon: Icons.vertical_align_center_rounded,
+                    ),
+                    MewDropdownOption(
+                      value: InjectPosition.topOfChat,
+                      label: t('对话开头', 'Top of chat'),
+                      icon: Icons.first_page_rounded,
+                    ),
+                    MewDropdownOption(
+                      value: InjectPosition.bottomOfChat,
+                      label: t('最新消息之前', 'Before latest'),
+                      icon: Icons.last_page_rounded,
+                    ),
+                    MewDropdownOption(
+                      value: InjectPosition.atDepth,
+                      label: t('指定深度', 'At depth'),
+                      icon: Icons.layers_outlined,
+                    ),
                   ],
-                  onChanged: (v) => set(() => pos = v ?? pos),
+                  onChanged: (v) => set(() => pos = v),
                 ),
               ],
             ),

@@ -15,6 +15,7 @@ import '../settings/accent_color_picker.dart';
 import '../settings/network_options.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 
 /// Default model assignments for each background task.
@@ -335,14 +336,18 @@ class DisplaySettingsPage extends StatelessWidget {
               ListTile(
                 leading: const IconBadge(Icons.font_download_outlined),
                 title: Text(t('字体', 'Font')),
-                trailing: DropdownButton<ChatFont>(
+                trailing: MewDropdownButton<ChatFont>(
                   value: d.chatFont,
-                  underline: const SizedBox.shrink(),
-                  borderRadius: MewRadius.rMd,
-                  items: [
-                    DropdownMenuItem(value: ChatFont.system, child: Text(t('系统', 'System'))),
-                    DropdownMenuItem(value: ChatFont.serif, child: Text(t('衬线', 'Serif'))),
-                    DropdownMenuItem(value: ChatFont.mono, child: Text(t('等宽', 'Mono'))),
+                  compact: true,
+                  title: t('字体', 'Font'),
+                  options: [
+                    MewDropdownOption(
+                      value: ChatFont.system,
+                      label: t('系统', 'System'),
+                      icon: Icons.text_fields_rounded,
+                    ),
+                    MewDropdownOption(value: ChatFont.serif, label: t('衬线', 'Serif'), icon: Icons.title_rounded),
+                    MewDropdownOption(value: ChatFont.mono, label: t('等宽', 'Mono'), icon: Icons.code_rounded),
                   ],
                   onChanged: (v) => set((x) => x.copyWith(chatFont: v)),
                 ),
@@ -686,7 +691,8 @@ class _SearchTile extends StatelessWidget {
                   : t('无需配置', 'No setup')),
       ),
       onTap: () => store.update((x) => x.copyWith(searchServiceIndex: index)),
-      trailing: PopupMenuButton<String>(
+      trailing: MewPopupMenuButton<String>(
+        title: cfg.label,
         onSelected: (v) async {
           if (v == 'key') {
             final k = await promptText(context, 'API Key', initial: cfg.apiKey);
@@ -704,11 +710,18 @@ class _SearchTile extends StatelessWidget {
             });
           }
         },
-        itemBuilder: (context) => [
-          if (cfg.needsKey) PopupMenuItem(value: 'key', child: Text(t('设置 Key', 'Set key'))),
-          if (cfg.type == SearchServiceType.searxng) PopupMenuItem(value: 'url', child: Text(t('设置地址', 'Set URL'))),
-          PopupMenuItem(value: 'n', child: Text(t('结果数量', 'Max results'))),
-          PopupMenuItem(value: 'del', child: Text(t('删除', 'Delete'))),
+        options: [
+          if (cfg.needsKey) MewDropdownOption(value: 'key', label: t('设置 Key', 'Set key'), icon: Icons.key_rounded),
+          if (cfg.type == SearchServiceType.searxng)
+            MewDropdownOption(value: 'url', label: t('设置地址', 'Set URL'), icon: Icons.link_rounded),
+          MewDropdownOption(value: 'n', label: t('结果数量', 'Max results'), icon: Icons.format_list_numbered_rounded),
+          MewDropdownOption(
+            value: 'del',
+            label: t('删除', 'Delete'),
+            icon: Icons.delete_outline_rounded,
+            destructive: true,
+            dividerBefore: true,
+          ),
         ],
       ),
     );
@@ -898,8 +911,8 @@ class ProxyManagerPage extends StatelessWidget {
           SettingsGroup(
             title: t('已保存的代理', 'Saved proxies'),
             footer: t(
-              '支持 host:port、http:// 和 socks5:// 地址。代理地址与认证信息保存在系统安全存储中。点击代理可设为默认，供应商也可单独选择。',
-              'Accepts host:port, http:// and socks5:// addresses. URLs and credentials are stored securely. Tap a proxy to make it the default; providers can also choose one individually.',
+              '支持 host:port、http://、https://、socks5:// / socks5h:// 和 socks4:// / socks4a:// 地址。代理地址与认证信息保存在系统安全存储中。点击代理可设为默认，供应商也可单独选择。',
+              'Accepts host:port, http://, https://, socks5:// / socks5h:// and socks4:// / socks4a:// addresses. URLs and credentials are stored securely. Tap a proxy to make it the default; providers can also choose one individually.',
             ),
             children: [
               if (settings.proxies.isEmpty)
@@ -992,11 +1005,11 @@ class _ProxyListTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final protocol = () {
+    final protocolLabel = () {
       try {
-        return ProxyEndpoint.parse(proxy.url).protocol;
+        return ProxyEndpoint.parse(proxy.url).schemeLabel;
       } catch (_) {
-        return ProxyProtocol.http;
+        return ProxyProtocol.http.label;
       }
     }();
     return ListTile(
@@ -1016,14 +1029,11 @@ class _ProxyListTile extends StatelessWidget {
             ),
         ],
       ),
-      subtitle: Text(
-        '${protocol == ProxyProtocol.socks5 ? 'SOCKS5' : 'HTTP'} · ${proxy.displayAddress}',
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
+      subtitle: Text('$protocolLabel · ${proxy.displayAddress}', maxLines: 1, overflow: TextOverflow.ellipsis),
       onTap: onToggleDefault,
-      trailing: PopupMenuButton<String>(
+      trailing: MewPopupMenuButton<String>(
         tooltip: t('管理代理', 'Manage proxy'),
+        title: proxy.displayName,
         onSelected: (action) {
           switch (action) {
             case 'alive':
@@ -1038,15 +1048,22 @@ class _ProxyListTile extends StatelessWidget {
               onDelete();
           }
         },
-        itemBuilder: (_) => [
-          PopupMenuItem(value: 'alive', child: Text(t('测活', 'Test connection'))),
-          PopupMenuItem(value: 'latency', child: Text(t('测延迟', 'Measure latency'))),
-          PopupMenuItem(
+        options: [
+          MewDropdownOption(value: 'alive', label: t('测活', 'Test connection'), icon: Icons.wifi_tethering_rounded),
+          MewDropdownOption(value: 'latency', label: t('测延迟', 'Measure latency'), icon: Icons.speed_rounded),
+          MewDropdownOption(
             value: 'default',
-            child: Text(isDefault ? t('取消默认', 'Clear default') : t('设为默认', 'Set as default')),
+            label: isDefault ? t('取消默认', 'Clear default') : t('设为默认', 'Set as default'),
+            icon: isDefault ? Icons.star_outline_rounded : Icons.star_rounded,
           ),
-          PopupMenuItem(value: 'edit', child: Text(t('编辑', 'Edit'))),
-          PopupMenuItem(value: 'delete', child: Text(t('删除', 'Delete'))),
+          MewDropdownOption(value: 'edit', label: t('编辑', 'Edit'), icon: Icons.edit_outlined),
+          MewDropdownOption(
+            value: 'delete',
+            label: t('删除', 'Delete'),
+            icon: Icons.delete_outline_rounded,
+            destructive: true,
+            dividerBefore: true,
+          ),
         ],
       ),
     );
@@ -1065,6 +1082,37 @@ class _ProxyEditorSheetState extends State<_ProxyEditorSheet> {
   late final TextEditingController _name = TextEditingController(text: widget.existing?.name ?? '');
   late final TextEditingController _url = TextEditingController(text: widget.existing?.url ?? '');
   final _formKey = GlobalKey<FormState>();
+  late ProxyProtocol _protocol = _detectProtocol(_url.text);
+
+  ProxyProtocol _detectProtocol(String raw) {
+    final trimmed = raw.trim().toLowerCase();
+    if (trimmed.startsWith('https://')) return ProxyProtocol.https;
+    if (trimmed.startsWith('socks5://') || trimmed.startsWith('socks5h://')) return ProxyProtocol.socks5;
+    if (trimmed.startsWith('socks4://') || trimmed.startsWith('socks4a://')) return ProxyProtocol.socks4;
+    return ProxyProtocol.http;
+  }
+
+  String _hintFor(ProxyProtocol protocol) => switch (protocol) {
+    ProxyProtocol.http => 'http://user:pass@127.0.0.1:7890',
+    ProxyProtocol.https => 'https://user:pass@proxy.example.com:443',
+    ProxyProtocol.socks5 => 'socks5h://user:pass@127.0.0.1:1080',
+    ProxyProtocol.socks4 => 'socks4a://127.0.0.1:1080',
+  };
+
+  void _selectProtocol(ProxyProtocol next) {
+    final current = _url.text.trim();
+    final schemeIdx = current.indexOf('://');
+    final rewritten = schemeIdx >= 0
+        ? '${next.defaultScheme}://${current.substring(schemeIdx + 3)}'
+        : (current.isEmpty ? '${next.defaultScheme}://' : '${next.defaultScheme}://$current');
+    setState(() {
+      _protocol = next;
+      _url.value = TextEditingValue(
+        text: rewritten,
+        selection: TextSelection.collapsed(offset: rewritten.length),
+      );
+    });
+  }
 
   @override
   void dispose() {
@@ -1095,15 +1143,63 @@ class _ProxyEditorSheetState extends State<_ProxyEditorSheet> {
               hintText: t('例如：东京节点', 'For example, Tokyo'),
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Text(
+                t('协议', 'Protocol'),
+                style: Theme.of(context).textTheme.labelLarge
+                    ?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+              const Spacer(),
+              MewDropdownButton<ProxyProtocol>(
+                key: const ValueKey('proxy-protocol-dropdown'),
+                value: _protocol,
+                compact: true,
+                title: t('代理协议', 'Proxy protocol'),
+                options: const [
+                  MewDropdownOption(
+                    value: ProxyProtocol.http,
+                    label: 'HTTP',
+                    subtitle: 'http:// · CONNECT / basic auth',
+                    icon: Icons.http_rounded,
+                  ),
+                  MewDropdownOption(
+                    value: ProxyProtocol.https,
+                    label: 'HTTPS',
+                    subtitle: 'https:// · TLS CONNECT tunnel',
+                    icon: Icons.lock_outline_rounded,
+                  ),
+                  MewDropdownOption(
+                    value: ProxyProtocol.socks5,
+                    label: 'SOCKS5 / 5h',
+                    subtitle: 'socks5:// · remote DNS & auth',
+                    icon: Icons.vpn_lock_outlined,
+                  ),
+                  MewDropdownOption(
+                    value: ProxyProtocol.socks4,
+                    label: 'SOCKS4 / 4a',
+                    subtitle: 'socks4:// · IPv4 & domain tunnel',
+                    icon: Icons.router_outlined,
+                  ),
+                ],
+                onChanged: _selectProtocol,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
           TextFormField(
             controller: _url,
             keyboardType: TextInputType.url,
             autocorrect: false,
+            onChanged: (value) {
+              final detected = _detectProtocol(value);
+              if (detected != _protocol) setState(() => _protocol = detected);
+            },
             decoration: InputDecoration(
               labelText: t('代理地址', 'Proxy URL'),
-              hintText: 'socks5://user:pass@127.0.0.1:1080',
-              helperText: 'http://、socks5://、host:port',
+              hintText: _hintFor(_protocol),
+              helperText: 'http://、https://、socks5(h)://、socks4(a)://、host:port',
             ),
             validator: (value) {
               try {
