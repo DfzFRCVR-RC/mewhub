@@ -32,6 +32,19 @@ class WorkDrawerPanel extends StatefulWidget {
 class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
   String? _menuOpenId;
 
+  @override
+  void initState() {
+    super.initState();
+    unawaited(
+      Future<void>.microtask(() async {
+        if (!mounted) return;
+        try {
+          await context.read<WorkAppState>().refreshAllConnectedSessions();
+        } catch (_) {}
+      }),
+    );
+  }
+
   Future<void> _createSession(WorkAppState work, {String? nodeId}) async {
     FocusManager.instance.primaryFocus?.unfocus();
     if (work.nodes.isEmpty) {
@@ -151,21 +164,25 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                   title: t('尚未连接远端服务器', 'No remote server yet'),
                   subtitle: t('连接你的 Linux/macOS 服务器后即可在此查看仓库与任务。', 'Connect your server to see repos & tasks here.'),
                 )
-              : ListView(
-                  padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
-                  children: [
-                    for (final node in nodes) ...[
-                      _NodeGroupHeader(
-                        node: node,
-                        connectionState: work.connectionStateFor(node.id),
-                        latencyMs: work.latencyFor(node.id),
-                        selected: activeNode?.id == node.id,
-                        onSelect: () => work.selectNode(node.id),
-                        onNewTask: () => unawaited(_createSession(work, nodeId: node.id)),
-                      ),
-                      ..._buildNodeSessions(context, work, node),
+              : RefreshIndicator(
+                  onRefresh: work.refreshAllConnectedSessions,
+                  child: ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+                    children: [
+                      for (final node in nodes) ...[
+                        _NodeGroupHeader(
+                          node: node,
+                          connectionState: work.connectionStateFor(node.id),
+                          latencyMs: work.latencyFor(node.id),
+                          selected: activeNode?.id == node.id,
+                          onSelect: () => work.selectNode(node.id),
+                          onNewTask: () => unawaited(_createSession(work, nodeId: node.id)),
+                        ),
+                        ..._buildNodeSessions(context, work, node),
+                      ],
                     ],
-                  ],
+                  ),
                 ),
         ),
         Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),

@@ -22,11 +22,13 @@ class WorkSessionController extends ChangeNotifier {
     required this._db,
     required this._transportProvider,
     this._onSessionChanged,
+    this._modelRefNormalizer,
   });
 
   final AppDatabase _db;
   final WorkTransportClient? Function() _transportProvider;
   final void Function(WorkSession updated)? _onSessionChanged;
+  final String Function(String ref)? _modelRefNormalizer;
 
   WorkSession _session;
   final List<WorkEvent> _events = [];
@@ -39,6 +41,7 @@ class WorkSessionController extends ChangeNotifier {
   bool _backgroundActive = false;
   bool _disposed = false;
   bool _flushingOutbox = false;
+  Future<int>? _hydrating;
 
   WorkSession get session => _session;
   List<WorkEvent> get events => List<WorkEvent>.unmodifiable(_events);
@@ -65,6 +68,39 @@ class WorkSessionController extends ChangeNotifier {
   bool get hasPendingApprovals => pendingApprovals.isNotEmpty;
   bool get hasQueuedOffline => _pendingOutbox.isNotEmpty;
 
+  String _normalizeModelRef(String ref) {
+    final trimmed = ref.trim();
+    if (trimmed.isEmpty) return '';
+    return _modelRefNormalizer == null ? trimmed : _modelRefNormalizer(trimmed);
+  }
+
+  /// Updates non-cursor session metadata synced from the remote node without
+  /// discarding locally reduced timeline state or advancing `lastAckedSeq`.
+  void mergeRemoteMetadata(WorkSession remote) {
+    if (_disposed || remote.id != _session.id) return;
+    final changed =
+        _session.title != remote.title ||
+        _session.workspacePath != remote.workspacePath ||
+        _session.gitBranch != remote.gitBranch ||
+        _session.modelRef != remote.modelRef ||
+        _session.approvalPolicy != remote.approvalPolicy ||
+        _session.engineId != remote.engineId ||
+        _session.pinned != remote.pinned ||
+        (_events.isEmpty && _session.state != remote.state);
+    _session = _session.copyWith(
+      workspacePath: remote.workspacePath,
+      gitBranch: remote.gitBranch,
+      title: remote.title,
+      modelRef: remote.modelRef,
+      approvalPolicy: remote.approvalPolicy,
+      engineId: remote.engineId,
+      pinned: remote.pinned,
+      state: _events.isEmpty ? remote.state : _session.state,
+      updatedAt: remote.updatedAt.isAfter(_session.updatedAt) ? remote.updatedAt : _session.updatedAt,
+    );
+    if (changed) notifyListeners();
+  }
+
   /// Loads persisted events and pending outbox entries from SQLite.
   Future<void> loadFromDb() async {
     final storedEvents = await _db.listWorkEvents(_session.id);
@@ -90,72 +126,163 @@ class WorkSessionController extends ChangeNotifier {
 
   /// Applies a live or replayed [WorkEvent] from the remote daemon.
   Future<void> applyIncomingEvent(WorkEvent event) async {
-    if (_disposed || event.sessionId != _session.id) return;
+    final applied = await applyBatchEvents([event]);
+    if (_disposed || applied == 0) return;
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected && event.seq > 0) {
+      unawaited(transport.sendAck(_session.id, event.seq));
+    }
+  }
 
-    if (event.type == 'session.snapshot_reset') {
-      _events
-        ..clear()
-        ..add(event);
-      _seenSeqs
-        ..clear()
-        ..add(event.seq);
-      await _db.replaceWorkEvents(_session.id, [event]);
-    } else {
-      if (_seenSeqs.contains(event.seq)) return;
-      _seenSeqs.add(event.seq);
-      _events.add(event);
-      await _db.insertWorkEvent(event);
+  /// Inserts unseen [WorkEvent]s in a single SQLite batch, handles
+  /// `session.snapshot_reset`, clears echoed outbox items, attributes usage,
+  /// recomputes reduced state once, and persists the updated session header.
+  Future<int> applyBatchEvents(List<WorkEvent> incoming) async {
+    if (_disposed || incoming.isEmpty) return 0;
+
+    final relevant = incoming.where((e) => e.sessionId == _session.id).toList()..sort((a, b) => a.seq.compareTo(b.seq));
+    if (relevant.isEmpty) return 0;
+
+    var latestResetIndex = -1;
+    for (var i = relevant.length - 1; i >= 0; i--) {
+      if (relevant[i].type == 'session.snapshot_reset') {
+        latestResetIndex = i;
+        break;
+      }
     }
 
-    // Clear confirmed offline outbox item when echoed back by the daemon.
-    final echoedClientMsgId = asStrOrNull(event.payload['client_msg_id'] ?? event.payload['clientMsgId']);
-    if (echoedClientMsgId != null && echoedClientMsgId.isNotEmpty) {
-      final hadItem = _pendingOutbox.any((item) => item.clientMsgId == echoedClientMsgId);
-      if (hadItem) {
-        await _db.deleteWorkOutboxByClientMsgId(echoedClientMsgId);
-        _pendingOutbox = _pendingOutbox.where((item) => item.clientMsgId != echoedClientMsgId).toList();
+    final List<WorkEvent> newEvents;
+    if (latestResetIndex >= 0) {
+      final bySeq = <int, WorkEvent>{};
+      for (var i = latestResetIndex; i < relevant.length; i++) {
+        bySeq[relevant[i].seq] = relevant[i];
+      }
+      final replaced = bySeq.values.toList()..sort((a, b) => a.seq.compareTo(b.seq));
+      _events
+        ..clear()
+        ..addAll(replaced);
+      _seenSeqs
+        ..clear()
+        ..addAll(replaced.map((e) => e.seq));
+      newEvents = replaced;
+      await _db.replaceWorkEvents(_session.id, replaced);
+    } else {
+      newEvents = <WorkEvent>[];
+      for (final event in relevant) {
+        if (_seenSeqs.add(event.seq)) {
+          newEvents.add(event);
+        }
+      }
+      if (newEvents.isEmpty) return 0;
+      _events.addAll(newEvents);
+      await _db.insertWorkEvents(newEvents);
+    }
+
+    if (_disposed) return newEvents.length;
+
+    // Clear confirmed offline outbox items when echoed back by the daemon.
+    final echoedIds = <String>{};
+    for (final event in newEvents) {
+      final echoedClientMsgId = asStrOrNull(event.payload['client_msg_id'] ?? event.payload['clientMsgId']);
+      if (echoedClientMsgId != null && echoedClientMsgId.isNotEmpty) {
+        echoedIds.add(echoedClientMsgId);
+      }
+    }
+    if (echoedIds.isNotEmpty && _pendingOutbox.isNotEmpty) {
+      final matchedIds = _pendingOutbox
+          .where((item) => echoedIds.contains(item.clientMsgId))
+          .map((item) => item.clientMsgId)
+          .toSet();
+      if (matchedIds.isNotEmpty) {
+        for (final clientMsgId in matchedIds) {
+          await _db.deleteWorkOutboxByClientMsgId(clientMsgId);
+        }
+        _pendingOutbox = _pendingOutbox.where((item) => !matchedIds.contains(item.clientMsgId)).toList();
       }
     }
 
     // Attribute remote token usage into MewHub's unified usage_stats table with source='work'.
-    if ((event.type == 'usage.metrics' || event.type == 'cost.metrics') &&
-        !_recordedUsageEventIds.contains(event.eventId)) {
-      _recordedUsageEventIds.add(event.eventId);
-      final input = asInt(event.payload['input_tokens'] ?? event.payload['inputTokens'] ?? event.payload['input']);
-      final output = asInt(event.payload['output_tokens'] ?? event.payload['outputTokens'] ?? event.payload['output']);
-      final cached = asInt(event.payload['cached_tokens'] ?? event.payload['cachedTokens'] ?? event.payload['cached']);
-      if (input > 0 || output > 0 || cached > 0) {
-        final modelId = asStr(
-          event.payload['model_id'] ?? event.payload['modelId'],
-          _session.modelRef.isEmpty ? 'work-remote' : _session.modelRef,
+    for (final event in newEvents) {
+      if ((event.type == 'usage.metrics' || event.type == 'cost.metrics') &&
+          _recordedUsageEventIds.add(event.eventId)) {
+        final input = asInt(event.payload['input_tokens'] ?? event.payload['inputTokens'] ?? event.payload['input']);
+        final output = asInt(
+          event.payload['output_tokens'] ?? event.payload['outputTokens'] ?? event.payload['output'],
         );
-        final modelName = asStr(event.payload['model_name'] ?? event.payload['modelName'], modelId);
-        await _db.recordUsage(modelId, modelName, input, output, cached, source: 'work');
+        final cached = asInt(
+          event.payload['cached_tokens'] ?? event.payload['cachedTokens'] ?? event.payload['cached'],
+        );
+        if (input > 0 || output > 0 || cached > 0) {
+          final modelId = asStr(
+            event.payload['model_id'] ?? event.payload['modelId'],
+            _session.modelRef.isEmpty ? 'work-remote' : _session.modelRef,
+          );
+          final modelName = asStr(event.payload['model_name'] ?? event.payload['modelName'], modelId);
+          await _db.recordUsage(modelId, modelName, input, output, cached, source: 'work');
+        }
       }
     }
 
-    if (_disposed) return;
+    if (_disposed) return newEvents.length;
     _recomputeState();
 
-    final nextSeq = event.seq > _session.lastAckedSeq ? event.seq : _session.lastAckedSeq;
+    var maxSeq = _session.lastAckedSeq;
+    var maxTsMs = _session.updatedAt.millisecondsSinceEpoch;
+    for (final ev in newEvents) {
+      if (ev.seq > maxSeq) maxSeq = ev.seq;
+      if (ev.tsMs > maxTsMs) maxTsMs = ev.tsMs;
+    }
+    if (_state.lastSeq > maxSeq) maxSeq = _state.lastSeq;
+
     _session = _session.copyWith(
       state: _state.sessionState,
-      lastAckedSeq: nextSeq,
+      lastAckedSeq: maxSeq,
       unreadApprovals: _state.pendingApprovals.length,
       totalInputTokens: _state.totalInputTokens,
       totalOutputTokens: _state.totalOutputTokens,
       estimatedUsd: _state.estimatedUsd,
-      updatedAt: DateTime.fromMillisecondsSinceEpoch(event.tsMs),
+      updatedAt: DateTime.fromMillisecondsSinceEpoch(maxTsMs),
     );
     await _db.saveWorkSession(_session);
     _syncBackgroundTask();
     _onSessionChanged?.call(_session);
     notifyListeners();
+    return newEvents.length;
+  }
 
+  /// Downloads missing session event pages from the remote daemon into SQLite.
+  /// Concurrent calls coalesce onto the same in-flight hydration future.
+  Future<int> hydrateFromRemote() {
+    if (_disposed) return Future<int>.value(0);
+    final inflight = _hydrating;
+    if (inflight != null) return inflight;
+    final future = _hydrateFromRemoteImpl().whenComplete(() => _hydrating = null);
+    _hydrating = future;
+    return future;
+  }
+
+  Future<int> _hydrateFromRemoteImpl() async {
     final transport = _transportProvider();
-    if (transport != null && transport.isConnected && event.seq > 0) {
-      unawaited(transport.sendAck(_session.id, event.seq));
+    if (_disposed || transport == null || !transport.isConnected) return 0;
+
+    var totalApplied = 0;
+    var cursor = await _db.maxWorkEventSeq(_session.id);
+    const pageSize = 500;
+    while (!_disposed && transport.isConnected) {
+      final page = await transport.fetchSessionEvents(_session.id, afterSeq: cursor, limit: pageSize);
+      if (_disposed || page.events.isEmpty) break;
+      final applied = await applyBatchEvents(page.events);
+      totalApplied += applied;
+      final nextCursor = page.events.fold<int>(cursor, (m, e) => e.seq > m ? e.seq : m);
+      if (nextCursor <= cursor) break;
+      cursor = nextCursor;
+      if (!page.hasMore) break;
     }
+
+    if (!_disposed && totalApplied > 0 && transport.isConnected && cursor > 0) {
+      unawaited(transport.sendAck(_session.id, cursor));
+    }
+    return totalApplied;
   }
 
   /// Sends a new user prompt turn, queueing idempotently in SQLite `work_outbox`
@@ -172,7 +299,7 @@ class WorkSessionController extends ChangeNotifier {
     _lastError = null;
 
     final clientMsgId = newUuidV7();
-    final effectiveModel = modelRef ?? _session.modelRef;
+    final effectiveModel = _normalizeModelRef(modelRef ?? _session.modelRef);
     final effectivePolicy = approvalPolicy ?? _session.approvalPolicy;
     final params = <String, dynamic>{
       'session_id': _session.id,
@@ -281,22 +408,36 @@ class WorkSessionController extends ChangeNotifier {
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.updateRemoteSession(_session.id, approvalPolicy: policy).catchError((Object _) => null));
+    }
   }
 
   /// Updates the session's model reference and persists it.
   Future<void> updateModelRef(String modelRef) async {
-    _session = _session.copyWith(modelRef: modelRef, updatedAt: DateTime.now());
+    final canonical = _normalizeModelRef(modelRef);
+    _session = _session.copyWith(modelRef: canonical, updatedAt: DateTime.now());
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.updateRemoteSession(_session.id, modelRef: canonical).catchError((Object _) => null));
+    }
   }
 
   /// Renames this session locally and persists it.
   Future<void> rename(String title) async {
-    _session = _session.copyWith(title: title.trim(), updatedAt: DateTime.now());
+    final trimmed = title.trim();
+    _session = _session.copyWith(title: trimmed, updatedAt: DateTime.now());
     await _db.saveWorkSession(_session);
     _onSessionChanged?.call(_session);
     notifyListeners();
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      unawaited(transport.updateRemoteSession(_session.id, title: trimmed).catchError((Object _) => null));
+    }
   }
 
   /// Replays all queued offline commands in strict FIFO order once online.

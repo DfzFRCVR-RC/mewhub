@@ -222,6 +222,48 @@ class Net {
     }
   }
 
+  /// Sends [req] via the proxy-configured client without throwing on non-2xx
+  /// statuses, preserving redirect settings so callers can inspect 302/304/403.
+  static Future<http.StreamedResponse> sendRaw(http.BaseRequest req, {String? providerId, Duration? timeout}) async {
+    final limit = timeout ?? NetConfig.responseTimeout;
+    final abort = CancelToken();
+    final callerAbort = req is http.Abortable ? req.abortTrigger : null;
+    final request = _AbortableRequest(
+      req,
+      callerAbort == null ? abort.future : Future.any([callerAbort, abort.future]),
+    );
+    final updatedHeaders = _withUa(Map<String, String>.of(request.headers));
+    request.headers.addAll(updatedHeaders);
+    final res = await _clientFor(providerId)
+        .send(request)
+        .timeout(
+          limit,
+          onTimeout: () {
+            abort.cancel();
+            throw TimeoutException('Timed out waiting for response headers', limit);
+          },
+        );
+    // Reset the timeout whenever a chunk arrives so long responses can stream.
+    final stream = res.stream.timeout(
+      limit,
+      onTimeout: (sink) {
+        sink.addError(TimeoutException('Timed out waiting for response data', limit));
+        abort.cancel();
+        sink.close();
+      },
+    );
+    return http.StreamedResponse(
+      stream,
+      res.statusCode,
+      headers: res.headers,
+      reasonPhrase: res.reasonPhrase,
+      request: res.request,
+      contentLength: res.contentLength,
+      isRedirect: res.isRedirect,
+      persistentConnection: res.persistentConnection,
+    );
+  }
+
   /// Sends a request and returns the streamed response. Throws [ApiException] for non-2xx.
   static Future<http.StreamedResponse> send(
     String method,

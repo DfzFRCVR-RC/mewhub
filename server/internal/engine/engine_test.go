@@ -261,6 +261,189 @@ func TestShellAdapterExecutesL0AndGatesL3(t *testing.T) {
 	}
 }
 
+func TestCodexAppServer0180NotificationsAndTurnMeta(t *testing.T) {
+	var mu sync.Mutex
+	var events []Event
+
+	w := &codexAppServerWorker{
+		cfg: LaunchConfig{
+			SessionID: "ses_0180",
+		},
+		cb: Callbacks{
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		},
+		pendingTurns: make(map[string]*pendingTurnMeta),
+	}
+
+	// 1. Nested error with willRetry: true -> warning codex_retrying with message + additionalDetails.
+	w.handleNotification("error", []byte(`{
+		"turnId":"trn_retry_1",
+		"willRetry":true,
+		"error":{"message":"Upstream temporarily unavailable","additionalDetails":"HTTP 503"}
+	}`))
+	// 2. Non-retrying error -> error codex_error.
+	w.handleNotification("error", []byte(`{
+		"turnId":"trn_retry_1",
+		"willRetry":false,
+		"error":{"message":"Model not supported"}
+	}`))
+	// 3. Blank error notifications MUST be skipped completely.
+	w.handleNotification("error", []byte(`{"error":{"message":"   "},"willRetry":true}`))
+	w.handleNotification("error", []byte(`{}`))
+
+	// 4. Nested turn/completed with turn.status == "failed" and turn.error.message.
+	w.handleNotification("turn/completed", []byte(`{
+		"turn":{
+			"id":"trn_nested_fail",
+			"status":"failed",
+			"error":{"message":"Model \"uuid\" is not supported","additionalDetails":"HTTP 404"}
+		}
+	}`))
+	// 5. Nested turn/completed with interrupted status.
+	w.handleNotification("turn/completed", []byte(`{
+		"turn":{"id":"trn_nested_int","status":"interrupted"}
+	}`))
+
+	// 6. item/completed userMessage / user_message MUST be ignored (never tool.completed).
+	w.handleNotification("item/completed", []byte(`{"turnId":"t1","item":{"id":"u1","type":"userMessage","content":[{"type":"text","text":"hi"}]}}`))
+	w.handleNotification("item/completed", []byte(`{"turnId":"t1","item":{"id":"u2","type":"user_message","text":"hi2"}}`))
+
+	// 7. Nested agentMessage.content[] and reasoning.summary[].
+	w.handleNotification("item/completed", []byte(`{
+		"turnId":"t1",
+		"item":{"id":"a1","type":"agentMessage","content":[{"type":"text","text":"First"},{"type":"text","text":"Second"}]}
+	}`))
+	w.handleNotification("item/completed", []byte(`{
+		"turnId":"t1",
+		"item":{"id":"r1","type":"reasoning","summary":[{"type":"summary_text","text":"Step A"},{"type":"summary_text","text":"Step B"}]}
+	}`))
+
+	// 8. item/started normalizes case and includes call_id + args_preview.
+	w.handleNotification("item/started", []byte(`{"turnId":"t1","item":{"id":"cmd_1","type":"commandExecution","command":"ls -la"}}`))
+	w.handleNotification("item/started", []byte(`{"turnId":"t1","item":{"id":"ws_1","type":"webSearch","query":"mewhub codex"}}`))
+
+	// 9. fileChange extracts changes -> files preserving path/diff/status/added/removed and emits tool.completed with call_id.
+	w.handleNotification("item/completed", []byte(`{
+		"turnId":"t1",
+		"item":{
+			"id":"fc_1",
+			"type":"fileChange",
+			"status":"completed",
+			"changes":[{"path":"main.go","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-a\n+b","added":1,"removed":1}]
+		}
+	}`))
+
+	// 10. Pending turn metadata attached once to turn/started (and not duplicated).
+	meta := &pendingTurnMeta{
+		prompt:      "hello codex",
+		images:      []string{"data:image/png;base64,aaa"},
+		clientMsgID: "cmsg-1",
+	}
+	w.pendingTurns["trn_meta_1"] = meta
+	w.lastPendingTurn = meta
+	w.handleNotification("turn/started", []byte(`{"turn":{"id":"trn_meta_1"}}`))
+	w.handleNotification("turn/started", []byte(`{"turn":{"id":"trn_meta_1"}}`))
+
+	// Helper checks for []string.
+	if got := extractNestedText(map[string]any{"summary": []string{"one", "two"}}, "summary"); got != "one\ntwo" {
+		t.Fatalf("extractNestedText([]string) = %q, want %q", got, "one\ntwo")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	var (
+		sawRetrying, sawFatalErr, sawFailedTurn, sawInterrupted bool
+		sawAgentMsg, sawReasoning                               bool
+		sawCmdStart, sawSearchStart                             bool
+		sawFileDiff, sawFileToolDone                            bool
+		turnStartedWithPrompt, turnStartedTotal                 int
+	)
+	for _, ev := range events {
+		switch ev.Type {
+		case protocol.EventSystemNotice:
+			msg, _ := ev.Payload["message"].(string)
+			if strings.TrimSpace(msg) == "" {
+				t.Fatalf("unexpected blank system.notice: %+v", ev.Payload)
+			}
+			if ev.Payload["code"] == "codex_retrying" && ev.Payload["severity"] == "warning" && ev.Payload["will_retry"] == true &&
+				strings.Contains(msg, "Upstream temporarily unavailable") && strings.Contains(msg, "HTTP 503") {
+				sawRetrying = true
+			}
+			if ev.Payload["code"] == "codex_error" && ev.Payload["severity"] == "error" && msg == "Model not supported" {
+				sawFatalErr = true
+			}
+		case protocol.EventTurnFailed:
+			if ev.TurnID == "trn_nested_fail" && ev.Payload["status"] == "failed" &&
+				strings.Contains(firstString(ev.Payload, "error"), "HTTP 404") &&
+				ev.Payload["error"] == ev.Payload["message"] {
+				sawFailedTurn = true
+			}
+		case protocol.EventTurnInterrupted:
+			if ev.TurnID == "trn_nested_int" {
+				sawInterrupted = true
+			}
+		case protocol.EventMessageCompleted:
+			if ev.ItemID == "a1" && ev.Payload["text"] == "First\nSecond" {
+				sawAgentMsg = true
+			}
+		case protocol.EventReasoningCompleted:
+			if ev.ItemID == "r1" && ev.Payload["text"] == "Step A\nStep B" {
+				sawReasoning = true
+			}
+		case protocol.EventToolStarted:
+			if ev.ItemID == "cmd_1" && ev.Payload["call_id"] == "cmd_1" && ev.Payload["kind"] == "shell" && ev.Payload["args_preview"] == "ls -la" {
+				sawCmdStart = true
+			}
+			if ev.ItemID == "ws_1" && ev.Payload["call_id"] == "ws_1" && ev.Payload["kind"] == "web_search" && ev.Payload["args_preview"] == "mewhub codex" {
+				sawSearchStart = true
+			}
+		case protocol.EventFileDiffUpdated:
+			if ev.ItemID == "fc_1" {
+				files, ok := ev.Payload["files"].([]map[string]any)
+				if ok && len(files) == 1 && files[0]["path"] == "main.go" && files[0]["status"] == "update" && files[0]["diff"] != "" {
+					sawFileDiff = true
+				}
+			}
+		case protocol.EventToolCompleted:
+			if ev.ItemID == "u1" || ev.ItemID == "u2" {
+				t.Fatalf("userMessage must not emit tool.completed: %+v", ev)
+			}
+			if ev.ItemID == "fc_1" && ev.Payload["call_id"] == "fc_1" && ev.Payload["kind"] == "file_edit" {
+				sawFileToolDone = true
+			}
+		case protocol.EventTurnStarted:
+			turnStartedTotal++
+			if ev.TurnID == "trn_meta_1" && ev.Payload["prompt"] == "hello codex" && ev.Payload["text"] == "hello codex" && ev.Payload["client_msg_id"] == "cmsg-1" {
+				turnStartedWithPrompt++
+			}
+		}
+	}
+
+	if !sawRetrying || !sawFatalErr {
+		t.Fatalf("error notices mismatch: retrying=%v fatal=%v events=%+v", sawRetrying, sawFatalErr, events)
+	}
+	if !sawFailedTurn || !sawInterrupted {
+		t.Fatalf("turn completion mismatch: failed=%v interrupted=%v events=%+v", sawFailedTurn, sawInterrupted, events)
+	}
+	if !sawAgentMsg || !sawReasoning {
+		t.Fatalf("nested text extraction mismatch: agent=%v reasoning=%v events=%+v", sawAgentMsg, sawReasoning, events)
+	}
+	if !sawCmdStart || !sawSearchStart {
+		t.Fatalf("item/started mismatch: cmd=%v search=%v events=%+v", sawCmdStart, sawSearchStart, events)
+	}
+	if !sawFileDiff || !sawFileToolDone {
+		t.Fatalf("fileChange mismatch: diff=%v toolDone=%v events=%+v", sawFileDiff, sawFileToolDone, events)
+	}
+	if turnStartedTotal != 2 || turnStartedWithPrompt != 1 {
+		t.Fatalf("expected 2 turn/started events with prompt attached exactly once, got total=%d withPrompt=%d", turnStartedTotal, turnStartedWithPrompt)
+	}
+}
+
 func waitFor(t *testing.T, timeout time.Duration, cond func() bool, desc string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

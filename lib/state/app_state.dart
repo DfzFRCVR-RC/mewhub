@@ -7,9 +7,11 @@ import '../chat/chat_controller.dart';
 import '../chat/helpers.dart';
 import '../core/accent_colors.dart';
 import '../core/i18n.dart';
+import '../core/release_update.dart';
 import '../data/conversation.dart';
 import '../data/chat_folder.dart';
 import '../data/database.dart';
+import '../data/settings.dart';
 import 'background_generation.dart';
 import '../tools/mcp.dart';
 import 'notifications.dart';
@@ -17,11 +19,20 @@ import 'settings_store.dart';
 
 /// App-wide state: database, conversation list and the open chat.
 class AppState extends ChangeNotifier with WidgetsBindingObserver {
-  AppState({required this.store, required this.db});
+  AppState({required this.store, required this.db, ReleaseUpdateController? releaseUpdates})
+    : releaseUpdates = releaseUpdates ?? ReleaseUpdateController(),
+      _lastProxyUrl = _proxyUrlOf(store.value);
 
   final SettingsStore store;
   final AppDatabase db;
+  final ReleaseUpdateController releaseUpdates;
   final McpManager mcp = McpManager();
+  String _lastProxyUrl;
+
+  static String _proxyUrlOf(AppSettings s) {
+    final proxyById = {for (final proxy in s.proxies) proxy.id: proxy.url};
+    return (proxyById[s.defaultProxyId] ?? s.proxy).trim();
+  }
 
   List<ConversationSummary> conversations = [];
   Set<String> favoriteIds = {};
@@ -42,9 +53,20 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> init() async {
     WidgetsBinding.instance.addObserver(this);
+    _lastProxyUrl = _proxyUrlOf(store.value);
+    store.addListener(_onStoreChanged);
     isAppInForeground = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    unawaited(releaseUpdates.init());
     await refreshList();
     favoriteIds = await db.favoriteMessageIds();
+  }
+
+  void _onStoreChanged() {
+    final nextProxy = _proxyUrlOf(store.value);
+    if (nextProxy != _lastProxyUrl) {
+      _lastProxyUrl = nextProxy;
+      releaseUpdates.onNetworkConfigChanged();
+    }
   }
 
   ChatController _newController(Conversation c) => ChatController(
@@ -65,6 +87,9 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     isAppInForeground = state == AppLifecycleState.resumed;
+    if (state == AppLifecycleState.resumed) {
+      releaseUpdates.onAppResumed();
+    }
   }
 
   Future<void> refreshList() async {
@@ -422,6 +447,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    store.removeListener(_onStoreChanged);
+    releaseUpdates.dispose();
     final sessions = _sessions.values.toSet();
     for (final controller in sessions) {
       controller.dispose();

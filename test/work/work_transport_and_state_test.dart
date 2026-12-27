@@ -16,12 +16,13 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 class _DirectHttpOverrides extends HttpOverrides {}
 
 Future<void> _waitFor(bool Function() predicate, {Duration timeout = const Duration(seconds: 5)}) async {
+  final caller = StackTrace.current.toString().split('\n').take(3).join(' | ');
   final deadline = DateTime.now().add(timeout);
   while (DateTime.now().isBefore(deadline)) {
     if (predicate()) return;
     await Future<void>.delayed(const Duration(milliseconds: 15));
   }
-  fail('Timed out waiting for condition');
+  fail('Timed out waiting for condition ($caller)');
 }
 
 void main() {
@@ -553,6 +554,311 @@ void main() {
         expect(listed.single.nodeId, 'node-go-1');
         expect(listed.single.workspacePath, 'ws_default');
         expect(listed.single.lastAckedSeq, 17);
+      }, _DirectHttpOverrides());
+    });
+
+    test('syncs multi-device sessions preserving cursor invariant, paginates hydration, propagates broadcasts, and exports local_id', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const localModelUuid = '11111111-2222-4333-8444-555555555555';
+        final provider = ProviderConfig(
+          id: 'prov-main',
+          kind: ProviderKind.openai,
+          name: 'Main OpenAI',
+          apiKey: 'sk-test-key',
+          baseUrl: 'https://api.openai.com/v1',
+          models: [ModelConfig(id: localModelUuid, modelId: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex')],
+        );
+        store.update(
+          (s) => s.copyWith(
+            providers: [provider],
+            work: s.work.copyWith(
+              syncedProvidersByNode: const {
+                'node-sync-1': ['prov-main'],
+              },
+            ),
+          ),
+        );
+
+        // Verify work_sync_service exports local_id alongside id.
+        final syncSvc = WorkSyncService();
+        final extraction = syncSvc.extractForNode(
+          node: WorkNode(id: 'node-sync-1', name: 'Sync Node', address: '127.0.0.1'),
+          settings: store.value,
+          deviceId: 'dev-a',
+        );
+        final exportedProviders = extraction.configPlane['providers'] as List<dynamic>;
+        final exportedModels = (exportedProviders.single as Map<String, dynamic>)['models'] as List<dynamic>;
+        final exportedModel = exportedModels.single as Map<String, dynamic>;
+        expect(exportedModel['id'], 'gpt-5.3-codex');
+        expect(exportedModel['local_id'], localModelUuid);
+
+        final patchCalls = <Map<String, dynamic>>[];
+        final archivedIds = <String>[];
+        final eventFetchCursors = <int>[];
+        WebSocket? serverWs;
+
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          final path = req.uri.path;
+          if (path == '/api/v1/node/capabilities') {
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({'node_id': 'node-sync-1', 'node_name': 'Sync Node'}));
+            await req.response.close();
+            return;
+          }
+          if (path == '/api/v1/sessions' && req.method == 'GET') {
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(
+              jsonEncode({
+                'sessions': [
+                  {
+                    'session_id': 'ses-synced-1',
+                    'workspace_id': 'ws_main',
+                    'title': 'From Phone A',
+                    'state': 'idle',
+                    'model_ref': 'prov-main/gpt-5.3-codex',
+                    'last_seq': 3,
+                    'updated_at': 1766755300000,
+                  },
+                ],
+              }),
+            );
+            await req.response.close();
+            return;
+          }
+          if (path == '/api/v1/sessions/ses-synced-1/events' && req.method == 'GET') {
+            final afterSeq = int.tryParse(req.uri.queryParameters['after_seq'] ?? '0') ?? 0;
+            eventFetchCursors.add(afterSeq);
+            req.response.headers.contentType = ContentType.json;
+            if (afterSeq == 0) {
+              req.response.write(
+                jsonEncode({
+                  'events': [
+                    {
+                      'proto': 1,
+                      'event_id': 'ev-h1',
+                      'session_id': 'ses-synced-1',
+                      'turn_id': 't1',
+                      'seq': 1,
+                      'ts_ms': 1766755301000,
+                      'type': 'turn.started',
+                      'payload': {'prompt': 'Hello from Phone A'},
+                    },
+                    {
+                      'proto': 1,
+                      'event_id': 'ev-h2',
+                      'session_id': 'ses-synced-1',
+                      'turn_id': 't1',
+                      'item_id': 'm1',
+                      'seq': 2,
+                      'ts_ms': 1766755302000,
+                      'type': 'message.completed',
+                      'payload': {'text': 'Reply part 1'},
+                    },
+                  ],
+                  'head_seq': 3,
+                  'has_more': true,
+                }),
+              );
+            } else {
+              req.response.write(
+                jsonEncode({
+                  'events': [
+                    {
+                      'proto': 1,
+                      'event_id': 'ev-h3',
+                      'session_id': 'ses-synced-1',
+                      'turn_id': 't1',
+                      'seq': 3,
+                      'ts_ms': 1766755303000,
+                      'type': 'turn.completed',
+                      'payload': {'status': 'completed'},
+                    },
+                  ],
+                  'head_seq': 3,
+                  'has_more': false,
+                }),
+              );
+            }
+            await req.response.close();
+            return;
+          }
+          if (path.startsWith('/api/v1/sessions/') && req.method == 'PATCH') {
+            final body = jsonDecode(await utf8.decodeStream(req)) as Map<String, dynamic>;
+            patchCalls.add({'path': path, ...body});
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({'session_id': path.split('/').last, ...body}));
+            await req.response.close();
+            return;
+          }
+          if (path.startsWith('/api/v1/sessions/') && req.method == 'DELETE') {
+            archivedIds.add(path.split('/').last);
+            req.response.headers.contentType = ContentType.json;
+            req.response.write(jsonEncode({'ok': true}));
+            await req.response.close();
+            return;
+          }
+          if (path == '/api/v1/ws') {
+            final ws = await WebSocketTransformer.upgrade(req);
+            addTearDown(ws.close);
+            serverWs = ws;
+            ws.listen((raw) {
+              if (ws.readyState != WebSocket.open) return;
+              final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+              ws.add(
+                jsonEncode({
+                  'type': 'rpc.result',
+                  'id': frame['id'],
+                  'ok': true,
+                  'result': {'accepted': true},
+                }),
+              );
+            });
+            return;
+          }
+          req.response.statusCode = 404;
+          await req.response.close();
+        });
+
+        final devKeys = await generateDeviceKeys(deviceId: 'dev-sync-b');
+        final node = WorkNode(
+          id: 'node-sync-1',
+          name: 'Sync Node',
+          address: '127.0.0.1',
+          port: server.port,
+          useTls: false,
+        );
+        final secrets = WorkNodeSecrets(
+          deviceId: devKeys.deviceId,
+          deviceEd25519PrivB64: devKeys.ed25519PrivB64,
+          deviceEd25519PubB64: devKeys.ed25519PubB64,
+          accessToken: 'mhb_sync_tok',
+        );
+
+        // Seed one stale local session (should be pruned) and one offline-created session with outbox (must stay!).
+        await db.saveWorkNode(node);
+        await db.saveWorkSession(
+          WorkSession(id: 'ses-stale-gone', nodeId: node.id, workspacePath: 'ws_main', title: 'Stale'),
+        );
+        await db.saveWorkSession(
+          WorkSession(id: 'ses-offline-new', nodeId: node.id, workspacePath: 'ws_main', title: 'Offline Draft'),
+        );
+        await db.enqueueWorkOutbox(
+          const WorkOutboxItem(
+            id: 'ob-keep',
+            sessionId: 'ses-offline-new',
+            nodeId: 'node-sync-1',
+            clientMsgId: 'cmsg-keep',
+            kind: 'turn.start',
+            payload: {'prompt': 'keep me'},
+            createdAtMs: 1000,
+          ),
+        );
+
+        final appState = WorkAppState(store: store, db: db);
+        addTearDown(appState.dispose);
+        await appState.init(autoConnect: false);
+        await appState.saveNode(node.copyWith(clientProxyId: 'direct'), secrets: secrets);
+        await appState.connectNode(node.id);
+        await _waitFor(() => appState.connectionStateFor(node.id) == WorkConnectionState.connected);
+
+        // Wait for initial auto-sync on connect to populate ses-synced-1 and paginate its events.
+        await _waitFor(() => appState.controllerForSession('ses-synced-1')?.lastSeq == 3);
+        expect(appState.sessions.any((s) => s.id == 'ses-stale-gone'), isFalse);
+        expect(appState.sessions.any((s) => s.id == 'ses-offline-new'), isTrue);
+        expect(eventFetchCursors, [0, 2]);
+
+        // Verify cursor invariant explicitly on syncRemoteSessions(hydrateHistory: false) with a new remote session.
+        final ctrl = appState.controllerForSession('ses-synced-1')!;
+        expect(ctrl.entries.whereType<UserPromptEntry>().single.text, 'Hello from Phone A');
+        expect(ctrl.entries.whereType<AssistantMessageEntry>().single.text, 'Reply part 1');
+
+        // Verify rename / updateModelRef (UUID normalized to canonical) / updateApprovalPolicy propagate via PATCH.
+        await ctrl.rename('Renamed Here');
+        await ctrl.updateModelRef(localModelUuid);
+        await ctrl.updateApprovalPolicy(WorkApprovalPolicy.sandboxAuto);
+        await _waitFor(() => patchCalls.length == 3);
+        expect(ctrl.session.modelRef, 'prov-main/gpt-5.3-codex');
+        expect(patchCalls.any((c) => c['title'] == 'Renamed Here'), isTrue);
+        expect(patchCalls.any((c) => c['model_ref'] == 'prov-main/gpt-5.3-codex'), isTrue);
+        expect(patchCalls.any((c) => c['approval_policy'] == 'sandbox_auto'), isTrue);
+
+        // Live node broadcast: session.created keeps lastAckedSeq == 0 before hydration.
+        serverWs!.add(
+          jsonEncode({
+            'proto': 1,
+            'event_id': 'ev-bc-1',
+            'node_id': node.id,
+            'session_id': '_node',
+            'seq': 0,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'type': 'session.created',
+            'payload': {
+              'session': {
+                'session_id': 'ses-live-2',
+                'workspace_id': 'ws_main',
+                'title': 'Created on Phone B',
+                'state': 'idle',
+                'last_seq': 12,
+                'updated_at': 1766755400000,
+              },
+            },
+          }),
+        );
+        await _waitFor(() => appState.sessions.any((s) => s.id == 'ses-live-2'));
+        final createdLocal = await db.getWorkSession('ses-live-2');
+        expect(createdLocal, isNotNull);
+        expect(createdLocal!.lastAckedSeq, 0);
+
+        // Live node broadcast: session.updated refreshes metadata.
+        serverWs!.add(
+          jsonEncode({
+            'proto': 1,
+            'event_id': 'ev-bc-2',
+            'node_id': node.id,
+            'session_id': '_node',
+            'seq': 0,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'type': 'session.updated',
+            'payload': {
+              'session': {
+                'session_id': 'ses-live-2',
+                'workspace_id': 'ws_main',
+                'title': 'Updated on Phone B',
+                'state': 'idle',
+                'last_seq': 12,
+                'updated_at': 1766755405000,
+              },
+            },
+          }),
+        );
+        await _waitFor(() => appState.sessions.any((s) => s.id == 'ses-live-2' && s.title == 'Updated on Phone B'));
+
+        // Live node broadcast: session.archived removes locally.
+        serverWs!.add(
+          jsonEncode({
+            'proto': 1,
+            'event_id': 'ev-bc-3',
+            'node_id': node.id,
+            'session_id': '_node',
+            'seq': 0,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'type': 'session.archived',
+            'payload': {'session_id': 'ses-live-2'},
+          }),
+        );
+        await _waitFor(() => !appState.sessions.any((s) => s.id == 'ses-live-2'));
+        expect(await db.getWorkSession('ses-live-2'), isNull);
+
+        // Deleting locally calls DELETE /api/v1/sessions/:sid on server.
+        await appState.deleteSession('ses-synced-1');
+        await _waitFor(() => archivedIds.contains('ses-synced-1'));
+        expect(await db.getWorkSession('ses-synced-1'), isNull);
       }, _DirectHttpOverrides());
     });
   });

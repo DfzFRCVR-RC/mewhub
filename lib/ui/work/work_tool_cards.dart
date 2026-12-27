@@ -901,14 +901,21 @@ class WorkSystemNoticeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final message = entry.message.trim();
+    if (message.isEmpty) return const SizedBox.shrink();
+
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final (icon, color) = switch (entry.severity.toLowerCase()) {
-      'error' || 'fatal' => (Icons.error_outline_rounded, scheme.error),
-      'warning' => (Icons.warning_amber_rounded, mew.warning),
-      _ => (Icons.info_outline_rounded, scheme.primary),
-    };
+    final severity = entry.severity.toLowerCase();
+    final isRetrying = entry.code == 'codex_retrying';
+    final (icon, color, badgeLabel) = isRetrying
+        ? (Icons.refresh_rounded, mew.warning, t('正在重试', 'Retrying'))
+        : switch (severity) {
+            'error' || 'fatal' => (Icons.error_outline_rounded, scheme.error, t('错误', 'Error')),
+            'warning' => (Icons.warning_amber_rounded, mew.warning, t('提示', 'Warning')),
+            _ => (Icons.info_outline_rounded, scheme.primary, null),
+          };
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
@@ -922,12 +929,24 @@ class WorkSystemNoticeCard extends StatelessWidget {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Icon(icon, size: 16, color: color),
+            Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Icon(icon, size: 16, color: color),
+            ),
             const SizedBox(width: 8),
             Expanded(
-              child: Text(
-                entry.message,
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface, height: 1.4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (badgeLabel != null) ...[
+                    MewPillBadge(label: badgeLabel, color: color, compact: true),
+                    const SizedBox(height: 5),
+                  ],
+                  SelectableText(
+                    message,
+                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface, height: 1.4),
+                  ),
+                ],
               ),
             ),
           ],

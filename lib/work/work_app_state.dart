@@ -61,6 +61,7 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, WorkPackStatus> _packStatusByNode = {};
   final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
   final Map<String, List<WorkSyncConflict>> _conflictsByNode = {};
+  final Map<String, Future<void>> _syncingSessionsByNode = {};
 
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
@@ -182,7 +183,7 @@ class WorkAppState extends ChangeNotifier {
   }
 
   /// Called when the mobile app returns to foreground to immediately refresh
-  /// connections and catch up missed `seq` events.
+  /// connections, sync session lists across devices, and catch up missed `seq` events.
   Future<void> onAppResumed() async {
     if (_disposed) return;
     for (final node in _nodes) {
@@ -194,13 +195,9 @@ class WorkAppState extends ChangeNotifier {
         }
       } else if (!transport.isConnected) {
         unawaited(transport.connect());
-      } else if (_activeSessionId != null) {
-        final active = activeSession;
-        if (active != null && active.nodeId == node.id) {
-          unawaited(transport.subscribeSession(active.id, lastSeq: active.lastAckedSeq));
-        }
       }
     }
+    await refreshAllConnectedSessions();
   }
 
   void setMode(AppWorkspaceMode next) {
@@ -375,7 +372,8 @@ class WorkAppState extends ChangeNotifier {
   // ---------------------------------------------------------------- sessions
 
   /// Opens [sessionId], ensuring its [WorkSessionController] is hydrated from
-  /// SQLite and subscribed to the remote daemon from its last acked sequence.
+  /// SQLite, catches up missing remote history when connected, and subscribes
+  /// from its latest locally persisted sequence cursor.
   Future<WorkSessionController> openSession(String sessionId) async {
     final session = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
     if (session == null) {
@@ -386,7 +384,16 @@ class WorkAppState extends ChangeNotifier {
     final controller = await _ensureController(session);
     final transport = _transports[session.nodeId];
     if (transport != null && transport.isConnected) {
-      unawaited(transport.subscribeSession(session.id, lastSeq: controller.lastSeq));
+      unawaited(
+        controller
+            .hydrateFromRemote()
+            .catchError((Object _) => 0)
+            .then((_) async {
+              if (_disposed || !transport.isConnected) return;
+              await transport.subscribeSession(session.id, lastSeq: controller.lastSeq);
+            })
+            .catchError((Object _) {}),
+      );
     }
     notifyListeners();
     return controller;
@@ -410,7 +417,8 @@ class WorkAppState extends ChangeNotifier {
         ? workspacePath.trim()
         : targetNode.defaultWorkspace;
     final effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
-    final effectiveModel = modelRef ?? targetNode.defaultModelRef;
+    final rawModel = modelRef ?? targetNode.defaultModelRef;
+    final effectiveModel = rawModel.isEmpty ? '' : canonicalWorkModelRef(store.value, rawModel);
 
     WorkSession session;
     final transport = _transports[targetNode.id];
@@ -456,22 +464,18 @@ class WorkAppState extends ChangeNotifier {
     return controller;
   }
 
-  /// Deletes a work session and its locally cached events & outbox entries.
+  /// Deletes a work session and its locally cached events & outbox entries,
+  /// archiving it on the connected remote node as well.
   Future<void> deleteSession(String sessionId) async {
     final existing = _findSession(sessionId);
     if (existing != null) {
       final transport = _transports[existing.nodeId];
       if (transport != null && transport.isConnected) {
         unawaited(transport.unsubscribeSession(sessionId));
+        unawaited(transport.archiveRemoteSession(sessionId).catchError((Object _) {}));
       }
     }
-    _controllers.remove(sessionId)?.dispose();
-    await db.deleteWorkSession(sessionId);
-    _sessions = _sessions.where((s) => s.id != sessionId).toList();
-    if (_activeSessionId == sessionId) {
-      _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
-    }
-    notifyListeners();
+    await _removeLocalSession(sessionId);
   }
 
   /// Toggles the pinned status of a work session.
@@ -757,6 +761,134 @@ class WorkAppState extends ChangeNotifier {
     return _ensureTransport(node, secrets);
   }
 
+  /// Synchronizes remote session headers for [nodeId] into local SQLite while
+  /// keeping `lastAckedSeq == localMaxSeq` until events are hydrated.
+  Future<void> syncRemoteSessions(String nodeId, {bool hydrateHistory = true}) async {
+    final inflight = _syncingSessionsByNode[nodeId];
+    if (inflight != null) return inflight;
+    final future = _syncRemoteSessionsImpl(nodeId, hydrateHistory: hydrateHistory);
+    _syncingSessionsByNode[nodeId] = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_syncingSessionsByNode[nodeId], future)) {
+        unawaited(_syncingSessionsByNode.remove(nodeId));
+      }
+    }
+  }
+
+  Future<void> _syncRemoteSessionsImpl(String nodeId, {required bool hydrateHistory}) async {
+    final transport = _transports[nodeId];
+    if (_disposed || transport == null || !transport.isConnected) return;
+
+    final remoteSessions = await transport.listRemoteSessions();
+    if (_disposed) return;
+
+    final remoteIds = <String>{};
+    final remoteSeqById = <String, int>{};
+    final localMaxSeqById = <String, int>{};
+    final mergedList = <WorkSession>[];
+
+    for (final remote in remoteSessions) {
+      if (remote.state == WorkSessionState.archived) continue;
+      remoteIds.add(remote.id);
+      remoteSeqById[remote.id] = remote.lastAckedSeq;
+
+      final local = _findSession(remote.id) ?? await db.getWorkSession(remote.id);
+      final localMaxSeq = await db.maxWorkEventSeq(remote.id);
+      localMaxSeqById[remote.id] = localMaxSeq;
+
+      final merged = WorkSession(
+        id: remote.id,
+        nodeId: nodeId,
+        workspacePath: remote.workspacePath.isNotEmpty ? remote.workspacePath : (local?.workspacePath ?? ''),
+        gitBranch: remote.gitBranch.isNotEmpty ? remote.gitBranch : (local?.gitBranch ?? ''),
+        title: remote.title,
+        state: remote.state,
+        approvalPolicy: remote.approvalPolicy,
+        modelRef: canonicalWorkModelRef(store.value, remote.modelRef),
+        engineId: remote.engineId.isNotEmpty ? remote.engineId : (local?.engineId ?? 'codex-appserver'),
+        // CRITICAL CURSOR INVARIANT: never advance lastAckedSeq ahead of local SQLite events.
+        lastAckedSeq: localMaxSeq,
+        unreadApprovals: local?.unreadApprovals ?? remote.unreadApprovals,
+        pinned: local?.pinned ?? false,
+        totalInputTokens: remote.totalInputTokens > 0 ? remote.totalInputTokens : (local?.totalInputTokens ?? 0),
+        totalOutputTokens: remote.totalOutputTokens > 0 ? remote.totalOutputTokens : (local?.totalOutputTokens ?? 0),
+        estimatedUsd: remote.estimatedUsd > 0 ? remote.estimatedUsd : (local?.estimatedUsd ?? 0),
+        createdAt: local?.createdAt ?? remote.createdAt,
+        updatedAt: remote.updatedAt,
+        snapshotJson: local?.snapshotJson ?? remote.snapshotJson,
+      );
+      await db.saveWorkSession(merged);
+      _upsertSessionInMemory(merged);
+      _controllers[merged.id]?.mergeRemoteMetadata(merged);
+      mergedList.add(merged);
+    }
+
+    // Remove local sessions deleted/archived on another device unless they have queued offline commands.
+    final localNodeSessions = _sessions.where((s) => s.nodeId == nodeId).toList();
+    for (final local in localNodeSessions) {
+      if (remoteIds.contains(local.id)) continue;
+      final pending = await db.listWorkOutbox(sessionId: local.id);
+      if (pending.isNotEmpty) continue;
+      _controllers.remove(local.id)?.dispose();
+      await db.deleteWorkSession(local.id);
+      _sessions = _sessions.where((s) => s.id != local.id).toList();
+      if (_activeSessionId == local.id) {
+        _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
+      }
+    }
+
+    if (_disposed) return;
+    notifyListeners();
+
+    if (hydrateHistory && transport.isConnected) {
+      final candidates = mergedList.where((s) => (remoteSeqById[s.id] ?? 0) > (localMaxSeqById[s.id] ?? 0)).toList()
+        ..sort((a, b) {
+          if (a.id == _activeSessionId) return -1;
+          if (b.id == _activeSessionId) return 1;
+          return b.updatedAt.compareTo(a.updatedAt);
+        });
+      for (final candidate in candidates.take(20)) {
+        if (_disposed || !transport.isConnected) break;
+        try {
+          final controller = await _ensureController(candidate);
+          await controller.hydrateFromRemote();
+        } catch (_) {
+          // Keep syncing other sessions if one session fails to hydrate.
+        }
+      }
+    }
+
+    if (_disposed || !transport.isConnected) return;
+    for (final session in _sessions.where((s) => s.nodeId == nodeId)) {
+      if (session.id == _activeSessionId || session.state.isActive) {
+        final controller = _controllers[session.id];
+        final cursor = controller?.lastSeq ?? session.lastAckedSeq;
+        unawaited(transport.subscribeSession(session.id, lastSeq: cursor).catchError((Object _) {}));
+      }
+    }
+  }
+
+  /// Refreshes remote session headers and missing history for [nodeId].
+  Future<void> refreshNodeSessions(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (_disposed || transport == null || !transport.isConnected) return;
+    try {
+      await syncRemoteSessions(nodeId);
+    } catch (_) {}
+  }
+
+  /// Refreshes remote session headers and missing history across all connected nodes.
+  Future<void> refreshAllConnectedSessions() async {
+    if (_disposed) return;
+    final connectedIds = [
+      for (final node in _nodes)
+        if (_transports[node.id]?.isConnected == true) node.id,
+    ];
+    await Future.wait(connectedIds.map(refreshNodeSessions));
+  }
+
   Future<void> _onNodeConnected(String nodeId) async {
     final transport = _transports[nodeId];
     if (transport == null || !transport.isConnected) return;
@@ -785,12 +917,17 @@ class WorkAppState extends ChangeNotifier {
       }
     } catch (_) {}
 
-    // 2. Resubscribe active session(s) for this node.
-    for (final session in _sessions.where((s) => s.nodeId == nodeId)) {
-      if (session.id == _activeSessionId || session.state.isActive) {
-        final controller = _controllers[session.id];
-        final cursor = controller?.lastSeq ?? session.lastAckedSeq;
-        unawaited(transport.subscribeSession(session.id, lastSeq: cursor));
+    // 2. Sync remote session list and hydrate missing history before flushing outbox.
+    try {
+      await syncRemoteSessions(nodeId);
+    } catch (_) {
+      // Fall back to resubscribing known local active sessions if session listing fails.
+      for (final session in _sessions.where((s) => s.nodeId == nodeId)) {
+        if (session.id == _activeSessionId || session.state.isActive) {
+          final controller = _controllers[session.id];
+          final cursor = controller?.lastSeq ?? session.lastAckedSeq;
+          unawaited(transport.subscribeSession(session.id, lastSeq: cursor).catchError((Object _) {}));
+        }
       }
     }
 
@@ -848,6 +985,68 @@ class WorkAppState extends ChangeNotifier {
   Future<void> _handleNodeBroadcastEvent(String nodeId, WorkEvent ev) async {
     final p = ev.payload;
     switch (ev.type) {
+      case 'session.created':
+      case 'session.updated':
+        final sessMap = asMap(p['session']);
+        if (sessMap.isEmpty) return;
+        final parsed = WorkSession.fromJson({
+          ...sessMap,
+          if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': nodeId,
+        });
+        if (parsed.state == WorkSessionState.archived) {
+          await _removeLocalSession(parsed.id);
+          return;
+        }
+        final remoteSeq = parsed.lastAckedSeq;
+        final local = _findSession(parsed.id) ?? await db.getWorkSession(parsed.id);
+        final localMaxSeq = await db.maxWorkEventSeq(parsed.id);
+        final merged = WorkSession(
+          id: parsed.id,
+          nodeId: nodeId,
+          workspacePath: parsed.workspacePath.isNotEmpty ? parsed.workspacePath : (local?.workspacePath ?? ''),
+          gitBranch: parsed.gitBranch.isNotEmpty ? parsed.gitBranch : (local?.gitBranch ?? ''),
+          title: parsed.title,
+          state: parsed.state,
+          approvalPolicy: parsed.approvalPolicy,
+          modelRef: canonicalWorkModelRef(store.value, parsed.modelRef),
+          engineId: parsed.engineId.isNotEmpty ? parsed.engineId : (local?.engineId ?? 'codex-appserver'),
+          lastAckedSeq: localMaxSeq,
+          unreadApprovals: local?.unreadApprovals ?? parsed.unreadApprovals,
+          pinned: local?.pinned ?? false,
+          totalInputTokens: parsed.totalInputTokens > 0 ? parsed.totalInputTokens : (local?.totalInputTokens ?? 0),
+          totalOutputTokens: parsed.totalOutputTokens > 0 ? parsed.totalOutputTokens : (local?.totalOutputTokens ?? 0),
+          estimatedUsd: parsed.estimatedUsd > 0 ? parsed.estimatedUsd : (local?.estimatedUsd ?? 0),
+          createdAt: local?.createdAt ?? parsed.createdAt,
+          updatedAt: parsed.updatedAt,
+          snapshotJson: local?.snapshotJson ?? parsed.snapshotJson,
+        );
+        await db.saveWorkSession(merged);
+        _upsertSessionInMemory(merged);
+        _controllers[merged.id]?.mergeRemoteMetadata(merged);
+        notifyListeners();
+        final transport = _transports[nodeId];
+        if (transport != null && transport.isConnected && (merged.id == _activeSessionId || merged.state.isActive)) {
+          if (remoteSeq > localMaxSeq) {
+            unawaited(
+              _ensureController(merged)
+                  .then(
+                    (c) => c.hydrateFromRemote().then((_) async {
+                      if (_disposed || !transport.isConnected) return;
+                      await transport.subscribeSession(merged.id, lastSeq: c.lastSeq);
+                    }),
+                  )
+                  .catchError((Object _) {}),
+            );
+          } else {
+            unawaited(transport.subscribeSession(merged.id, lastSeq: localMaxSeq).catchError((Object _) {}));
+          }
+        }
+      case 'session.archived':
+        final sid = asStr(
+          p['session_id'] ?? p['sessionId'] ?? asMap(p['session'])['session_id'] ?? asMap(p['session'])['id'],
+        );
+        if (sid.isEmpty) return;
+        await _removeLocalSession(sid);
       case 'pack.update_progress':
         _updateProgressByNode[nodeId] = WorkUpdateProgress.fromJson(p);
         notifyListeners();
@@ -885,6 +1084,16 @@ class WorkAppState extends ChangeNotifier {
     }
   }
 
+  Future<void> _removeLocalSession(String sessionId) async {
+    _controllers.remove(sessionId)?.dispose();
+    await db.deleteWorkSession(sessionId);
+    _sessions = _sessions.where((s) => s.id != sessionId).toList();
+    if (_activeSessionId == sessionId) {
+      _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
+    }
+    if (!_disposed) notifyListeners();
+  }
+
   Future<WorkSessionController> _ensureController(WorkSession session) async {
     final existing = _controllers[session.id];
     if (existing != null) {
@@ -895,6 +1104,7 @@ class WorkAppState extends ChangeNotifier {
       session: session,
       db: db,
       transportProvider: () => _transports[session.nodeId],
+      modelRefNormalizer: (ref) => canonicalWorkModelRef(store.value, ref),
       onSessionChanged: (updated) {
         _upsertSessionInMemory(updated);
         notifyListeners();

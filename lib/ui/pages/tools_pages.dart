@@ -13,6 +13,7 @@ import '../../core/attachments.dart';
 import '../../core/i18n.dart';
 import '../../core/net.dart';
 import '../../core/paths.dart';
+import '../../core/release_update.dart';
 import '../../core/util.dart';
 import '../../data/database.dart';
 import '../../data/models_misc.dart';
@@ -20,6 +21,7 @@ import '../../data/settings.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
 import '../chat/model_picker.dart';
+import '../chat/sidebar_widgets.dart';
 import '../settings/config_transfer_pages.dart';
 import '../settings/webdav_dialog.dart';
 import '../theme.dart';
@@ -1003,6 +1005,7 @@ class AboutPage extends StatelessWidget {
             SettingsGroup(
               index: 1,
               children: [
+                const _AboutUpdateTile(),
                 ListTile(
                   leading: const IconBadge(Icons.code_rounded),
                   title: const Text('GitHub'),
@@ -1036,6 +1039,72 @@ class AboutPage extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _AboutUpdateTile extends StatelessWidget {
+  const _AboutUpdateTile();
+
+  AppState? _maybeAppState(BuildContext context) {
+    try {
+      return Provider.of<AppState>(context, listen: false);
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final controller = _maybeAppState(context)?.releaseUpdates ?? ReleaseUpdateController.shared;
+
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final update = controller.availableUpdate;
+        final checking = controller.isChecking;
+        final subtitle = checking
+            ? t('正在检查最新版本…', 'Checking for updates…')
+            : update != null
+            ? t('发现新版本 ${update.displayVersion}', 'Update ${update.displayVersion} available')
+            : controller.hasCheckedSuccessfully
+            ? t('已是最新版本', 'Up to date')
+            : t('点击检查 GitHub 最新正式版本', 'Check GitHub for the latest release');
+        final Widget trailing = checking
+            ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+            : update != null
+            ? MewPillBadge(label: update.displayVersion, color: scheme.primary, compact: true)
+            : Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant.withValues(alpha: 0.65));
+
+        return ListTile(
+          key: const ValueKey('about-check-update'),
+          leading: IconBadge(
+            update != null ? Icons.auto_awesome_rounded : Icons.system_update_rounded,
+            color: update != null ? scheme.primary : null,
+          ),
+          title: Text(t('检查更新', 'Check for updates')),
+          subtitle: Text(subtitle),
+          trailing: trailing,
+          onTap: checking
+              ? null
+              : () async {
+                  if (update != null) {
+                    await showReleaseUpdateSheet(context, update, currentVersion: controller.installedVersion);
+                    return;
+                  }
+                  final found = await controller.refresh(force: true);
+                  if (!context.mounted) return;
+                  if (found != null) {
+                    await showReleaseUpdateSheet(context, found, currentVersion: controller.installedVersion);
+                  } else if (controller.lastStatus == ReleaseCheckStatus.failed) {
+                    toast(context, t('检查更新失败，请稍后重试', 'Failed to check for updates. Try again later.'), error: true);
+                  } else {
+                    toast(context, t('当前已是最新版本', 'You are up to date'));
+                  }
+                },
+        );
+      },
     );
   }
 }

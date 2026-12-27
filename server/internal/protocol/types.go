@@ -6,6 +6,9 @@ const ProtocolVersion = 1
 
 // Unified MewHub v2.0.0 Agent Event Stream types.
 const (
+	EventSessionCreated       = "session.created"
+	EventSessionUpdated       = "session.updated"
+	EventSessionArchived      = "session.archived"
 	EventSessionStateChanged  = "session.state_changed"
 	EventSessionSnapshotReset = "session.snapshot_reset"
 	EventCheckpointCreated    = "checkpoint.created"

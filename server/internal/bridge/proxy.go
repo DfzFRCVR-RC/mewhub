@@ -208,9 +208,13 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 	modelID := asString(req["model"])
 	var modelCfg *vault.ModelEntry
 	for i := range provider.Models {
-		if provider.Models[i].ID == modelID {
+		if provider.Models[i].ID == modelID || (provider.Models[i].LocalID != "" && provider.Models[i].LocalID == modelID) {
 			m := provider.Models[i]
 			modelCfg = &m
+			if m.ID != "" && m.ID != modelID {
+				modelID = m.ID
+				req["model"] = modelID
+			}
 			break
 		}
 	}

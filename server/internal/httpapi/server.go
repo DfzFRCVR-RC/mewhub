@@ -74,10 +74,11 @@ type Server struct {
 
 	draining atomic.Bool
 
-	workMu      sync.Mutex
-	workers     map[string]engine.Worker
-	activeTurns map[string]string // sessionID -> active turnID
-	approvalMap map[string]string // approvalID -> sessionID
+	workMu          sync.Mutex
+	workers         map[string]engine.Worker
+	workerProviders map[string]string // sessionID -> providerID used when worker was started
+	activeTurns     map[string]string // sessionID -> active turnID
+	approvalMap     map[string]string // approvalID -> sessionID
 
 	mux *http.ServeMux
 }
@@ -109,28 +110,29 @@ func NewServer(opts Options) *Server {
 	}
 
 	s := &Server{
-		cfg:          opts.Config,
-		cfgPath:      opts.ConfigPath,
-		paths:        opts.Paths,
-		auth:         opts.Auth,
-		store:        opts.Store,
-		hub:          opts.Hub,
-		vault:        opts.Vault,
-		tokens:       opts.Tokens,
-		bridge:       opts.Bridge,
-		proxyAddr:    opts.ProxyAddr,
-		updater:      opts.Updater,
-		engines:      opts.Engines,
-		notifier:     opts.Notifier,
-		previews:     opts.Previews,
-		sandboxProbe: opts.SandboxProbe,
-		loopBreaker:  sandbox.NewLoopBreaker(4, 60*time.Second),
-		packVersion:  opts.PackVersion,
-		codexVersion: opts.CodexVersion,
-		workers:      make(map[string]engine.Worker),
-		activeTurns:  make(map[string]string),
-		approvalMap:  make(map[string]string),
-		mux:          http.NewServeMux(),
+		cfg:             opts.Config,
+		cfgPath:         opts.ConfigPath,
+		paths:           opts.Paths,
+		auth:            opts.Auth,
+		store:           opts.Store,
+		hub:             opts.Hub,
+		vault:           opts.Vault,
+		tokens:          opts.Tokens,
+		bridge:          opts.Bridge,
+		proxyAddr:       opts.ProxyAddr,
+		updater:         opts.Updater,
+		engines:         opts.Engines,
+		notifier:        opts.Notifier,
+		previews:        opts.Previews,
+		sandboxProbe:    opts.SandboxProbe,
+		loopBreaker:     sandbox.NewLoopBreaker(4, 60*time.Second),
+		packVersion:     opts.PackVersion,
+		codexVersion:    opts.CodexVersion,
+		workers:         make(map[string]engine.Worker),
+		workerProviders: make(map[string]string),
+		activeTurns:     make(map[string]string),
+		approvalMap:     make(map[string]string),
+		mux:             http.NewServeMux(),
 	}
 
 	s.killSwitch = sandbox.NewKillSwitch(sandbox.KillCallbacks{
@@ -185,6 +187,7 @@ func (s *Server) Drain(ctx context.Context) error {
 				"state":  protocol.SessionStateDraining,
 				"reason": "node_draining",
 			})
+			s.publishSessionUpdated(sess.SessionID)
 		}
 	}
 
@@ -303,6 +306,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/sessions", s.requireAuth(s.handleListSessions))
 	s.mux.HandleFunc("POST /api/v1/sessions", s.requireAuth(s.handleCreateSession))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}", s.requireAuth(s.handleGetSession))
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{sid}", s.requireAuth(s.handleUpdateSession))
 	s.mux.HandleFunc("DELETE /api/v1/sessions/{sid}", s.requireAuth(s.handleArchiveSession))
 	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/events", s.requireAuth(s.handleSessionEvents))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/turns", s.requireAuth(s.handleStartTurnREST))
@@ -392,6 +396,18 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 	case "session.list":
 		return s.store.ListSessions(false)
 
+	case "session.update":
+		var p struct {
+			SessionID      string  `json:"session_id"`
+			Title          *string `json:"title"`
+			ModelRef       *string `json:"model_ref"`
+			ApprovalPolicy *string `json:"approval_policy"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		return s.updateSession(p.SessionID, p.Title, p.ModelRef, p.ApprovalPolicy)
+
 	case "session.archive":
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -400,7 +416,13 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			return nil, errors.New("session_id is required")
 		}
 		_ = s.hardKillSession(ctx, p.SessionID)
-		return map[string]any{"archived": true}, s.store.ArchiveSession(p.SessionID)
+		if err := s.store.ArchiveSession(p.SessionID); err != nil {
+			return nil, err
+		}
+		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
+			"session_id": p.SessionID,
+		})
+		return map[string]any{"archived": true, "session_id": p.SessionID}, nil
 
 	case "session.fork":
 		var p struct {
@@ -423,6 +445,7 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			ModelRef        string   `json:"model_ref"`
 			ReasoningEffort string   `json:"reasoning_effort"`
 			ApprovalPolicy  string   `json:"approval_policy"`
+			ClientMsgID     string   `json:"client_msg_id"`
 		}
 		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
 			return nil, errors.New("session_id is required")
@@ -435,7 +458,11 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 		if modelRef == "" {
 			modelRef = p.ModelID
 		}
-		return s.startTurn(ctx, p.SessionID, prompt, p.Images, modelRef, p.ReasoningEffort, p.ApprovalPolicy)
+		clientMsgID := frame.ClientMsgID
+		if clientMsgID == "" {
+			clientMsgID = p.ClientMsgID
+		}
+		return s.startTurn(ctx, p.SessionID, prompt, p.Images, modelRef, p.ReasoningEffort, p.ApprovalPolicy, clientMsgID)
 
 	case "turn.steer":
 		var p struct {
@@ -529,16 +556,61 @@ func (s *Server) createSession(workspaceID, title, engineID, modelRef, approvalP
 		"workspace_id": sess.WorkspaceID,
 		"engine_id":    sess.EngineID,
 	})
+	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionCreated, map[string]any{
+		"session": sess,
+	})
 	return sess, nil
 }
 
+func (s *Server) updateSession(sessionID string, title, modelRef, approvalPolicy *string) (*protocol.Session, error) {
+	if modelRef != nil && strings.TrimSpace(*modelRef) != "" {
+		pID, mID := s.resolveProviderAndModel(*modelRef)
+		if pID != "" && mID != "" {
+			normalized := pID + "/" + mID
+			modelRef = &normalized
+		}
+	}
+	updated, err := s.store.UpdateSessionMetadata(sessionID, title, modelRef, approvalPolicy)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionUpdated, map[string]any{
+		"session": updated,
+	})
+	return updated, nil
+}
+
+func (s *Server) publishSessionUpdated(sessionID string) {
+	if updated, err := s.store.GetSession(sessionID); err == nil && updated != nil && !updated.Archived {
+		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionUpdated, map[string]any{
+			"session": updated,
+		})
+	}
+}
+
 func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, modelRefOverride string) (engine.Worker, error) {
+	effectiveRef := strings.TrimSpace(modelRefOverride)
+	if effectiveRef == "" {
+		effectiveRef = sess.ModelRef
+	}
+	providerID, modelID := s.resolveProviderAndModel(effectiveRef)
+
 	s.workMu.Lock()
-	if w, ok := s.workers[sess.SessionID]; ok {
+	existing, hasExisting := s.workers[sess.SessionID]
+	prevProvider := s.workerProviders[sess.SessionID]
+	if hasExisting && (providerID == "" || prevProvider == "" || prevProvider == providerID) {
 		s.workMu.Unlock()
-		return w, nil
+		return existing, nil
+	}
+	if hasExisting {
+		delete(s.workers, sess.SessionID)
+		delete(s.workerProviders, sess.SessionID)
 	}
 	s.workMu.Unlock()
+
+	if hasExisting && existing != nil {
+		_ = existing.Close()
+	}
 
 	ws, err := s.resolveWorkspace(sess.WorkspaceID)
 	if err != nil {
@@ -552,19 +624,6 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	adapter, ok := s.engines.Get(sess.EngineID)
 	if !ok {
 		return nil, fmt.Errorf("unknown engine %q", sess.EngineID)
-	}
-
-	providerID, modelID := splitModelRef(modelRefOverride)
-	if providerID == "" && modelID == "" {
-		providerID, modelID = splitModelRef(sess.ModelRef)
-	}
-	if providerID == "" && s.vault != nil {
-		if providers := s.vault.ListProviders(); len(providers) > 0 {
-			providerID = providers[0].ID
-			if modelID == "" && len(providers[0].Models) > 0 {
-				modelID = providers[0].Models[0].ID
-			}
-		}
 	}
 
 	var sessionToken string
@@ -656,17 +715,49 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 
 	s.workMu.Lock()
 	s.workers[sess.SessionID] = worker
+	s.workerProviders[sess.SessionID] = providerID
 	s.workMu.Unlock()
 	return worker, nil
 }
 
-func (s *Server) startTurn(ctx context.Context, sessionID, prompt string, images []string, modelRef, reasoningEffort, approvalPolicy string) (map[string]any, error) {
+func (s *Server) startTurn(ctx context.Context, sessionID, prompt string, images []string, modelRef, reasoningEffort, approvalPolicy, clientMsgID string) (map[string]any, error) {
 	if s.draining.Load() {
 		return nil, errors.New("node is draining for upgrade; new turns temporarily paused")
 	}
 	sess, err := s.store.GetSession(sessionID)
 	if err != nil {
 		return nil, err
+	}
+
+	effectiveRef := strings.TrimSpace(modelRef)
+	if effectiveRef == "" {
+		effectiveRef = sess.ModelRef
+	}
+	providerID, modelID := s.resolveProviderAndModel(effectiveRef)
+	resolvedRef := effectiveRef
+	if providerID != "" && modelID != "" {
+		resolvedRef = providerID + "/" + modelID
+	}
+
+	var titlePtr, modelRefPtr *string
+	metaChanged := false
+	if sess.Title == "" || strings.HasPrefix(sess.Title, "Work session in ") {
+		if autoTitle := autoTitleFromPrompt(prompt); autoTitle != "" && autoTitle != sess.Title {
+			titlePtr = &autoTitle
+			metaChanged = true
+		}
+	}
+	if resolvedRef != "" && resolvedRef != sess.ModelRef {
+		modelRefPtr = &resolvedRef
+		metaChanged = true
+	}
+	if metaChanged {
+		if updated, err := s.store.UpdateSessionMetadata(sessionID, titlePtr, modelRefPtr, nil); err == nil && updated != nil {
+			sess = updated
+			_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionUpdated, map[string]any{
+				"session": updated,
+			})
+		}
 	}
 
 	turnID := "trn_" + uuid.NewString()
@@ -687,16 +778,28 @@ func (s *Server) startTurn(ctx context.Context, sessionID, prompt string, images
 		}
 	}
 
-	worker, err := s.ensureWorker(ctx, sess, modelRef)
+	worker, err := s.ensureWorker(ctx, sess, resolvedRef)
 	if err != nil {
 		return nil, err
 	}
 
-	_, modelID := splitModelRef(modelRef)
 	_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
 	_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventSessionStateChanged, map[string]any{
 		"state":   protocol.SessionStateRunning,
 		"turn_id": turnID,
+	})
+	s.publishSessionUpdated(sessionID)
+
+	attachments := images
+	if attachments == nil {
+		attachments = []string{}
+	}
+	_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventTurnStarted, map[string]any{
+		"prompt":        prompt,
+		"text":          prompt,
+		"attachments":   attachments,
+		"client_msg_id": clientMsgID,
+		"model_ref":     resolvedRef,
 	})
 
 	s.workMu.Lock()
@@ -710,13 +813,25 @@ func (s *Server) startTurn(ctx context.Context, sessionID, prompt string, images
 		ModelID:         modelID,
 		ReasoningEffort: reasoningEffort,
 		ApprovalPolicy:  approvalPolicy,
+		ClientMsgID:     clientMsgID,
 	})
 	if err != nil {
 		s.workMu.Lock()
 		delete(s.activeTurns, sessionID)
 		s.workMu.Unlock()
 		_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateError, "")
+		_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventSessionStateChanged, map[string]any{
+			"state": protocol.SessionStateError,
+		})
+		s.publishSessionUpdated(sessionID)
 		return nil, err
+	}
+	if actualTurnID != "" && actualTurnID != turnID {
+		s.workMu.Lock()
+		if s.activeTurns[sessionID] == turnID {
+			s.activeTurns[sessionID] = actualTurnID
+		}
+		s.workMu.Unlock()
 	}
 
 	return map[string]any{
@@ -753,6 +868,7 @@ func (s *Server) interruptSession(ctx context.Context, sessionID string) error {
 	_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventSessionStateChanged, map[string]any{
 		"state": protocol.SessionStateIdle,
 	})
+	s.publishSessionUpdated(sessionID)
 	return err
 }
 
@@ -760,6 +876,7 @@ func (s *Server) hardKillSession(_ context.Context, sessionID string) error {
 	s.workMu.Lock()
 	w, ok := s.workers[sessionID]
 	delete(s.workers, sessionID)
+	delete(s.workerProviders, sessionID)
 	delete(s.activeTurns, sessionID)
 	s.workMu.Unlock()
 	if ok && w != nil {
@@ -773,6 +890,7 @@ func (s *Server) hardKillSession(_ context.Context, sessionID string) error {
 		"state":  protocol.SessionStateIdle,
 		"reason": "hard_kill",
 	})
+	s.publishSessionUpdated(sessionID)
 	return nil
 }
 
@@ -819,7 +937,7 @@ func (s *Server) forkSession(ctx context.Context, sourceSessionID, title string,
 		}
 	}
 
-	return s.store.CreateSession(protocol.Session{
+	forked, err := s.store.CreateSession(protocol.Session{
 		WorkspaceID:    src.WorkspaceID,
 		Title:          title,
 		EngineID:       src.EngineID,
@@ -829,6 +947,13 @@ func (s *Server) forkSession(ctx context.Context, sourceSessionID, title string,
 		ApprovalPolicy: src.ApprovalPolicy,
 		WorktreePath:   worktreePath,
 	})
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionCreated, map[string]any{
+		"session": forked,
+	})
+	return forked, nil
 }
 
 func (s *Server) respondApproval(ctx context.Context, approvalID, sessionID, decision, steerText, deviceID string) error {
@@ -849,6 +974,7 @@ func (s *Server) respondApproval(ctx context.Context, approvalID, sessionID, dec
 	_, _ = s.hub.Publish(sessionID, "", "", protocol.EventSessionStateChanged, map[string]any{
 		"state": protocol.SessionStateRunning,
 	})
+	s.publishSessionUpdated(sessionID)
 	return nil
 }
 
@@ -875,6 +1001,7 @@ func (s *Server) handleEngineApprovalRequest(req engine.ApprovalNotice) {
 		"state":       protocol.SessionStateWaitingApproval,
 		"approval_id": req.ApprovalID,
 	})
+	s.publishSessionUpdated(req.SessionID)
 }
 
 func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
@@ -921,6 +1048,7 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 		_, _ = s.hub.Publish(sessionID, ev.TurnID, "", protocol.EventSessionStateChanged, map[string]any{
 			"state": nextState,
 		})
+		s.publishSessionUpdated(sessionID)
 		if ev.Type == protocol.EventTurnCompleted || ev.Type == protocol.EventTurnFailed {
 			s.notifier.ScheduleIfUnacked(sessionID, env.Seq, notify.Notification{
 				Event: ev.Type,
@@ -941,6 +1069,61 @@ func (s *Server) resolveWorkspace(wid string) (config.WorkspaceConfig, error) {
 		return s.cfg.Workspaces[0], nil
 	}
 	return config.WorkspaceConfig{}, fmt.Errorf("workspace %q not found", wid)
+}
+
+func (s *Server) resolveProviderAndModel(ref string) (providerID, modelID string) {
+	providerID, modelID = splitModelRef(ref)
+	if s.vault == nil {
+		return providerID, modelID
+	}
+	providers := s.vault.ListProviders()
+	if providerID != "" {
+		if p, ok := s.vault.GetProvider(providerID); ok {
+			for _, m := range p.Models {
+				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) {
+					return p.ID, m.ID
+				}
+			}
+			if (modelID == "" || isUUIDLike(modelID)) && len(p.Models) > 0 {
+				return p.ID, p.Models[0].ID
+			}
+			return p.ID, modelID
+		}
+		return providerID, modelID
+	}
+	if modelID != "" {
+		for _, p := range providers {
+			for _, m := range p.Models {
+				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) {
+					return p.ID, m.ID
+				}
+			}
+		}
+	}
+	if len(providers) > 0 {
+		providerID = providers[0].ID
+		if (modelID == "" || isUUIDLike(modelID)) && len(providers[0].Models) > 0 {
+			modelID = providers[0].Models[0].ID
+		}
+	}
+	return providerID, modelID
+}
+
+func isUUIDLike(s string) bool {
+	_, err := uuid.Parse(strings.TrimSpace(s))
+	return err == nil
+}
+
+func autoTitleFromPrompt(prompt string) string {
+	collapsed := strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
+	if collapsed == "" {
+		return ""
+	}
+	runes := []rune(collapsed)
+	if len(runes) > 48 {
+		return string(runes[:48]) + "…"
+	}
+	return collapsed
 }
 
 func splitModelRef(ref string) (providerID, modelID string) {

@@ -279,6 +279,37 @@ func (s *Store) UpdateSessionState(sessionID, state, threadID string) error {
 	return err
 }
 
+// UpdateSessionMetadata updates non-nil metadata fields and updated_at, returning the updated Session.
+func (s *Store) UpdateSessionMetadata(sessionID string, title, modelRef, approvalPolicy *string) (*Session, error) {
+	now := time.Now().UnixMilli()
+	setClauses := []string{"updated_at = ?"}
+	args := []any{now}
+	if title != nil {
+		setClauses = append(setClauses, "title = ?")
+		args = append(args, *title)
+	}
+	if modelRef != nil {
+		setClauses = append(setClauses, "model_ref = ?")
+		args = append(args, *modelRef)
+	}
+	if approvalPolicy != nil {
+		setClauses = append(setClauses, "approval_policy = ?")
+		args = append(args, *approvalPolicy)
+	}
+	args = append(args, sessionID)
+
+	query := "UPDATE sessions SET " + strings.Join(setClauses, ", ") + " WHERE session_id = ?"
+	res, err := s.db.Exec(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrSessionNotFound
+	}
+	return s.GetSession(sessionID)
+}
+
 // ArchiveSession marks a session archived.
 func (s *Store) ArchiveSession(sessionID string) error {
 	now := time.Now().UnixMilli()

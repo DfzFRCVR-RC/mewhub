@@ -848,6 +848,72 @@ class WorkTransportClient {
     });
   }
 
+  Future<({List<WorkEvent> events, int headSeq, bool hasMore})> fetchSessionEvents(
+    String sessionId, {
+    int afterSeq = 0,
+    int limit = 500,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'GET',
+      '/api/v1/sessions/$sid/events',
+      query: {'after_seq': '$afterSeq', 'limit': '$limit'},
+    );
+    if (data is List) {
+      final events = mapList(data, WorkEvent.fromJson);
+      final maxSeq = events.fold<int>(afterSeq, (m, e) => e.seq > m ? e.seq : m);
+      return (events: events, headSeq: maxSeq, hasMore: events.length >= limit);
+    }
+    final map = asMap(data);
+    final events = mapList(map['events'], WorkEvent.fromJson);
+    final maxSeq = events.fold<int>(afterSeq, (m, e) => e.seq > m ? e.seq : m);
+    final headSeq = asInt(map['head_seq'] ?? map['headSeq'], maxSeq);
+    final hasMore = map.containsKey('has_more') || map.containsKey('hasMore')
+        ? asBool(map['has_more'] ?? map['hasMore'])
+        : (events.length >= limit || (events.isNotEmpty && headSeq > maxSeq));
+    return (events: events, headSeq: headSeq, hasMore: hasMore);
+  }
+
+  Future<WorkSession?> updateRemoteSession(
+    String sessionId, {
+    String? title,
+    String? modelRef,
+    WorkApprovalPolicy? approvalPolicy,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final body = <String, dynamic>{
+      'title': ?title,
+      'model_ref': ?modelRef,
+      if (approvalPolicy != null) 'approval_policy': approvalPolicy.wire,
+    };
+    if (body.isEmpty) return null;
+    try {
+      final data = await _requestJson('PATCH', '/api/v1/sessions/$sid', body: body);
+      final map = asMap(data);
+      final sessMap = map['session'] is Map ? asMap(map['session']) : map;
+      if (sessMap.isEmpty) return null;
+      return WorkSession.fromJson({
+        ...sessMap,
+        if (asStr(sessMap['session_id'] ?? sessMap['id']).isEmpty) 'session_id': sessionId,
+        if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': _node.id,
+      });
+    } on ApiException catch (e) {
+      if (e.status != 404 && e.status != 405) rethrow;
+      final rpcRes = await sendRpc('session.update', {'session_id': sessionId, ...body});
+      final sessMap = rpcRes['session'] is Map ? asMap(rpcRes['session']) : rpcRes;
+      if (sessMap.isEmpty || (sessMap['session_id'] == null && sessMap['id'] == null)) return null;
+      return WorkSession.fromJson({
+        ...sessMap,
+        if (asStr(sessMap['node_id'] ?? sessMap['nodeId']).isEmpty) 'node_id': _node.id,
+      });
+    }
+  }
+
+  Future<void> archiveRemoteSession(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    await _requestJson('DELETE', '/api/v1/sessions/$sid');
+  }
+
   // ------------------------------------------------------------- internals
 
   Future<dynamic> _requestJson(String method, String path, {Map<String, String>? query, Object? body}) async {

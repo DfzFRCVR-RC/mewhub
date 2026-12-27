@@ -1,6 +1,12 @@
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mewhub/ai/provider_config.dart';
+import 'package:mewhub/core/i18n.dart';
+import 'package:mewhub/data/settings.dart';
+import 'package:mewhub/ui/theme.dart';
+import 'package:mewhub/ui/work/work_tool_cards.dart';
 import 'package:mewhub/work/work_event_reducer.dart';
 import 'package:mewhub/work/work_models.dart';
 
@@ -313,6 +319,320 @@ void main() {
       expect(state.entries.whereType<AssistantMessageEntry>().single.text, 'Fresh message after reset');
       expect(state.totalInputTokens, 999);
       expect(state.planSteps.single.title, 'Reset step');
+    });
+
+    test('ignores empty system.notice, coalesces codex_retrying per turn, and clears on reply or completion', () {
+      final events = <WorkEvent>[
+        const WorkEvent(eventId: 'n-empty-1', sessionId: 's1', seq: 1, tsMs: 100, type: 'system.notice', payload: {}),
+        const WorkEvent(
+          eventId: 'n-empty-2',
+          sessionId: 's1',
+          seq: 2,
+          tsMs: 110,
+          type: 'system.notice',
+          payload: {'message': '   ', 'severity': 'error'},
+        ),
+        const WorkEvent(
+          eventId: 'n-retry-1',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 3,
+          tsMs: 120,
+          type: 'system.notice',
+          payload: {'code': 'codex_retrying', 'message': 'Retrying 1/5'},
+        ),
+        const WorkEvent(
+          eventId: 'n-retry-2',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 4,
+          tsMs: 130,
+          type: 'system.notice',
+          payload: {
+            'will_retry': true,
+            'error': {'message': 'Retrying 2/5'},
+          },
+        ),
+      ];
+
+      final retryingState = WorkEventReducer.reduce(events);
+      final notices = retryingState.entries.whereType<SystemNoticeEntry>().toList();
+      expect(notices.length, 1);
+      expect(notices.single.message, 'Retrying 2/5');
+      expect(notices.single.code, 'codex_retrying');
+
+      final afterReply = WorkEventReducer.reduce([
+        ...events,
+        const WorkEvent(
+          eventId: 'm1',
+          sessionId: 's1',
+          turnId: 't1',
+          itemId: 'item-1',
+          seq: 5,
+          tsMs: 140,
+          type: 'message.delta',
+          payload: {'delta': 'Recovered!'},
+        ),
+      ]);
+      expect(afterReply.entries.whereType<SystemNoticeEntry>(), isEmpty);
+      expect(afterReply.entries.whereType<AssistantMessageEntry>().single.text, 'Recovered!');
+
+      // Also clears when turn.completed arrives with empty turnId.
+      final afterComplete = WorkEventReducer.reduce([
+        ...events,
+        const WorkEvent(
+          eventId: 'tc1',
+          sessionId: 's1',
+          seq: 6,
+          tsMs: 150,
+          type: 'turn.completed',
+          payload: {'status': 'completed'},
+        ),
+      ]);
+      expect(afterComplete.entries.whereType<SystemNoticeEntry>(), isEmpty);
+      expect(afterComplete.sessionState, WorkSessionState.idle);
+    });
+
+    test('surfaces nested turn.completed error, handles map turn.failed, and ignores userMessage tool.completed', () {
+      final state = WorkEventReducer.reduce([
+        const WorkEvent(
+          eventId: 'r1',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 1,
+          tsMs: 100,
+          type: 'system.notice',
+          payload: {'code': 'codex_retrying', 'message': 'Retrying...'},
+        ),
+        const WorkEvent(
+          eventId: 'um1',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 2,
+          tsMs: 110,
+          type: 'tool.completed',
+          payload: {
+            'item': {'type': 'userMessage', 'text': 'hi'},
+            'status': 'completed',
+          },
+        ),
+        const WorkEvent(
+          eventId: 'tc-fail',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 3,
+          tsMs: 120,
+          type: 'turn.completed',
+          payload: {
+            'turn': {
+              'status': 'failed',
+              'error': {'message': 'Upstream HTTP 404', 'additionalDetails': 'model not found'},
+            },
+          },
+        ),
+      ]);
+
+      expect(state.sessionState, WorkSessionState.error);
+      expect(state.entries.whereType<ToolCallEntry>(), isEmpty);
+      final notice = state.entries.whereType<SystemNoticeEntry>().single;
+      expect(notice.severity, 'error');
+      expect(notice.message, 'Upstream HTTP 404 (model not found)');
+
+      final failedState = WorkEventReducer.reduce([
+        const WorkEvent(
+          eventId: 'tf1',
+          sessionId: 's1',
+          turnId: 't2',
+          seq: 4,
+          tsMs: 200,
+          type: 'turn.failed',
+          payload: {
+            'turn': {
+              'error': {'message': 'Nested turn failure'},
+            },
+          },
+        ),
+      ]);
+      expect(failedState.sessionState, WorkSessionState.error);
+      expect(failedState.entries.whereType<SystemNoticeEntry>().single.message, 'Nested turn failure');
+    });
+
+    test('unpacks session.snapshot_reset session and recent_events without double-counting tokens', () {
+      final state = WorkEventReducer.reduce([
+        const WorkEvent(
+          eventId: 'snap-1',
+          sessionId: 's1',
+          seq: 10,
+          tsMs: 500,
+          type: 'session.snapshot_reset',
+          payload: {
+            'session': {'state': 'idle', 'total_input_tokens': 300, 'total_output_tokens': 120},
+            'recent_events': [
+              {
+                'event_id': 're1',
+                'seq': 8,
+                'ts_ms': 400,
+                'turn_id': 't1',
+                'type': 'turn.started',
+                'payload': {'prompt': 'Restored prompt'},
+              },
+              {
+                'event_id': 're2',
+                'seq': 9,
+                'ts_ms': 450,
+                'turn_id': 't1',
+                'type': 'usage.metrics',
+                'payload': {'input_tokens': 100, 'output_tokens': 40},
+              },
+              {
+                'event_id': 're3',
+                'seq': 10,
+                'ts_ms': 480,
+                'turn_id': 't1',
+                'item_id': 'm1',
+                'type': 'message.completed',
+                'payload': {'text': 'Restored answer'},
+              },
+            ],
+          },
+        ),
+      ]);
+
+      expect(state.entries.whereType<UserPromptEntry>().single.text, 'Restored prompt');
+      expect(state.entries.whereType<AssistantMessageEntry>().single.text, 'Restored answer');
+      expect(state.totalInputTokens, 300);
+      expect(state.totalOutputTokens, 120);
+      expect(state.lastSeq, 10);
+    });
+
+    test('deduplicates duplicate turn.started by turnId+text and by client_msg_id', () {
+      final state = WorkEventReducer.reduce([
+        const WorkEvent(
+          eventId: 'ts1',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 1,
+          tsMs: 100,
+          type: 'turn.started',
+          payload: {'prompt': 'hi', 'client_msg_id': 'cmsg-1'},
+        ),
+        const WorkEvent(
+          eventId: 'ts2',
+          sessionId: 's1',
+          turnId: 't1',
+          seq: 2,
+          tsMs: 105,
+          type: 'turn.started',
+          payload: {'text': 'hi'},
+        ),
+        const WorkEvent(
+          eventId: 'ts3',
+          sessionId: 's1',
+          turnId: 't1-alt',
+          seq: 3,
+          tsMs: 110,
+          type: 'turn.started',
+          payload: {'prompt': 'hi', 'client_msg_id': 'cmsg-1'},
+        ),
+        const WorkEvent(
+          eventId: 'ts4',
+          sessionId: 's1',
+          turnId: 't2',
+          seq: 4,
+          tsMs: 120,
+          type: 'turn.started',
+          payload: {'prompt': '   '},
+        ),
+        const WorkEvent(
+          eventId: 'ts5',
+          sessionId: 's1',
+          turnId: 't3',
+          seq: 5,
+          tsMs: 130,
+          type: 'turn.started',
+          payload: {'prompt': 'second prompt'},
+        ),
+      ]);
+
+      final prompts = state.entries.whereType<UserPromptEntry>().map((e) => e.text).toList();
+      expect(prompts, ['hi', 'second prompt']);
+    });
+  });
+
+  group('Work modelRef helpers', () {
+    const modelUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    final settings = AppSettings.initial().copyWith(
+      providers: [
+        ProviderConfig(
+          id: 'prov-1',
+          kind: ProviderKind.openai,
+          name: 'OpenAI',
+          apiKey: 'sk-x',
+          baseUrl: 'https://api.openai.com/v1',
+          models: [ModelConfig(id: modelUuid, modelId: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex')],
+        ),
+      ],
+    );
+
+    test('isUuidLike, canonicalWorkModelRef, resolveLocalModelId, and formatWorkModelLabel behave consistently', () {
+      expect(isUuidLike(modelUuid), isTrue);
+      expect(isUuidLike('gpt-5.3-codex'), isFalse);
+      expect(isUuidLike('prov-1/gpt-5.3-codex'), isFalse);
+
+      expect(canonicalWorkModelRef(settings, modelUuid), 'prov-1/gpt-5.3-codex');
+      expect(canonicalWorkModelRef(settings, 'prov-1/$modelUuid'), 'prov-1/gpt-5.3-codex');
+      expect(canonicalWorkModelRef(settings, 'other/$modelUuid'), 'prov-1/gpt-5.3-codex');
+      expect(canonicalWorkModelRef(settings, 'prov-1/gpt-5.3-codex'), 'prov-1/gpt-5.3-codex');
+      expect(
+        canonicalWorkModelRef(settings, 'openrouter/anthropic/claude-3.7-sonnet'),
+        'openrouter/anthropic/claude-3.7-sonnet',
+      );
+
+      expect(resolveLocalModelId(settings, 'prov-1/gpt-5.3-codex'), modelUuid);
+      expect(resolveLocalModelId(settings, modelUuid), modelUuid);
+      expect(resolveLocalModelId(settings, 'gpt-5.3-codex'), modelUuid);
+      expect(resolveLocalModelId(settings, 'unknown/missing'), isNull);
+
+      expect(formatWorkModelLabel(settings, 'prov-1/gpt-5.3-codex'), 'GPT-5.3 Codex');
+      expect(formatWorkModelLabel(settings, modelUuid), 'GPT-5.3 Codex');
+      expect(formatWorkModelLabel(settings, 'gpt-5.3-codex'), 'GPT-5.3 Codex');
+      expect(formatWorkModelLabel(settings, 'other-dev/claude-sonnet-4'), 'claude-sonnet-4');
+      expect(formatWorkModelLabel(settings, 'other-dev/$modelUuid'), 'other-dev/$modelUuid');
+    });
+  });
+
+  group('WorkSystemNoticeCard', () {
+    testWidgets('hides empty notices and shows retry pill with SelectableText', (tester) async {
+      I18n.apply(AppLang.en);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: MewTheme.light(0),
+          home: const Scaffold(
+            body: Column(
+              children: [
+                WorkSystemNoticeCard(
+                  entry: SystemNoticeEntry(id: 'e1', seq: 1, tsMs: 1, severity: 'error', message: '   '),
+                ),
+                WorkSystemNoticeCard(
+                  entry: SystemNoticeEntry(
+                    id: 'e2',
+                    seq: 2,
+                    tsMs: 2,
+                    severity: 'warning',
+                    code: 'codex_retrying',
+                    message: 'Retrying upstream 2/5',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+
+      expect(find.byType(SelectableText), findsOneWidget);
+      expect(find.text('Retrying upstream 2/5'), findsOneWidget);
+      expect(find.text('Retrying'), findsOneWidget);
+      expect(find.text('Error'), findsNothing);
     });
   });
 }

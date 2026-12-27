@@ -20,6 +20,7 @@ type EnvelopeV1 struct {
 // ModelEntry describes an individual model under a synced provider.
 type ModelEntry struct {
 	ID            string            `json:"id"`
+	LocalID       string            `json:"local_id,omitempty"`
 	DisplayName   string            `json:"display_name,omitempty"`
 	ContextLength int               `json:"context_length,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`

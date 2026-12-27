@@ -18,6 +18,7 @@ import '../widgets/common.dart';
 import '../widgets/motion.dart';
 import '../work/work_drawer_panel.dart';
 import '../work/workspace_shell.dart';
+import 'assistant_popover.dart';
 import 'bookmarks_page.dart';
 import 'compact_popover.dart';
 import 'profile_header.dart';
@@ -577,59 +578,128 @@ class _Section extends StatelessWidget {
   }
 }
 
-class _AssistantHeader extends StatelessWidget {
+class _AssistantHeader extends StatefulWidget {
   const _AssistantHeader({required this.onChanged});
   final VoidCallback onChanged;
+
+  @override
+  State<_AssistantHeader> createState() => _AssistantHeaderState();
+}
+
+class _AssistantHeaderState extends State<_AssistantHeader> {
+  bool _open = false;
+  bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
     final store = context.watch<SettingsStore>();
     final app = context.read<AppState>();
     final s = store.value;
-    final scheme = Theme.of(context).colorScheme;
-    final dark = Theme.of(context).brightness == Brightness.dark;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
     final a = s.currentAssistant;
+    final bg = _open
+        ? mew.accentSoft.withValues(alpha: dark ? 0.90 : 0.96)
+        : Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.05 : 0.025), scheme.surfaceContainerLow);
+    final borderColor = _open
+        ? scheme.primary.withValues(alpha: dark ? 0.45 : 0.34)
+        : scheme.outlineVariant.withValues(alpha: 0.65);
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 2),
-      child: Material(
-        color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.05 : 0.025), scheme.surfaceContainerLow),
-        shape: RoundedRectangleBorder(
-          borderRadius: MewRadius.rMd,
-          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.65), width: 0.8),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: const ValueKey('sidebar-current-assistant'),
-          onTap: () => _pick(context, store, app),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-            child: Row(
-              children: [
-                AvatarView(value: a.avatar, fallback: a.name, size: 34),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
+      child: Builder(
+        builder: (triggerContext) => AnimatedScale(
+          scale: _pressed ? 0.985 : 1.0,
+          duration: MewMotion.duration(context, MewMotion.instant),
+          curve: MewMotion.decelerate,
+          child: DecoratedBox(
+            decoration: BoxDecoration(borderRadius: MewRadius.rMd, boxShadow: _open ? MewShadows.soft(context) : null),
+            child: Material(
+              color: bg,
+              shape: RoundedRectangleBorder(
+                borderRadius: MewRadius.rMd,
+                side: BorderSide(color: borderColor, width: _open ? 1.0 : 0.8),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('sidebar-current-assistant'),
+                onHighlightChanged: (v) {
+                  if (_pressed != v) setState(() => _pressed = v);
+                },
+                onTap: () => unawaited(_pick(triggerContext, store, app)),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+                  child: Row(
                     children: [
-                      Text(
-                        a.name.isEmpty ? 'MewBot' : a.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                      Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: _open
+                                ? scheme.primary.withValues(alpha: dark ? 0.7 : 0.55)
+                                : scheme.primary.withValues(alpha: 0.25),
+                            width: _open ? 1.4 : 1.0,
+                          ),
+                        ),
+                        child: ClipOval(
+                          child: AvatarView(value: a.avatar, fallback: a.name, size: 34),
+                        ),
                       ),
-                      Text(
-                        t('切换助手', 'Switch assistant'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              a.name.trim().isEmpty ? 'MewBot' : a.name.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                            ),
+                            Text(
+                              t('切换助手', 'Switch assistant'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: _open
+                              ? scheme.primary.withValues(alpha: dark ? 0.22 : 0.14)
+                              : mew.accentSoft.withValues(alpha: dark ? 0.75 : 0.9),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: _open
+                                ? scheme.primary.withValues(alpha: 0.32)
+                                : mew.cardBorder.withValues(alpha: 0.72),
+                            width: 0.75,
+                          ),
+                        ),
+                        child: AnimatedRotation(
+                          turns: _open ? 0.5 : 0.0,
+                          duration: MewMotion.duration(context, MewMotion.fast),
+                          curve: MewMotion.decelerate,
+                          child: Icon(
+                            Icons.keyboard_arrow_up_rounded,
+                            size: 18,
+                            color: _open ? scheme.primary : scheme.onSurfaceVariant,
+                          ),
+                        ),
                       ),
                     ],
                   ),
                 ),
-                const SizedBox(width: 6),
-                Icon(Icons.unfold_more_rounded, size: 18, color: scheme.onSurfaceVariant),
-              ],
+              ),
             ),
           ),
         ),
@@ -637,49 +707,32 @@ class _AssistantHeader extends StatelessWidget {
     );
   }
 
-  void _pick(BuildContext context, SettingsStore store, AppState app) {
+  Future<void> _pick(BuildContext triggerContext, SettingsStore store, AppState app) async {
+    if (_open) return;
     FocusManager.instance.primaryFocus?.unfocus();
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) {
-        final list = store.value.assistants;
-        return ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(ctx).height * 0.7),
-          child: ListView(
-            shrinkWrap: true,
-            padding: const EdgeInsets.only(bottom: 16),
-            children: [
-              for (var i = 0; i < list.length; i++)
-                EntranceFx(
-                  index: i,
-                  child: ListTile(
-                    leading: AvatarView(value: list[i].avatar, fallback: list[i].name),
-                    title: Text(list[i].name.isEmpty ? 'MewBot' : list[i].name),
-                    subtitle: list[i].systemPrompt.isEmpty
-                        ? null
-                        : Text(list[i].systemPrompt, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    selected: list[i].id == store.value.currentAssistantId,
-                    onTap: () {
-                      Navigator.pop(ctx);
-                      app.newChat(assistantId: list[i].id);
-                      onChanged();
-                    },
-                  ),
-                ),
-              ListTile(
-                leading: const Icon(Icons.manage_accounts_outlined),
-                title: Text(t('管理助手', 'Manage assistants')),
-                onTap: () {
-                  Navigator.pop(ctx);
-                  Navigator.of(context).pushNamed('/assistants');
-                },
-              ),
-            ],
-          ),
-        );
-      },
-    );
+    unawaited(HapticFeedback.selectionClick());
+    final anchorRect = anchorRectOf(triggerContext);
+    setState(() => _open = true);
+    AssistantPickerResult? result;
+    try {
+      result = await showAssistantPickerPopover(
+        context,
+        anchorRect: anchorRect,
+        assistants: store.value.assistants,
+        currentAssistantId: store.value.currentAssistantId,
+      );
+    } finally {
+      if (mounted) setState(() => _open = false);
+    }
+    if (!mounted || result == null) return;
+    switch (result) {
+      case AssistantPicked(:final assistant):
+        if (assistant.id != store.value.currentAssistantId) {
+          app.newChat(assistantId: assistant.id);
+          widget.onChanged();
+        }
+      case ManageAssistantsRequested():
+        unawaited(Navigator.of(context).pushNamed('/assistants'));
+    }
   }
 }

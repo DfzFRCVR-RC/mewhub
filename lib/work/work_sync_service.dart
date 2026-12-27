@@ -243,6 +243,7 @@ class WorkSyncService {
         final customBodies = _bodiesToMap(model.bodies);
         final modelMap = <String, dynamic>{
           'id': model.modelId,
+          'local_id': model.id,
           'display_name': model.displayName,
           'context_length': model.contextLength,
           if (modelSplit.safeHeaders.isNotEmpty) 'headers': modelSplit.safeHeaders,

@@ -448,13 +448,21 @@ class _WorkPageState extends State<WorkPage> {
 
   Future<void> _pickModel(WorkAppState work, WorkSessionController? controller) async {
     _dismissFocus();
-    final currentRef = controller?.session.modelRef ?? work.activeNode?.defaultModelRef;
-    final picked = await pickModel(context, selected: currentRef?.isEmpty == true ? null : currentRef, allowNone: true);
+    final settings = context.read<SettingsStore>().value;
+    final currentRef = controller?.session.modelRef.isNotEmpty == true
+        ? controller!.session.modelRef
+        : (work.activeNode?.defaultModelRef ?? '');
+    final picked = await pickModel(
+      context,
+      selected: currentRef.isEmpty ? null : resolveLocalModelId(settings, currentRef),
+      allowNone: true,
+    );
     if (picked == null || !mounted) return;
+    final canonical = picked.isEmpty ? '' : canonicalWorkModelRef(settings, picked);
     if (controller != null) {
-      await controller.updateModelRef(picked);
+      await controller.updateModelRef(canonical);
     } else if (work.activeNode != null) {
-      await work.saveNode(work.activeNode!.copyWith(defaultModelRef: picked));
+      await work.saveNode(work.activeNode!.copyWith(defaultModelRef: canonical));
     }
   }
 
@@ -463,11 +471,8 @@ class _WorkPageState extends State<WorkPage> {
         ? controller!.session.modelRef
         : (node?.defaultModelRef ?? '');
     if (ref.isEmpty) return t('默认模型', 'Default');
-    final models = context.read<SettingsStore>().value.allModels();
-    for (final m in models) {
-      if (m.model.id == ref || m.model.modelId == ref) return m.model.displayName;
-    }
-    return ref;
+    final settings = context.read<SettingsStore>().value;
+    return formatWorkModelLabel(settings, ref);
   }
 
   Future<void> _handleHeaderMenu(

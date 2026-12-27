@@ -1746,3 +1746,117 @@ Uri _buildNodeUri(String rawAddress, int port, {required bool useTls}) {
   if (parsed.hasPort) return parsed;
   return parsed.replace(port: port);
 }
+
+final _uuidLikePattern = RegExp(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$');
+
+/// Returns true when [value] matches a standard hyphenated UUID string.
+bool isUuidLike(String value) => _uuidLikePattern.hasMatch(value.trim());
+
+/// Normalizes a local `ModelConfig.id` UUID or legacy `providerId/<localUuid>`
+/// reference into the canonical `${provider.id}/${model.modelId}` wire format.
+String canonicalWorkModelRef(AppSettings settings, String rawRef) {
+  final trimmed = rawRef.trim();
+  if (trimmed.isEmpty) return '';
+
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.id == trimmed) return '${provider.id}/${model.modelId}';
+    }
+  }
+
+  final slash = trimmed.indexOf('/');
+  if (slash > 0 && slash < trimmed.length - 1) {
+    final prefix = trimmed.substring(0, slash);
+    final suffix = trimmed.substring(slash + 1);
+    for (final provider in settings.providers) {
+      if (provider.id != prefix) continue;
+      for (final model in provider.models) {
+        if (model.id == suffix || model.modelId == suffix) {
+          return '${provider.id}/${model.modelId}';
+        }
+      }
+    }
+    if (isUuidLike(suffix)) {
+      for (final provider in settings.providers) {
+        for (final model in provider.models) {
+          if (model.id == suffix) return '${provider.id}/${model.modelId}';
+        }
+      }
+    }
+  }
+
+  return trimmed;
+}
+
+/// Resolves a canonical `providerId/modelId`, local UUID, or bare `modelId`
+/// to the local `ModelConfig.id` for pre-selection in the model picker.
+String? resolveLocalModelId(AppSettings settings, String ref) {
+  final trimmed = ref.trim();
+  if (trimmed.isEmpty) return null;
+
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.id == trimmed || '${provider.id}/${model.modelId}' == trimmed) {
+        return model.id;
+      }
+    }
+  }
+
+  final slash = trimmed.indexOf('/');
+  if (slash > 0 && slash < trimmed.length - 1) {
+    final prefix = trimmed.substring(0, slash);
+    final suffix = trimmed.substring(slash + 1);
+    for (final provider in settings.providers) {
+      if (provider.id != prefix) continue;
+      for (final model in provider.models) {
+        if (model.id == suffix || model.modelId == suffix) {
+          return model.id;
+        }
+      }
+    }
+  }
+
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.modelId == trimmed) return model.id;
+    }
+  }
+  return null;
+}
+
+/// Formats a human-readable model label for [ref], matching local settings or
+/// falling back to the non-UUID model segment after `'/'` for cross-device sessions.
+String formatWorkModelLabel(AppSettings settings, String ref) {
+  final trimmed = ref.trim();
+  if (trimmed.isEmpty) return '';
+
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.id == trimmed || '${provider.id}/${model.modelId}' == trimmed) {
+        return model.displayName;
+      }
+    }
+  }
+
+  final slash = trimmed.indexOf('/');
+  if (slash > 0 && slash < trimmed.length - 1) {
+    final prefix = trimmed.substring(0, slash);
+    final suffix = trimmed.substring(slash + 1);
+    for (final provider in settings.providers) {
+      if (provider.id != prefix) continue;
+      for (final model in provider.models) {
+        if (model.id == suffix || model.modelId == suffix) {
+          return model.displayName;
+        }
+      }
+    }
+    if (!isUuidLike(suffix)) return suffix;
+  }
+
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.modelId == trimmed) return model.displayName;
+    }
+  }
+  return trimmed;
+}

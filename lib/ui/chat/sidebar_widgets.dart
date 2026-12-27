@@ -1,20 +1,275 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/i18n.dart';
 import '../../core/release_update.dart';
+import '../../core/util.dart';
 import '../../data/chat_folder.dart';
 import '../../data/usage_statistics.dart';
 import '../../state/app_state.dart';
 import '../../work/work.dart';
 import '../theme.dart';
+import '../widgets/common.dart';
 import '../widgets/motion.dart';
 import '../work/work_node_detail_page.dart';
 import '../work/workspace_shell.dart';
 import 'compact_popover.dart';
+
+AppState? _maybeAppState(BuildContext context) {
+  try {
+    return Provider.of<AppState>(context, listen: false);
+  } on ProviderNotFoundException {
+    return null;
+  }
+}
+
+String _withVPrefix(String version) {
+  final trimmed = version.trim();
+  if (trimmed.isEmpty) return trimmed;
+  return trimmed.startsWith('v') || trimmed.startsWith('V') ? 'v${trimmed.substring(1)}' : 'v$trimmed';
+}
+
+/// Presents a rounded changelog sheet for a discovered [ReleaseUpdate].
+Future<void> showReleaseUpdateSheet(BuildContext context, ReleaseUpdate update, {String? currentVersion}) {
+  final mew = MewThemeColors.of(context);
+  return showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    showDragHandle: true,
+    backgroundColor: mew.elevatedSurface,
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MewRadius.sheet))),
+    builder: (sheetContext) => _ReleaseUpdateSheet(update: update, currentVersion: currentVersion),
+  );
+}
+
+class _ReleaseUpdateSheet extends StatelessWidget {
+  const _ReleaseUpdateSheet({required this.update, this.currentVersion});
+
+  final ReleaseUpdate update;
+  final String? currentVersion;
+
+  Future<void> _launchDownload(BuildContext context) async {
+    try {
+      final ok = await launchUrl(update.url, mode: LaunchMode.externalApplication);
+      if (!ok && context.mounted) {
+        toast(context, t('无法打开下载链接，请复制链接后在浏览器中访问', 'Could not open download link. Copy it instead.'), error: true);
+      }
+    } catch (_) {
+      if (context.mounted) {
+        toast(context, t('无法打开下载链接，请复制链接后在浏览器中访问', 'Could not open download link. Copy it instead.'), error: true);
+      }
+    }
+  }
+
+  MarkdownStyleSheet _markdownStyle(ThemeData theme) {
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.resolve(theme);
+    final dark = theme.brightness == Brightness.dark;
+    final body = theme.textTheme.bodyMedium?.copyWith(fontSize: 13.8, height: 1.58, color: scheme.onSurface);
+    return MarkdownStyleSheet.fromTheme(theme).copyWith(
+      p: body,
+      listBullet: body?.copyWith(color: scheme.primary),
+      h1: theme.textTheme.titleMedium?.copyWith(fontSize: 16.5, fontWeight: FontWeight.w800),
+      h2: theme.textTheme.titleSmall?.copyWith(fontSize: 15.0, fontWeight: FontWeight.w700),
+      h3: theme.textTheme.titleSmall?.copyWith(fontSize: 14.0, fontWeight: FontWeight.w700),
+      code: body?.copyWith(
+        fontFamily: 'monospace',
+        fontFamilyFallback: const ['Menlo', 'Courier'],
+        fontSize: 12.5,
+        backgroundColor: scheme.primary.withValues(alpha: dark ? 0.18 : 0.10),
+        color: mew.inlineCode,
+      ),
+      codeblockPadding: const EdgeInsets.all(10),
+      codeblockDecoration: BoxDecoration(
+        color: mew.codeSurface,
+        borderRadius: MewRadius.rXs,
+        border: Border.all(color: mew.cardBorder, width: 0.75),
+      ),
+      blockquoteDecoration: BoxDecoration(
+        color: scheme.primary.withValues(alpha: 0.06),
+        border: Border(left: BorderSide(color: scheme.primary.withValues(alpha: 0.55), width: 3)),
+        borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+      ),
+      blockquotePadding: const EdgeInsets.fromLTRB(12, 6, 10, 6),
+      a: body?.copyWith(
+        color: scheme.primary,
+        decoration: TextDecoration.underline,
+        decorationColor: scheme.primary.withValues(alpha: 0.45),
+      ),
+      blockSpacing: 8,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final installed = currentVersion?.trim() ?? '';
+    final display = update.displayVersion;
+    final hasDelta = installed.isNotEmpty;
+    final cleanTitle = update.title?.trim() ?? '';
+    final showSubtitle = cleanTitle.isNotEmpty && cleanTitle != update.version.trim() && cleanTitle != display;
+    final published = update.publishedAt?.toLocal();
+    final notes = update.notes.trim();
+
+    return ConstrainedBox(
+      key: const ValueKey('release-update-sheet'),
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.82),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [scheme.primary.withValues(alpha: 0.28), mew.accentGlow.withValues(alpha: 0.20)],
+                      ),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(15),
+                      child: Image.asset('assets/images/icon.png', width: 48, height: 48),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'MewHub $display',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800, letterSpacing: -0.3),
+                        ),
+                        const SizedBox(height: 5),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: [
+                            if (hasDelta)
+                              MewPillBadge(
+                                label: '${_withVPrefix(installed)} → $display',
+                                icon: Icons.auto_awesome_rounded,
+                                color: scheme.primary,
+                                compact: true,
+                              )
+                            else
+                              MewPillBadge(
+                                label: t('有新版本可用', 'New release available'),
+                                icon: Icons.auto_awesome_rounded,
+                                color: scheme.primary,
+                                compact: true,
+                              ),
+                            if (published != null)
+                              MewPillBadge(
+                                label: formatDate(published),
+                                icon: Icons.calendar_today_rounded,
+                                color: scheme.onSurfaceVariant,
+                                compact: true,
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (showSubtitle) ...[
+                const SizedBox(height: 12),
+                Text(
+                  cleanTitle,
+                  style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Flexible(
+                child: Container(
+                  width: double.infinity,
+                  decoration: BoxDecoration(
+                    color: mew.cardSurface,
+                    borderRadius: MewRadius.rMd,
+                    border: Border.all(color: mew.cardBorder, width: 0.85),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(16),
+                    child: notes.isEmpty
+                        ? Text(
+                            t('该版本未提供更新说明。', 'No release notes were provided for this version.'),
+                            style: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                          )
+                        : MarkdownBody(
+                            data: notes,
+                            selectable: true,
+                            softLineBreak: true,
+                            styleSheet: _markdownStyle(theme),
+                            onTapLink: (_, href, _) {
+                              final uri = href == null ? null : Uri.tryParse(href);
+                              if (uri != null &&
+                                  (uri.scheme == 'http' || uri.scheme == 'https' || uri.scheme == 'mailto')) {
+                                unawaited(_tryLaunchExternal(uri));
+                              }
+                            },
+                          ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('release-update-copy-link'),
+                      onPressed: () => unawaited(copyText(context, update.url.toString())),
+                      icon: const Icon(Icons.link_rounded, size: 18),
+                      label: Text(t('复制链接', 'Copy link'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.icon(
+                      key: const ValueKey('release-update-download'),
+                      onPressed: () => unawaited(_launchDownload(context)),
+                      icon: const Icon(Icons.download_rounded, size: 18),
+                      label: Text(t('前往下载', 'Download'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  static Future<void> _tryLaunchExternal(Uri uri) async {
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // Keep the sheet usable if no external handler is available.
+    }
+  }
+}
 
 /// A compact update card in the gap between the profile and today's usage.
 /// Also surfaces a gentle remote WorkPack update reminder when any paired
@@ -30,19 +285,54 @@ class SidebarReleaseNotice extends StatefulWidget {
 }
 
 class _SidebarReleaseNoticeState extends State<SidebarReleaseNotice> {
-  late Future<ReleaseUpdate?> _future;
+  ReleaseUpdateController? _controller;
+  bool _controllerReady = false;
 
   @override
   void initState() {
     super.initState();
-    _future = widget.releaseUpdate ?? checkForReleaseUpdate();
+    _syncController();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncController();
   }
 
   @override
   void didUpdateWidget(SidebarReleaseNotice oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.releaseUpdate != oldWidget.releaseUpdate) {
-      _future = widget.releaseUpdate ?? checkForReleaseUpdate();
+      if (widget.releaseUpdate != null) {
+        _controller = null;
+        _controllerReady = true;
+      } else {
+        _controllerReady = false;
+        _syncController();
+      }
+    }
+  }
+
+  void _syncController() {
+    if (widget.releaseUpdate != null) {
+      _controller = null;
+      _controllerReady = true;
+      return;
+    }
+    final app = _maybeAppState(context);
+    final next = app?.releaseUpdates ?? ReleaseUpdateController.shared;
+    if (!_controllerReady || !identical(_controller, next)) {
+      _controller = next;
+      _controllerReady = true;
+      final target = next;
+      unawaited(
+        Future.microtask(() {
+          if (mounted && identical(_controller, target)) {
+            unawaited(target.checkIfNeeded());
+          }
+        }),
+      );
     }
   }
 
@@ -51,148 +341,332 @@ class _SidebarReleaseNoticeState extends State<SidebarReleaseNotice> {
     final work = maybeWatchWorkState(context);
     final packNodes = work?.nodesWithPackUpdate ?? const <WorkNode>[];
 
-    return FutureBuilder<ReleaseUpdate?>(
-      future: _future,
-      builder: (context, snapshot) {
-        final update = snapshot.data;
-        if (update == null && packNodes.isEmpty) return const SizedBox.shrink();
-        final scheme = Theme.of(context).colorScheme;
+    if (widget.releaseUpdate != null) {
+      return FutureBuilder<ReleaseUpdate?>(
+        future: widget.releaseUpdate,
+        builder: (context, snapshot) =>
+            _buildAnimated(context, update: snapshot.data, packNodes: packNodes, work: work),
+      );
+    }
 
-        Widget? appCard;
-        if (update != null) {
-          final version = update.version.startsWith('v') ? update.version : 'v${update.version}';
-          appCard = Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-            child: Material(
-              color: scheme.secondaryContainer,
-              shape: RoundedRectangleBorder(
-                borderRadius: MewRadius.rMd,
-                side: BorderSide(color: scheme.primary.withValues(alpha: 0.22), width: 0.8),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                key: const ValueKey('release-update-notice'),
-                borderRadius: MewRadius.rMd,
-                onTap: () async {
-                  try {
-                    await launchUrl(update.url, mode: LaunchMode.externalApplication);
-                  } catch (_) {
-                    // Keep the drawer usable if no browser is available.
-                  }
-                },
-                child: SizedBox(
-                  height: 52,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: Row(
-                      children: [
-                        Icon(Icons.new_releases_rounded, size: 20, color: scheme.primary),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            t('有新版本 $version', 'New version $version'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleSmall
-                                ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSecondaryContainer),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          t('查看', 'View'),
-                          style: Theme.of(context).textTheme.labelMedium
-                              ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(width: 2),
-                        Icon(Icons.chevron_right_rounded, size: 17, color: scheme.primary),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+    final controller = _controller ?? _maybeAppState(context)?.releaseUpdates ?? ReleaseUpdateController.shared;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) => _buildAnimated(
+        context,
+        update: controller.availableUpdate,
+        installedVersion: controller.installedVersion,
+        packNodes: packNodes,
+        work: work,
+      ),
+    );
+  }
+
+  Widget _buildAnimated(
+    BuildContext context, {
+    required ReleaseUpdate? update,
+    String? installedVersion,
+    required List<WorkNode> packNodes,
+    required WorkAppState? work,
+  }) {
+    final Widget content;
+    if (update == null && packNodes.isEmpty) {
+      content = const SizedBox.shrink(key: ValueKey('release-notice-empty'));
+    } else {
+      final appCard = update == null ? null : _buildAppCard(context, update, installedVersion);
+      final packCard = packNodes.isEmpty ? null : _buildPackCard(context, packNodes, work);
+      if (appCard != null && packCard != null) {
+        content = Column(
+          key: const ValueKey('release-notice-both'),
+          mainAxisSize: MainAxisSize.min,
+          children: [appCard, packCard],
+        );
+      } else if (appCard != null) {
+        content = KeyedSubtree(key: const ValueKey('release-notice-app'), child: appCard);
+      } else {
+        content = KeyedSubtree(key: const ValueKey('release-notice-pack'), child: packCard!);
+      }
+    }
+
+    if (MewMotion.reduceMotion(context)) return content;
+    return AnimatedSize(
+      duration: MewMotion.standard,
+      curve: MewMotion.decelerate,
+      alignment: Alignment.topCenter,
+      child: AnimatedSwitcher(
+        duration: MewMotion.standard,
+        switchInCurve: MewMotion.decelerate,
+        switchOutCurve: MewMotion.exit,
+        child: content,
+      ),
+    );
+  }
+
+  Widget _buildAppCard(BuildContext context, ReleaseUpdate update, String? installedVersion) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final summary = update.summaryLine.trim();
+
+    return _SidebarNoticeCard(
+      cardKey: const ValueKey('release-update-notice'),
+      gradientColors: [
+        Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.22 : 0.13), mew.cardSurface),
+        Color.alphaBlend(mew.accentGlow.withValues(alpha: dark ? 0.14 : 0.18), mew.elevatedSurface),
+      ],
+      borderColor: scheme.primary.withValues(alpha: dark ? 0.36 : 0.26),
+      medallionColors: [scheme.primary, Color.lerp(scheme.primary, mew.accentGlow, 0.55)!],
+      medallionIcon: Icons.auto_awesome_rounded,
+      medallionIconColor: scheme.onPrimary,
+      dotColor: mew.success,
+      accentColor: scheme.primary,
+      title: t('发现新版本', 'Update available'),
+      badgeLabel: update.displayVersion,
+      subtitle: summary.isNotEmpty ? summary : t('点击查看更新内容并下载', 'View changelog & download'),
+      onTap: () {
+        unawaited(HapticFeedback.lightImpact());
+        FocusManager.instance.primaryFocus?.unfocus();
+        unawaited(showReleaseUpdateSheet(context, update, currentVersion: installedVersion));
+      },
+    );
+  }
+
+  Widget _buildPackCard(BuildContext context, List<WorkNode> packNodes, WorkAppState? work) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final targetNode = packNodes.first;
+    final nextVer = (targetNode.availablePackVersion ?? work?.packStatusFor(targetNode.id)?.availableVersion ?? '')
+        .trim();
+
+    return _SidebarNoticeCard(
+      cardKey: const ValueKey('work-pack-update-notice'),
+      gradientColors: [
+        Color.alphaBlend(scheme.tertiary.withValues(alpha: dark ? 0.22 : 0.12), mew.cardSurface),
+        Color.alphaBlend(scheme.tertiaryContainer.withValues(alpha: dark ? 0.28 : 0.42), mew.elevatedSurface),
+      ],
+      borderColor: scheme.tertiary.withValues(alpha: dark ? 0.36 : 0.28),
+      medallionColors: [scheme.tertiary, Color.lerp(scheme.tertiary, scheme.primary, 0.35)!],
+      medallionIcon: Icons.system_update_alt_rounded,
+      medallionIconColor: scheme.onTertiary,
+      dotColor: scheme.tertiary,
+      accentColor: scheme.tertiary,
+      title: t('拓展包更新', 'WorkPack update'),
+      badgeLabel: nextVer.isEmpty ? null : nextVer,
+      subtitle: packNodes.length == 1
+          ? targetNode.name
+          : t('${targetNode.name} 等 ${packNodes.length} 台节点', '${targetNode.name} +${packNodes.length - 1} more'),
+      onTap: () {
+        unawaited(HapticFeedback.lightImpact());
+        FocusManager.instance.primaryFocus?.unfocus();
+        unawaited(
+          Navigator.of(context)
+              .push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: targetNode.id))),
+        );
+      },
+    );
+  }
+}
+
+class _SidebarNoticeCard extends StatefulWidget {
+  const _SidebarNoticeCard({
+    required this.cardKey,
+    required this.gradientColors,
+    required this.borderColor,
+    required this.medallionColors,
+    required this.medallionIcon,
+    required this.medallionIconColor,
+    required this.dotColor,
+    required this.accentColor,
+    required this.title,
+    this.badgeLabel,
+    required this.subtitle,
+    required this.onTap,
+  });
+
+  final Key cardKey;
+  final List<Color> gradientColors;
+  final Color borderColor;
+  final List<Color> medallionColors;
+  final IconData medallionIcon;
+  final Color medallionIconColor;
+  final Color dotColor;
+  final Color accentColor;
+  final String title;
+  final String? badgeLabel;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarNoticeCard> createState() => _SidebarNoticeCardState();
+}
+
+class _SidebarNoticeCardState extends State<_SidebarNoticeCard> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final badgeFg = dark ? Color.lerp(widget.accentColor, Colors.white, 0.28)! : widget.accentColor;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+      child: AnimatedScale(
+        scale: _pressed ? 0.985 : 1.0,
+        duration: MewMotion.duration(context, MewMotion.instant),
+        curve: MewMotion.decelerate,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: MewRadius.rMd,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: widget.gradientColors,
             ),
-          );
-        }
-
-        if (packNodes.isEmpty) return appCard!;
-
-        final targetNode = packNodes.first;
-        final nextVer = targetNode.availablePackVersion ?? work?.packStatusFor(targetNode.id)?.availableVersion ?? '';
-        final packCard = Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+            border: Border.all(color: widget.borderColor, width: 0.9),
+            boxShadow: MewShadows.soft(context),
+          ),
           child: Material(
-            color: scheme.tertiaryContainer.withValues(alpha: 0.65),
-            shape: RoundedRectangleBorder(
-              borderRadius: MewRadius.rMd,
-              side: BorderSide(color: scheme.tertiary.withValues(alpha: 0.28), width: 0.8),
-            ),
+            color: Colors.transparent,
+            borderRadius: MewRadius.rMd,
             clipBehavior: Clip.antiAlias,
             child: InkWell(
-              key: const ValueKey('work-pack-update-notice'),
+              key: widget.cardKey,
               borderRadius: MewRadius.rMd,
-              onTap: () {
-                FocusManager.instance.primaryFocus?.unfocus();
-                unawaited(
-                  Navigator.of(context)
-                      .push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: targetNode.id))),
-                );
+              onTap: widget.onTap,
+              onHighlightChanged: (v) {
+                if (_pressed != v) setState(() => _pressed = v);
               },
-              child: SizedBox(
-                height: 52,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 62),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  padding: const EdgeInsets.fromLTRB(12, 10, 11, 10),
                   child: Row(
                     children: [
-                      Icon(Icons.system_update_alt_rounded, size: 19, color: scheme.tertiary),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      SizedBox(
+                        width: 36,
+                        height: 36,
+                        child: Stack(
+                          clipBehavior: Clip.none,
                           children: [
-                            Text(
-                              nextVer.isNotEmpty
-                                  ? t('节点拓展包可更新 $nextVer', 'WorkPack update $nextVer')
-                                  : t('节点拓展包有新版本', 'WorkPack update available'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.labelLarge
-                                  ?.copyWith(fontWeight: FontWeight.w700, color: scheme.onTertiaryContainer),
+                            Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: widget.medallionColors,
+                                ),
+                              ),
+                              child: Icon(widget.medallionIcon, size: 18, color: widget.medallionIconColor),
                             ),
-                            Text(
-                              packNodes.length == 1
-                                  ? targetNode.name
-                                  : t(
-                                      '${targetNode.name} 等 ${packNodes.length} 台节点',
-                                      '${targetNode.name} +${packNodes.length - 1} more',
-                                    ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.labelSmall
-                                  ?.copyWith(color: scheme.onTertiaryContainer.withValues(alpha: 0.8)),
+                            Positioned(
+                              right: -1,
+                              top: -1,
+                              child: Container(
+                                width: 9,
+                                height: 9,
+                                decoration: BoxDecoration(
+                                  color: widget.dotColor,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(color: mew.cardSurface, width: 1.5),
+                                ),
+                              ),
                             ),
                           ],
                         ),
                       ),
-                      const SizedBox(width: 6),
-                      Text(
-                        t('热更', 'Update'),
-                        style: Theme.of(context).textTheme.labelMedium
-                            ?.copyWith(color: scheme.tertiary, fontWeight: FontWeight.w700),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    widget.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelLarge?.copyWith(
+                                      fontSize: 13.2,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.1,
+                                      color: scheme.onSurface,
+                                      height: 1.2,
+                                    ),
+                                  ),
+                                ),
+                                if (widget.badgeLabel != null) ...[
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 1.5),
+                                    decoration: BoxDecoration(
+                                      color: widget.accentColor.withValues(alpha: dark ? 0.24 : 0.14),
+                                      borderRadius: MewRadius.rPill,
+                                      border: Border.all(
+                                        color: widget.accentColor.withValues(alpha: dark ? 0.36 : 0.22),
+                                        width: 0.7,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      widget.badgeLabel!,
+                                      maxLines: 1,
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        fontSize: 10.2,
+                                        fontWeight: FontWeight.w700,
+                                        color: badgeFg,
+                                        height: 1.15,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                            const SizedBox(height: 2.5),
+                            Text(
+                              widget.subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontSize: 11.2,
+                                color: scheme.onSurfaceVariant,
+                                height: 1.2,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                      const SizedBox(width: 2),
-                      Icon(Icons.chevron_right_rounded, size: 17, color: scheme.tertiary),
+                      const SizedBox(width: 8),
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          color: widget.accentColor.withValues(alpha: dark ? 0.20 : 0.12),
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: widget.accentColor.withValues(alpha: dark ? 0.30 : 0.18),
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Icon(Icons.chevron_right_rounded, size: 16.5, color: badgeFg),
+                      ),
                     ],
                   ),
                 ),
               ),
             ),
           ),
-        );
-
-        if (appCard == null) return packCard;
-        return Column(mainAxisSize: MainAxisSize.min, children: [appCard, packCard]);
-      },
+        ),
+      ),
     );
   }
 }

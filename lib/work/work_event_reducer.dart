@@ -81,6 +81,8 @@ abstract final class WorkEventReducer {
     final messageIndexByKey = <String, int>{};
     final toolLocByCallId = <String, _ToolLocation>{};
     final seenClientMsgIds = <String>{};
+    final retryingNoticeIndexByTurn = <String, int>{};
+    final suppressedEntryIndices = <int>{};
 
     var sessionState = WorkSessionState.idle;
     var totalInputTokens = 0;
@@ -89,6 +91,23 @@ abstract final class WorkEventReducer {
     var estimatedUsd = 0.0;
     var lastSeq = 0;
     final terminalBuf = StringBuffer();
+
+    void clearRetrying(String? turnId) {
+      final key = turnId?.trim() ?? '';
+      if (key.isNotEmpty) {
+        final idx = retryingNoticeIndexByTurn.remove(key);
+        if (idx != null) suppressedEntryIndices.add(idx);
+        return;
+      }
+      final emptyIdx = retryingNoticeIndexByTurn.remove('');
+      if (emptyIdx != null) {
+        suppressedEntryIndices.add(emptyIdx);
+      } else if (retryingNoticeIndexByTurn.isNotEmpty) {
+        final lastKey = retryingNoticeIndexByTurn.keys.last;
+        final idx = retryingNoticeIndexByTurn.remove(lastKey);
+        if (idx != null) suppressedEntryIndices.add(idx);
+      }
+    }
 
     void applyToolCallUpdate(String callId, WorkToolCall Function(WorkToolCall existing) transform) {
       final loc = toolLocByCallId[callId];
@@ -127,33 +146,39 @@ abstract final class WorkEventReducer {
       }
     }
 
-    for (var i = startIndex; i < ordered.length; i++) {
-      final ev = ordered[i];
+    void processEvent(WorkEvent ev, {bool allowRecentEvents = true}) {
       if (ev.seq > lastSeq) lastSeq = ev.seq;
       final p = ev.payload;
 
       switch (ev.type) {
         case 'session.snapshot_reset':
-          if (p['state'] != null || p['status'] != null) {
-            sessionState = WorkSessionState.fromWire(p['state'] ?? p['status'], sessionState);
+          final snapSession = asMap(p['session']);
+          final snapState = p['state'] ?? p['status'] ?? snapSession['state'] ?? snapSession['status'];
+          if (snapState != null) {
+            sessionState = WorkSessionState.fromWire(snapState, sessionState);
           }
-          if (p['plan_steps'] != null || p['steps'] != null) {
-            planSteps = mapList(p['plan_steps'] ?? p['steps'], WorkPlanStep.fromJson);
+          final snapSteps = p['plan_steps'] ?? p['steps'] ?? snapSession['plan_steps'] ?? snapSession['steps'];
+          if (snapSteps != null) {
+            planSteps = mapList(snapSteps, WorkPlanStep.fromJson);
           }
           for (final rawApproval in asList(p['pending_approvals'])) {
             if (rawApproval is! Map) continue;
             final req = WorkApprovalRequest.fromJson(asMap(rawApproval), sessionId: ev.sessionId, seq: ev.seq);
             approvalsById[req.approvalId] = req;
-            approvalEntryIndex[req.approvalId] = entries.length;
-            entries.add(
-              ApprovalEntry(
-                id: 'approval:${req.approvalId}',
-                turnId: req.turnId,
-                seq: ev.seq,
-                tsMs: ev.tsMs,
-                request: req,
-              ),
+            final existingIdx = approvalEntryIndex[req.approvalId];
+            final entry = ApprovalEntry(
+              id: 'approval:${req.approvalId}',
+              turnId: req.turnId,
+              seq: ev.seq,
+              tsMs: ev.tsMs,
+              request: req,
             );
+            if (existingIdx != null) {
+              entries[existingIdx] = entry;
+            } else {
+              approvalEntryIndex[req.approvalId] = entries.length;
+              entries.add(entry);
+            }
           }
           final snapFiles = mapList(p['diffs'] ?? p['files'], WorkDiffFile.fromJson);
           for (final f in snapFiles) {
@@ -164,10 +189,55 @@ abstract final class WorkEventReducer {
             final port = WorkPreviewPort.fromJson(asMap(rawPort), openedAtMs: ev.tsMs);
             previewPortsById[port.previewId] = port;
           }
-          totalInputTokens = asInt(p['total_input_tokens'] ?? p['input_tokens'], totalInputTokens);
-          totalOutputTokens = asInt(p['total_output_tokens'] ?? p['output_tokens'], totalOutputTokens);
-          totalCachedTokens = asInt(p['total_cached_tokens'] ?? p['cached_tokens'], totalCachedTokens);
-          estimatedUsd = asDouble(p['estimated_usd'], estimatedUsd);
+          final snapInput = asInt(
+            p['total_input_tokens'] ??
+                p['input_tokens'] ??
+                snapSession['total_input_tokens'] ??
+                snapSession['input_tokens'],
+            totalInputTokens,
+          );
+          final snapOutput = asInt(
+            p['total_output_tokens'] ??
+                p['output_tokens'] ??
+                snapSession['total_output_tokens'] ??
+                snapSession['output_tokens'],
+            totalOutputTokens,
+          );
+          final snapCached = asInt(
+            p['total_cached_tokens'] ??
+                p['cached_tokens'] ??
+                snapSession['total_cached_tokens'] ??
+                snapSession['cached_tokens'],
+            totalCachedTokens,
+          );
+          final snapUsd = asDouble(p['estimated_usd'] ?? snapSession['estimated_usd'], estimatedUsd);
+
+          if (allowRecentEvents) {
+            final recentEvents = <WorkEvent>[];
+            for (final rawEv in asList(p['recent_events'])) {
+              if (rawEv is! Map) continue;
+              final evMap = asMap(rawEv);
+              if (asStr(evMap['type']).isEmpty) continue;
+              recentEvents.add(
+                WorkEvent.fromJson({
+                  ...evMap,
+                  if (asStr(evMap['session_id'] ?? evMap['sessionId']).isEmpty) 'session_id': ev.sessionId,
+                  if (asStr(evMap['node_id'] ?? evMap['nodeId']).isEmpty && ev.nodeId.isNotEmpty) 'node_id': ev.nodeId,
+                }),
+              );
+            }
+            recentEvents.sort((a, b) => a.seq.compareTo(b.seq));
+            for (final recEv in recentEvents) {
+              if (recEv.type == 'session.snapshot_reset') continue;
+              processEvent(recEv, allowRecentEvents: false);
+            }
+          }
+
+          // Preserve cumulative snapshot counters without double-counting recent_events usage.
+          if (snapInput > totalInputTokens) totalInputTokens = snapInput;
+          if (snapOutput > totalOutputTokens) totalOutputTokens = snapOutput;
+          if (snapCached > totalCachedTokens) totalCachedTokens = snapCached;
+          if (snapUsd > estimatedUsd) estimatedUsd = snapUsd;
 
         case 'session.state_changed':
         case 'session.state':
@@ -176,22 +246,34 @@ abstract final class WorkEventReducer {
         case 'turn.started':
           sessionState = WorkSessionState.running;
           final clientMsgId = asStrOrNull(p['client_msg_id'] ?? p['clientMsgId']);
+          final hadClientMsgId =
+              clientMsgId != null && clientMsgId.isNotEmpty && seenClientMsgIds.contains(clientMsgId);
           if (clientMsgId != null && clientMsgId.isNotEmpty) {
             seenClientMsgIds.add(clientMsgId);
           }
           final text = asStr(p['prompt'] ?? p['text']);
-          if (text.isNotEmpty) {
-            entries.add(
-              UserPromptEntry(
-                id: 'prompt:${ev.turnId ?? ev.eventId}',
-                turnId: ev.turnId,
-                seq: ev.seq,
-                tsMs: ev.tsMs,
-                text: text,
-                attachments: asList(p['attachments']).map((e) => e.toString()).toList(),
-                clientMsgId: clientMsgId,
-              ),
-            );
+          if (text.trim().isNotEmpty && !hadClientMsgId) {
+            final turnId = ev.turnId?.trim() ?? '';
+            final isDupTurnPrompt =
+                turnId.isNotEmpty &&
+                entries.indexed.any((pair) {
+                  if (suppressedEntryIndices.contains(pair.$1)) return false;
+                  final e = pair.$2;
+                  return e is UserPromptEntry && e.turnId == turnId && e.text == text;
+                });
+            if (!isDupTurnPrompt) {
+              entries.add(
+                UserPromptEntry(
+                  id: 'prompt:${ev.turnId ?? ev.eventId}',
+                  turnId: ev.turnId,
+                  seq: ev.seq,
+                  tsMs: ev.tsMs,
+                  text: text,
+                  attachments: asList(p['attachments']).map((e) => e.toString()).toList(),
+                  clientMsgId: clientMsgId,
+                ),
+              );
+            }
           }
 
         case 'turn.steered':
@@ -214,15 +296,39 @@ abstract final class WorkEventReducer {
           }
 
         case 'turn.completed':
-          if (approvalsById.values.every((a) => a.resolved)) {
+          final turnMap = asMap(p['turn']);
+          final status = asStr(turnMap['status'] ?? p['status']).trim().toLowerCase();
+          var errMsg = _extractErrorMessage(turnMap['error']);
+          if (errMsg.isEmpty) errMsg = _extractErrorMessage(p['error']);
+          if (errMsg.isEmpty) errMsg = _extractErrorMessage(turnMap['message']);
+          if (errMsg.isEmpty) errMsg = _extractErrorMessage(p['message']);
+          final isFailed = status == 'failed' || status == 'error' || errMsg.isNotEmpty;
+          clearRetrying(ev.turnId);
+          if (isFailed) {
+            sessionState = WorkSessionState.error;
+            if (errMsg.isNotEmpty) {
+              entries.add(
+                SystemNoticeEntry(
+                  id: 'notice:${ev.eventId}',
+                  turnId: ev.turnId,
+                  seq: ev.seq,
+                  tsMs: ev.tsMs,
+                  severity: 'error',
+                  message: errMsg,
+                  code: asStrOrNull(p['code'] ?? turnMap['code']),
+                ),
+              );
+            }
+          } else if (approvalsById.values.every((a) => a.resolved)) {
             sessionState = WorkSessionState.idle;
           }
 
         case 'turn.interrupted':
+          clearRetrying(ev.turnId);
           if (sessionState == WorkSessionState.running || sessionState == WorkSessionState.waitingApproval) {
             sessionState = WorkSessionState.idle;
           }
-          final reason = asStr(p['reason'] ?? p['message']);
+          final reason = _extractErrorMessage(p['reason'] ?? p['message']);
           if (reason.isNotEmpty) {
             entries.add(
               SystemNoticeEntry(
@@ -238,8 +344,14 @@ abstract final class WorkEventReducer {
           }
 
         case 'turn.failed':
+          clearRetrying(ev.turnId);
           sessionState = WorkSessionState.error;
-          final msg = asStr(p['error'] ?? p['message'], 'Turn failed');
+          final turnMap = asMap(p['turn']);
+          var msg = _extractErrorMessage(p['error']);
+          if (msg.isEmpty) msg = _extractErrorMessage(p['message']);
+          if (msg.isEmpty) msg = _extractErrorMessage(turnMap['error']);
+          if (msg.isEmpty) msg = _extractErrorMessage(turnMap['message']);
+          if (msg.isEmpty) msg = 'Turn failed';
           entries.add(
             SystemNoticeEntry(
               id: 'notice:${ev.eventId}',
@@ -248,7 +360,7 @@ abstract final class WorkEventReducer {
               tsMs: ev.tsMs,
               severity: 'error',
               message: msg,
-              code: asStrOrNull(p['code']),
+              code: asStrOrNull(p['code'] ?? turnMap['code']),
             ),
           );
 
@@ -323,6 +435,7 @@ abstract final class WorkEventReducer {
         case 'message.delta':
           final key = ev.itemId ?? '${ev.turnId ?? ''}:message';
           final delta = asStr(p['delta'] ?? p['text']);
+          if (delta.isNotEmpty) clearRetrying(ev.turnId);
           final modelId = asStrOrNull(p['model_id'] ?? p['modelId']);
           final existingIdx = messageIndexByKey[key];
           if (existingIdx != null && entries[existingIdx] is AssistantMessageEntry) {
@@ -357,6 +470,7 @@ abstract final class WorkEventReducer {
           final finalText = asStr(p['text']);
           final modelId = asStrOrNull(p['model_id'] ?? p['modelId']);
           final existingIdx = messageIndexByKey[key];
+          if (finalText.isNotEmpty || existingIdx != null) clearRetrying(ev.turnId);
           if (existingIdx != null && entries[existingIdx] is AssistantMessageEntry) {
             final prev = entries[existingIdx] as AssistantMessageEntry;
             entries[existingIdx] = AssistantMessageEntry(
@@ -459,6 +573,8 @@ abstract final class WorkEventReducer {
 
         case 'tool.completed':
         case 'tool.done':
+          final itemType = asStr(asMap(p['item'])['type']).trim().toLowerCase();
+          if (itemType == 'usermessage' || itemType == 'user_message') break;
           final callId = asStr(p['call_id'] ?? p['callId'] ?? ev.itemId);
           final exitCode = asIntOrNull(p['exit_code'] ?? p['exitCode']);
           final isError = asBool(p['is_error'] ?? p['isError']) || (exitCode != null && exitCode != 0);
@@ -637,26 +753,65 @@ abstract final class WorkEventReducer {
           estimatedUsd += asDouble(p['estimated_usd'] ?? p['estimatedUsd'] ?? p['estimated_cost_usd']);
 
         case 'system.notice':
+          var msg = _extractErrorMessage(p['message']);
+          if (msg.isEmpty) msg = _extractErrorMessage(p['error']);
+          if (msg.trim().isEmpty) break;
+          final code = asStrOrNull(p['code']);
+          final isRetrying = code == 'codex_retrying' || asBool(p['will_retry']);
+          final severity = asStr(p['severity'], isRetrying ? 'warning' : 'info');
+          if (isRetrying) {
+            final turnKey = ev.turnId?.trim() ?? '';
+            final existingIdx = retryingNoticeIndexByTurn[turnKey];
+            final notice = SystemNoticeEntry(
+              id: 'notice:retry:$turnKey',
+              turnId: ev.turnId,
+              seq: ev.seq,
+              tsMs: ev.tsMs,
+              severity: severity,
+              message: msg,
+              code: code ?? 'codex_retrying',
+            );
+            if (existingIdx != null && !suppressedEntryIndices.contains(existingIdx)) {
+              entries[existingIdx] = notice;
+              retryingNoticeIndexByTurn.remove(turnKey);
+              retryingNoticeIndexByTurn[turnKey] = existingIdx;
+            } else {
+              retryingNoticeIndexByTurn[turnKey] = entries.length;
+              entries.add(notice);
+            }
+            break;
+          }
           entries.add(
             SystemNoticeEntry(
               id: 'notice:${ev.eventId}',
               turnId: ev.turnId,
               seq: ev.seq,
               tsMs: ev.tsMs,
-              severity: asStr(p['severity'], 'info'),
-              message: asStr(p['message']),
-              code: asStrOrNull(p['code']),
+              severity: severity,
+              message: msg,
+              code: code,
             ),
           );
       }
     }
+
+    for (var i = startIndex; i < ordered.length; i++) {
+      processEvent(ordered[i]);
+    }
+
+    final finalEntries = suppressedEntryIndices.isEmpty
+        ? entries
+        : [
+            for (var i = 0; i < entries.length; i++)
+              if (!suppressedEntryIndices.contains(i)) entries[i],
+          ];
 
     // Overlay unconfirmed offline-queued prompts at the tail of the timeline.
     for (final item in pendingOutbox) {
       if ((item.kind == 'turn.start' || item.kind == 'turn.steer') && !seenClientMsgIds.contains(item.clientMsgId)) {
         final text = asStr(item.payload['prompt'] ?? item.payload['instruction'] ?? item.payload['text']);
         if (text.isNotEmpty) {
-          entries.add(
+          finalEntries.add(
             UserPromptEntry(
               id: 'outbox:${item.clientMsgId}',
               seq: lastSeq,
@@ -674,7 +829,7 @@ abstract final class WorkEventReducer {
     final pendingApprovals = allApprovals.where((a) => a.isPending).toList();
 
     return WorkReducedState(
-      entries: entries,
+      entries: finalEntries,
       planSteps: planSteps,
       pendingApprovals: pendingApprovals,
       allApprovals: allApprovals,
@@ -690,6 +845,23 @@ abstract final class WorkEventReducer {
       lastSeq: lastSeq,
       terminalOutput: terminalBuf.toString(),
     );
+  }
+
+  static String _extractErrorMessage(Object? raw) {
+    if (raw == null) return '';
+    if (raw is String) return raw.trim();
+    if (raw is Map) {
+      final m = asMap(raw);
+      final msg = _extractErrorMessage(m['message'] ?? m['error'] ?? m['reason'] ?? m['detail']);
+      final extra = asStr(m['additionalDetails'] ?? m['additional_details'] ?? m['details']).trim();
+      if (msg.isNotEmpty && extra.isNotEmpty && !msg.contains(extra)) {
+        return '$msg ($extra)';
+      }
+      if (msg.isNotEmpty) return msg;
+      if (extra.isNotEmpty) return extra;
+      return '';
+    }
+    return asStr(raw).trim();
   }
 
   static bool _isReadOnlyKind(String kind) {

@@ -517,3 +517,62 @@ func TestCompactFallbackAndMCPPolicyProxy(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestHandleResponsesMatchesLocalIDAndRewritesUpstreamModel(t *testing.T) {
+	const localUUID = "137baddb-6691-4d9e-9ac1-98d407821d64"
+	var capturedBody map[string]any
+	var capturedModelHeader string
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedModelHeader = r.Header.Get("X-Model-Matched")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &capturedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"resp_local_1","status":"completed","output":[],"usage":{"input_tokens":12,"output_tokens":6}}`)
+	}))
+	defer upstream.Close()
+
+	store := seedVault(t, []vault.ProviderEntry{{
+		ID:              "oai",
+		Kind:            "openai",
+		Name:            "OpenAI",
+		BaseURL:         upstream.URL + "/v1",
+		UseResponsesAPI: true,
+		Keys:            []string{"sk-local-id-test-123456"},
+		Models: []vault.ModelEntry{{
+			ID:      "gpt-5.3-codex",
+			LocalID: localUUID,
+			Headers: map[string]string{"X-Model-Matched": "yes"},
+		}},
+	}}, nil)
+	tokens := vault.NewTokenManager()
+	tok, err := tokens.Mint(vault.TokenScope{
+		SessionID:        "s-local",
+		AllowedProviders: []string{"oai"},
+		Budget:           vault.BudgetPolicy{MaxTurnUSD: 1.0},
+	})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+
+	var gotUsage UsageEvent
+	proxy := NewProxy(store, tokens, "", func(u UsageEvent) { gotUsage = u })
+	reqBody := fmt.Sprintf(`{"model":%q,"stream":false,"input":"hi"}`, localUUID)
+	req := httptest.NewRequest(http.MethodPost, "/p/oai/v1/responses", strings.NewReader(reqBody))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	proxy.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if capturedBody["model"] != "gpt-5.3-codex" {
+		t.Fatalf("expected upstream model rewritten to gpt-5.3-codex, got %v", capturedBody["model"])
+	}
+	if capturedModelHeader != "yes" {
+		t.Fatalf("expected matched model header X-Model-Matched=yes, got %q", capturedModelHeader)
+	}
+	if gotUsage.ModelID != "gpt-5.3-codex" {
+		t.Fatalf("expected usage ModelID gpt-5.3-codex, got %q", gotUsage.ModelID)
+	}
+}

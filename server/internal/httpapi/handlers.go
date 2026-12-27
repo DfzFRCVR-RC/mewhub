@@ -169,6 +169,29 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request, _ *aut
 	})
 }
 
+func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	var req struct {
+		Title          *string `json:"title"`
+		ModelRef       *string `json:"model_ref"`
+		ApprovalPolicy *string `json:"approval_policy"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	updated, err := s.updateSession(sid, req.Title, req.ModelRef, req.ApprovalPolicy)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	sid := r.PathValue("sid")
 	_ = s.hardKillSession(r.Context(), sid)
@@ -176,6 +199,9 @@ func (s *Server) handleArchiveSession(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
+		"session_id": sid,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"archived": true, "session_id": sid})
 }
 
@@ -183,13 +209,27 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request, _ *
 	sid := r.PathValue("sid")
 	afterSeq, _ := strconv.ParseInt(r.URL.Query().Get("after_seq"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if limit <= 0 {
+		limit = 500
+	} else if limit > 2000 {
+		limit = 2000
+	}
 	s.hub.FlushSession(sid)
 	evs, err := s.store.ListEventsAfter(sid, afterSeq, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": evs})
+	if evs == nil {
+		evs = []protocol.EventEnvelope{}
+	}
+	_, maxSeq, _, _ := s.store.EventBounds(sid)
+	hasMore := len(evs) > 0 && evs[len(evs)-1].Seq < maxSeq
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events":   evs,
+		"head_seq": maxSeq,
+		"has_more": hasMore,
+	})
 }
 
 func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -202,6 +242,7 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 		ModelID         string   `json:"model_id"`
 		ReasoningEffort string   `json:"reasoning_effort"`
 		ApprovalPolicy  string   `json:"approval_policy"`
+		ClientMsgID     string   `json:"client_msg_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -215,7 +256,7 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 	if modelRef == "" {
 		modelRef = req.ModelID
 	}
-	res, err := s.startTurn(r.Context(), sid, prompt, req.Images, modelRef, req.ReasoningEffort, req.ApprovalPolicy)
+	res, err := s.startTurn(r.Context(), sid, prompt, req.Images, modelRef, req.ReasoningEffort, req.ApprovalPolicy, req.ClientMsgID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

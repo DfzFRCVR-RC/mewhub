@@ -74,6 +74,7 @@ type TurnRequest struct {
 	ModelID         string   `json:"model_id,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 	ApprovalPolicy  string   `json:"approval_policy,omitempty"`
+	ClientMsgID     string   `json:"client_msg_id,omitempty"`
 }
 
 // Event is an engine-emitted normalized event passed to the daemon Hub.

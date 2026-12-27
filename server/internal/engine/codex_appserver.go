@@ -78,6 +78,7 @@ func (a *CodexAppServerAdapter) StartWorker(ctx context.Context, cfg LaunchConfi
 		cb:              cb,
 		pendingCalls:    make(map[int64]chan rpcResponseMsg),
 		pendingApproval: make(map[string]*activeApproval),
+		pendingTurns:    make(map[string]*pendingTurnMeta),
 		lastActivity:    time.Now(),
 		stopIdleCh:      make(chan struct{}),
 	}
@@ -96,6 +97,13 @@ type rpcResponseMsg struct {
 type rpcErrorObj struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+type pendingTurnMeta struct {
+	prompt      string
+	images      []string
+	clientMsgID string
+	consumed    bool
 }
 
 type activeApproval struct {
@@ -118,13 +126,15 @@ type codexAppServerWorker struct {
 	closed          bool
 	threadID        string
 	activeTurnID    string
+	pendingTurns    map[string]*pendingTurnMeta
+	lastPendingTurn *pendingTurnMeta
 	lastActivity    time.Time
 	nextReqID       atomic.Int64
 	stopIdleCh      chan struct{}
 	stopIdleOnce    sync.Once
 
-	callsMu         sync.Mutex
-	pendingCalls    map[int64]chan rpcResponseMsg
+	callsMu      sync.Mutex
+	pendingCalls map[int64]chan rpcResponseMsg
 
 	apprMu          sync.Mutex
 	pendingApproval map[string]*activeApproval
@@ -412,8 +422,31 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 		params["effort"] = req.ReasoningEffort
 	}
 
+	meta := &pendingTurnMeta{
+		prompt:      req.Prompt,
+		images:      append([]string(nil), req.Images...),
+		clientMsgID: req.ClientMsgID,
+	}
+	w.procMu.Lock()
+	if w.pendingTurns == nil {
+		w.pendingTurns = make(map[string]*pendingTurnMeta)
+	}
+	if req.TurnID != "" {
+		w.pendingTurns[req.TurnID] = meta
+	}
+	w.lastPendingTurn = meta
+	w.procMu.Unlock()
+
 	raw, err := w.callWithRetry(ctx, "turn/start", params)
 	if err != nil {
+		w.procMu.Lock()
+		if req.TurnID != "" && w.pendingTurns[req.TurnID] == meta {
+			delete(w.pendingTurns, req.TurnID)
+		}
+		if w.lastPendingTurn == meta {
+			w.lastPendingTurn = nil
+		}
+		w.procMu.Unlock()
 		return "", err
 	}
 	turnID := extractIDField(raw, "turn", "turnId", "id")
@@ -426,6 +459,12 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	}
 	w.procMu.Lock()
 	w.activeTurnID = turnID
+	if !meta.consumed {
+		w.pendingTurns[turnID] = meta
+		if req.TurnID != "" && req.TurnID != turnID && w.pendingTurns[req.TurnID] == meta {
+			delete(w.pendingTurns, req.TurnID)
+		}
+	}
 	w.procMu.Unlock()
 	return turnID, nil
 }
@@ -680,6 +719,8 @@ func (w *codexAppServerWorker) readStdoutLoop(r io.Reader, ownerCmd *exec.Cmd) {
 		w.cmd = nil
 		w.stdin = nil
 		w.activeTurnID = ""
+		w.pendingTurns = make(map[string]*pendingTurnMeta)
+		w.lastPendingTurn = nil
 	}
 	w.procMu.Unlock()
 }
@@ -691,7 +732,7 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	kind := "command"
 	cmdStr := firstString(params, "command", "cmd", "parsedCmd")
 	diffPreview := firstString(params, "diff", "patch", "changes")
-	turnID := firstString(params, "turnId", "turn_id")
+	turnID := extractTurnID(params)
 	if turnID == "" {
 		w.procMu.Lock()
 		turnID = w.activeTurnID
@@ -798,7 +839,7 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 	if p == nil {
 		p = map[string]any{}
 	}
-	turnID := firstString(p, "turnId", "turn_id")
+	turnID := extractTurnID(p)
 	if turnID == "" {
 		w.procMu.Lock()
 		turnID = w.activeTurnID
@@ -808,7 +849,49 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 
 	switch method {
 	case "turn/started":
-		w.emit(protocol.EventTurnStarted, turnID, "", p)
+		payload := make(map[string]any, len(p)+4)
+		for k, v := range p {
+			payload[k] = v
+		}
+		var meta *pendingTurnMeta
+		w.procMu.Lock()
+		if turnID != "" {
+			if m, ok := w.pendingTurns[turnID]; ok {
+				meta = m
+				delete(w.pendingTurns, turnID)
+			}
+		}
+		if meta == nil && w.lastPendingTurn != nil {
+			meta = w.lastPendingTurn
+			w.lastPendingTurn = nil
+		}
+		if meta != nil && !meta.consumed {
+			meta.consumed = true
+			if w.lastPendingTurn == meta {
+				w.lastPendingTurn = nil
+			}
+			for k, m := range w.pendingTurns {
+				if m == meta {
+					delete(w.pendingTurns, k)
+				}
+			}
+		} else {
+			meta = nil
+		}
+		w.procMu.Unlock()
+		if meta != nil {
+			if meta.prompt != "" {
+				payload["prompt"] = meta.prompt
+				payload["text"] = meta.prompt
+			}
+			if len(meta.images) > 0 {
+				payload["attachments"] = meta.images
+			}
+			if meta.clientMsgID != "" {
+				payload["client_msg_id"] = meta.clientMsgID
+			}
+		}
+		w.emit(protocol.EventTurnStarted, turnID, "", payload)
 
 	case "turn/completed":
 		w.procMu.Lock()
@@ -816,9 +899,24 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			w.activeTurnID = ""
 		}
 		w.procMu.Unlock()
-		status := firstString(p, "status")
-		if status == "failed" {
-			w.emit(protocol.EventTurnFailed, turnID, "", p)
+		status := strings.ToLower(strings.TrimSpace(firstString(p, "status")))
+		if status == "" {
+			if turnObj, ok := p["turn"].(map[string]any); ok {
+				status = strings.ToLower(strings.TrimSpace(firstString(turnObj, "status")))
+			}
+		}
+		errMsg := extractCodexErrorMessage(p)
+		if status == "failed" || errMsg != "" {
+			payload := make(map[string]any, len(p)+3)
+			for k, v := range p {
+				payload[k] = v
+			}
+			payload["error"] = errMsg
+			payload["message"] = errMsg
+			payload["status"] = "failed"
+			w.emit(protocol.EventTurnFailed, turnID, "", payload)
+		} else if status == "interrupted" {
+			w.emit(protocol.EventTurnInterrupted, turnID, "", p)
 		} else {
 			w.emit(protocol.EventTurnCompleted, turnID, "", p)
 		}
@@ -858,11 +956,14 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			iid = itemID
 		}
 		itemType := firstString(item, "type")
-		if itemType == "commandExecution" || itemType == "fileChange" || itemType == "mcpToolCall" {
+		switch strings.ToLower(itemType) {
+		case "commandexecution", "command_execution", "filechange", "file_change", "mcptoolcall", "mcp_tool_call", "websearch", "web_search":
 			w.emit(protocol.EventToolStarted, turnID, iid, map[string]any{
-				"kind":    mapCodexItemKind(itemType),
-				"title":   firstString(item, "command", "tool", "title", "type"),
-				"item":    item,
+				"call_id":      iid,
+				"kind":         mapCodexItemKind(itemType),
+				"title":        firstString(item, "command", "tool", "title", "query", "path", "type"),
+				"args_preview": firstString(item, "command", "query", "path"),
+				"item":         item,
 			})
 		}
 
@@ -877,28 +978,39 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			iid = itemID
 		}
 		itemType := firstString(item, "type")
-		switch itemType {
-		case "agentMessage":
+		switch strings.ToLower(itemType) {
+		case "usermessage", "user_message":
+			return
+		case "agentmessage", "agent_message":
 			w.emit(protocol.EventMessageCompleted, turnID, iid, map[string]any{
-				"text": firstString(item, "text", "content"),
+				"text": extractNestedText(item, "text", "content"),
 				"item": item,
 			})
 		case "reasoning":
 			w.emit(protocol.EventReasoningCompleted, turnID, iid, map[string]any{
-				"text": firstString(item, "summary", "text"),
+				"text": extractNestedText(item, "summary", "text", "content"),
 				"item": item,
 			})
 		case "plan":
 			w.emit(protocol.EventPlanUpdated, turnID, iid, item)
-		case "fileChange":
-			w.emit(protocol.EventFileDiffUpdated, turnID, iid, item)
+		case "filechange", "file_change":
+			diffPayload := make(map[string]any, len(item)+1)
+			for k, v := range item {
+				diffPayload[k] = v
+			}
+			if files := extractFileChangeEntries(item); len(files) > 0 {
+				diffPayload["files"] = files
+			}
+			w.emit(protocol.EventFileDiffUpdated, turnID, iid, diffPayload)
 			w.emit(protocol.EventToolCompleted, turnID, iid, map[string]any{
-				"kind":   "file_edit",
-				"status": firstString(item, "status"),
-				"item":   item,
+				"call_id": iid,
+				"kind":    "file_edit",
+				"status":  firstString(item, "status"),
+				"item":    item,
 			})
 		default:
 			w.emit(protocol.EventToolCompleted, turnID, iid, map[string]any{
+				"call_id":   iid,
 				"kind":      mapCodexItemKind(itemType),
 				"status":    firstString(item, "status"),
 				"exit_code": item["exitCode"],
@@ -908,14 +1020,25 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		}
 
 	case "error":
-		severity := firstString(p, "severity")
-		if severity == "" {
-			severity = "error"
+		msg := strings.TrimSpace(extractCodexErrorMessage(p))
+		if msg == "" {
+			return
 		}
-		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
-			"severity": severity,
-			"message":  firstString(p, "message", "error"),
-		})
+		willRetry, _ := p["willRetry"].(bool)
+		if willRetry {
+			w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+				"severity":   "warning",
+				"code":       "codex_retrying",
+				"will_retry": true,
+				"message":    msg,
+			})
+		} else {
+			w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
+				"severity": "error",
+				"code":     "codex_error",
+				"message":  msg,
+			})
+		}
 	}
 }
 
@@ -932,18 +1055,148 @@ func (w *codexAppServerWorker) emit(evType, turnID, itemID string, payload map[s
 }
 
 func mapCodexItemKind(itemType string) string {
-	switch itemType {
-	case "commandExecution":
+	switch strings.ToLower(itemType) {
+	case "commandexecution", "command_execution":
 		return "shell"
-	case "fileChange":
+	case "filechange", "file_change":
 		return "file_edit"
-	case "mcpToolCall":
+	case "mcptoolcall", "mcp_tool_call":
 		return "mcp"
-	case "webSearch":
+	case "websearch", "web_search":
 		return "web_search"
 	default:
 		return "tool"
 	}
+}
+
+func extractTurnID(p map[string]any) string {
+	if id := firstString(p, "turnId", "turn_id"); id != "" {
+		return id
+	}
+	if turnObj, ok := p["turn"].(map[string]any); ok {
+		return firstString(turnObj, "id", "turnId", "turn_id")
+	}
+	return ""
+}
+
+func extractErrorObjectMessage(v any) string {
+	switch e := v.(type) {
+	case string:
+		return strings.TrimSpace(e)
+	case map[string]any:
+		msg := strings.TrimSpace(firstString(e, "message", "error"))
+		details := strings.TrimSpace(firstString(e, "additionalDetails", "additional_details", "details"))
+		if msg != "" && details != "" && !strings.Contains(msg, details) {
+			return msg + " (" + details + ")"
+		}
+		if msg != "" {
+			return msg
+		}
+		return details
+	default:
+		return ""
+	}
+}
+
+func extractCodexErrorMessage(p map[string]any) string {
+	if p == nil {
+		return ""
+	}
+	if msg := strings.TrimSpace(firstString(p, "message")); msg != "" {
+		return msg
+	}
+	if msg := extractErrorObjectMessage(p["error"]); msg != "" {
+		return msg
+	}
+	if turnObj, ok := p["turn"].(map[string]any); ok {
+		if msg := extractErrorObjectMessage(turnObj["error"]); msg != "" {
+			return msg
+		}
+		if msg := strings.TrimSpace(firstString(turnObj, "message")); msg != "" {
+			return msg
+		}
+	}
+	return ""
+}
+
+func extractNestedText(item map[string]any, keys ...string) string {
+	for _, k := range keys {
+		v, ok := item[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			if strings.TrimSpace(t) != "" {
+				return t
+			}
+		case []string:
+			var parts []string
+			for _, s := range t {
+				if s != "" {
+					parts = append(parts, s)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n")
+			}
+		case []any:
+			var parts []string
+			for _, el := range t {
+				switch elem := el.(type) {
+				case string:
+					if elem != "" {
+						parts = append(parts, elem)
+					}
+				case map[string]any:
+					if txt, ok := elem["text"].(string); ok && txt != "" {
+						parts = append(parts, txt)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n")
+			}
+		}
+	}
+	return ""
+}
+
+func extractFileChangeEntries(item map[string]any) []map[string]any {
+	var raw []any
+	if v, ok := item["files"].([]any); ok && len(v) > 0 {
+		raw = v
+	} else if v, ok := item["changes"].([]any); ok && len(v) > 0 {
+		raw = v
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(raw))
+	for _, el := range raw {
+		m, ok := el.(map[string]any)
+		if !ok {
+			continue
+		}
+		entry := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			entry[k] = v
+		}
+		if _, hasStatus := entry["status"]; !hasStatus {
+			switch kind := m["kind"].(type) {
+			case string:
+				if kind != "" {
+					entry["status"] = kind
+				}
+			case map[string]any:
+				if kt := firstString(kind, "type"); kt != "" {
+					entry["status"] = kt
+				}
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func extractIDField(raw json.RawMessage, nestedObj string, keys ...string) string {
