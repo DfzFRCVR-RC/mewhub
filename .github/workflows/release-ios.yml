@@ -44,6 +44,23 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Building $tag -> version $core ($build), prerelease=$pre"
 
+  test:
+    name: Analyze & test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --fatal-infos
+
+
   ios:
     name: iOS IPA (unsigned)
     needs: [meta, test]
