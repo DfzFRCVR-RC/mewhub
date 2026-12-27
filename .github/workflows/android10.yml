@@ -2,6 +2,8 @@ name: Android 10 Compatible APK
 
 on:
   workflow_dispatch:
+  push:
+    tags: ['v*']
 
 permissions:
   contents: write
@@ -77,7 +79,7 @@ jobs:
       - name: Attach APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: android10-custom
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'android10-custom' }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MewHub Android 10 适配版" --notes "移除全部预设供应商；猫娘 / 女仆 / 三月七 人设；全局 SVG 图标；安卓 10 SQLite 兼容；用户名 Miao" --prerelease
           gh release upload "$TAG" dist/*.apk --clobber
