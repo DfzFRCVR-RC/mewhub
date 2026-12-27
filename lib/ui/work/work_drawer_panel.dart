@@ -578,7 +578,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                   onPressed: () => unawaited(_createSession(work)),
                   icon: const Icon(Icons.add_task_rounded, size: 17),
                   label: Text(
-                    activeNode == null ? t('连接云电脑', 'Connect') : t('新建任务', 'New task'),
+                    activeNode == null ? t('连接云电脑', 'Connect') : t('新建工作', 'New work'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.6),

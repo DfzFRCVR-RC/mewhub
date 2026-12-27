@@ -3,7 +3,6 @@ import 'package:flutter/material.dart';
 import '../../core/i18n.dart';
 import '../theme.dart';
 import '../widgets/motion.dart';
-import 'compact_popover.dart';
 
 /// Keep the message gradient visible between the floating controls.
 class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
@@ -24,14 +23,6 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.hasMessages,
     required this.onCloseMap,
     this.focusReading = false,
-    this.onSwitchToWork,
-    this.onPickWorkNode,
-    this.activeWorkNodeName,
-    this.activeWorkEngineLabel = 'Codex',
-    this.activeWorkNodeOnline = false,
-    this.workNodeCount = 0,
-    this.workBadgeCount = 0,
-    this.workRunning = false,
     this.enableWorkHandoff = false,
   });
 
@@ -44,14 +35,6 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
   final ValueChanged<String> onMenu;
   final bool inMap, hasMessages;
   final bool focusReading;
-  final VoidCallback? onSwitchToWork;
-  final void Function(Rect anchorRect)? onPickWorkNode;
-  final String? activeWorkNodeName;
-  final String activeWorkEngineLabel;
-  final bool activeWorkNodeOnline;
-  final int workNodeCount;
-  final int workBadgeCount;
-  final bool workRunning;
   final bool enableWorkHandoff;
 
   @override
@@ -214,88 +197,6 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
                   ),
                 ),
                 SizedBox(width: narrow ? 6 : 8),
-                if (onSwitchToWork != null) ...[
-                  Stack(
-                    clipBehavior: Clip.none,
-                    children: [
-                      if (onPickWorkNode != null && workNodeCount > 0)
-                        _WorkSplitSwitchPill(
-                          onSwitchToWork: () => _unfocusAnd(onSwitchToWork),
-                          onPickWorkNode: (rect) {
-                            FocusManager.instance.primaryFocus?.unfocus();
-                            onPickWorkNode!(rect);
-                          },
-                          activeNodeName: activeWorkNodeName,
-                          activeEngineLabel: activeWorkEngineLabel,
-                          activeNodeOnline: activeWorkNodeOnline,
-                        )
-                      else
-                        Builder(
-                          builder: (btnContext) => _HeaderActionButton(
-                            key: const ValueKey('chat-header-work-switch'),
-                            tooltip: t('切换到工作区', 'Switch to Work Mode'),
-                            onTap: () => _unfocusAnd(onSwitchToWork),
-                            onLongPress: onPickWorkNode == null
-                                ? null
-                                : () {
-                                    FocusManager.instance.primaryFocus?.unfocus();
-                                    onPickWorkNode!(anchorRectOf(btnContext));
-                                  },
-                            child: CustomPaint(
-                              size: const Size.square(19),
-                              painter: _TerminalSwitchGlyphPainter(color: colors.onSurface, accent: colors.primary),
-                            ),
-                          ),
-                        ),
-                      if (workBadgeCount > 0)
-                        Positioned(
-                          right: -2,
-                          top: -2,
-                          child: IgnorePointer(
-                            child: Container(
-                              key: const ValueKey('chat-header-work-badge'),
-                              constraints: const BoxConstraints(minWidth: 16),
-                              height: 16,
-                              padding: const EdgeInsets.symmetric(horizontal: 4),
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: colors.error,
-                                borderRadius: MewRadius.rPill,
-                                border: Border.all(color: colors.surface, width: 1.4),
-                              ),
-                              child: Text(
-                                workBadgeCount > 9 ? '9+' : '$workBadgeCount',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: colors.onError,
-                                  fontSize: 9.5,
-                                  height: 1,
-                                  fontWeight: FontWeight.w800,
-                                ),
-                              ),
-                            ),
-                          ),
-                        )
-                      else if (workRunning)
-                        Positioned(
-                          right: 1,
-                          top: 1,
-                          child: IgnorePointer(
-                            child: Container(
-                              key: const ValueKey('chat-header-work-running-dot'),
-                              width: 9,
-                              height: 9,
-                              decoration: BoxDecoration(
-                                color: mew.success,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: colors.surface, width: 1.5),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(width: 6),
-                ],
                 _HeaderActionButton(
                   key: const ValueKey('chat-header-new'),
                   tooltip: t('新对话', 'New chat'),
@@ -383,17 +284,10 @@ class ChatHeader extends StatelessWidget implements PreferredSizeWidget {
 
 /// Tactile soft-tonal circular icon button with subtle rim & shadow.
 class _HeaderActionButton extends StatelessWidget {
-  const _HeaderActionButton({
-    super.key,
-    required this.tooltip,
-    required this.onTap,
-    this.onLongPress,
-    required this.child,
-  });
+  const _HeaderActionButton({super.key, required this.tooltip, required this.onTap, required this.child});
 
   final String tooltip;
   final VoidCallback? onTap;
-  final VoidCallback? onLongPress;
   final Widget child;
 
   @override
@@ -410,7 +304,6 @@ class _HeaderActionButton extends StatelessWidget {
         message: tooltip,
         child: MewPressScale(
           onTap: onTap,
-          onLongPress: onLongPress,
           scale: 0.90,
           child: Container(
             width: 39,
@@ -422,154 +315,6 @@ class _HeaderActionButton extends StatelessWidget {
               boxShadow: MewShadows.soft(context),
             ),
             child: Center(child: child),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Compact split pill displaying `[dot] <Node Name> [Codex]` for 1-tap switch
-/// into Work Mode alongside a chevron for switching paired cloud computers.
-class _WorkSplitSwitchPill extends StatelessWidget {
-  const _WorkSplitSwitchPill({
-    required this.onSwitchToWork,
-    required this.onPickWorkNode,
-    this.activeNodeName,
-    this.activeEngineLabel = 'Codex',
-    this.activeNodeOnline = false,
-  });
-
-  final VoidCallback onSwitchToWork;
-  final void Function(Rect anchorRect) onPickWorkNode;
-  final String? activeNodeName;
-  final String activeEngineLabel;
-  final bool activeNodeOnline;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final mew = MewThemeColors.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final width = MediaQuery.sizeOf(context).width;
-    final compact = width < 480;
-    final nodeLabel = (activeNodeName ?? '').trim();
-    final engineLabel = activeEngineLabel.trim().isEmpty ? 'Codex' : activeEngineLabel.trim();
-    final displayNode = nodeLabel.isEmpty ? engineLabel : nodeLabel;
-    final pickerTooltip = nodeLabel.isEmpty
-        ? t('切换云电脑', 'Switch cloud computer')
-        : t('切换云电脑 · $nodeLabel', 'Switch node · $nodeLabel');
-
-    return Builder(
-      builder: (capsuleContext) => Container(
-        height: 39,
-        decoration: BoxDecoration(
-          color: mew.glassSurface.withValues(alpha: dark ? 0.9 : 0.95),
-          borderRadius: MewRadius.rPill,
-          border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.85),
-          boxShadow: MewShadows.soft(context),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: MewRadius.rPill,
-          clipBehavior: Clip.antiAlias,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Semantics(
-                button: true,
-                label: t('切换到工作区 · $displayNode', 'Switch to Work Mode · $displayNode'),
-                child: Tooltip(
-                  message: t('切换到工作区 · $displayNode ($engineLabel)', 'Switch to Work · $displayNode ($engineLabel)'),
-                  child: InkWell(
-                    key: const ValueKey('chat-header-work-switch'),
-                    onTap: onSwitchToWork,
-                    onLongPress: () => onPickWorkNode(anchorRectOf(capsuleContext)),
-                    child: Padding(
-                      padding: EdgeInsets.fromLTRB(compact ? 8 : 10, 0, compact ? 5 : 7, 0),
-                      child: SizedBox(
-                        height: 39,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: activeNodeOnline ? mew.success : colors.outline,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            SizedBox(width: compact ? 4 : 5.5),
-                            ConstrainedBox(
-                              constraints: BoxConstraints(maxWidth: compact ? 48 : 120),
-                              child: Text(
-                                displayNode,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  fontSize: compact ? 10.8 : 12.0,
-                                  fontWeight: FontWeight.w700,
-                                  color: colors.onSurface,
-                                  height: 1.2,
-                                ),
-                              ),
-                            ),
-                            if (nodeLabel.isNotEmpty) ...[
-                              SizedBox(width: compact ? 3.5 : 5),
-                              Container(
-                                padding: EdgeInsets.symmetric(horizontal: compact ? 4.5 : 6, vertical: 1.5),
-                                decoration: BoxDecoration(
-                                  color: colors.primary.withValues(alpha: dark ? 0.22 : 0.11),
-                                  borderRadius: MewRadius.rPill,
-                                  border: Border.all(
-                                    color: colors.primary.withValues(alpha: dark ? 0.42 : 0.26),
-                                    width: 0.65,
-                                  ),
-                                ),
-                                child: Text(
-                                  engineLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    fontSize: compact ? 8.8 : 9.8,
-                                    fontWeight: FontWeight.w700,
-                                    color: colors.primary,
-                                    height: 1.1,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Container(width: 0.75, height: 18, color: mew.cardBorder.withValues(alpha: 0.80)),
-              Semantics(
-                button: true,
-                label: pickerTooltip,
-                child: Tooltip(
-                  message: pickerTooltip,
-                  child: InkWell(
-                    key: const ValueKey('chat-header-work-node-picker'),
-                    onTap: () => onPickWorkNode(anchorRectOf(capsuleContext)),
-                    child: SizedBox(
-                      width: compact ? 20 : 24,
-                      height: 39,
-                      child: Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: compact ? 14.5 : 16,
-                        color: colors.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
           ),
         ),
       ),
@@ -809,40 +554,4 @@ class _MoreDotsGlyphPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_MoreDotsGlyphPainter oldDelegate) => oldDelegate.color != color;
-}
-
-/// Minimal `>_` glyph for instant Chat-to-Work switching.
-class _TerminalSwitchGlyphPainter extends CustomPainter {
-  const _TerminalSwitchGlyphPainter({required this.color, required this.accent});
-  final Color color;
-  final Color accent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final stroke = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.75
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    final chevron = Path()
-      ..moveTo(w * 0.16, h * 0.28)
-      ..lineTo(w * 0.46, h * 0.50)
-      ..lineTo(w * 0.16, h * 0.72);
-    canvas.drawPath(chevron, stroke);
-
-    final cursor = Paint()
-      ..color = accent
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.85
-      ..strokeCap = StrokeCap.round;
-    canvas.drawLine(Offset(w * 0.53, h * 0.72), Offset(w * 0.86, h * 0.72), cursor);
-  }
-
-  @override
-  bool shouldRepaint(_TerminalSwitchGlyphPainter oldDelegate) =>
-      oldDelegate.color != color || oldDelegate.accent != accent;
 }

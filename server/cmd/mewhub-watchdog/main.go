@@ -71,14 +71,18 @@ type watchdogStatus struct {
 }
 
 type supervisor struct {
-	homeDir      string
-	readyzURL    string
-	probeTimeout time.Duration
-	confirmHold  time.Duration
-	restartDelay time.Duration
+	homeDir             string
+	readyzURL           string
+	probeTimeout        time.Duration
+	confirmHold         time.Duration
+	restartDelay        time.Duration
+	fastRestartDelay    time.Duration
+	symlinkPollInterval time.Duration
 
 	mu               sync.Mutex
 	cmd              *exec.Cmd
+	cmdDone          chan struct{}
+	manualRestart    bool
 	mode             string
 	ready            bool
 	consecutiveCrash int
@@ -98,14 +102,16 @@ func newSupervisor(homeDir, readyzOverride string, probeTimeout, confirmHold tim
 		confirmHold = 5 * time.Second
 	}
 	return &supervisor{
-		homeDir:      homeDir,
-		readyzURL:    readyzOverride,
-		probeTimeout: probeTimeout,
-		confirmHold:  confirmHold,
-		restartDelay: 2 * time.Second,
-		mode:         "starting",
-		startedAt:    time.Now(),
-		restartCh:    make(chan struct{}, 1),
+		homeDir:             homeDir,
+		readyzURL:           readyzOverride,
+		probeTimeout:        probeTimeout,
+		confirmHold:         confirmHold,
+		restartDelay:        2 * time.Second,
+		fastRestartDelay:    200 * time.Millisecond,
+		symlinkPollInterval: 2 * time.Second,
+		mode:                "starting",
+		startedAt:           time.Now(),
+		restartCh:           make(chan struct{}, 1),
 	}
 }
 
@@ -318,7 +324,26 @@ func (s *supervisor) probeReadyz(ctx context.Context) bool {
 	return strings.Contains(line, " 200 ")
 }
 
+func (s *supervisor) clearChildAndTakeManualRestart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cmd = nil
+	s.cmdDone = nil
+	s.ready = false
+	manual := s.manualRestart
+	s.manualRestart = false
+	return manual
+}
+
+func (s *supervisor) drainRestartSignal() {
+	select {
+	case <-s.restartCh:
+	default:
+	}
+}
+
 func (s *supervisor) run(ctx context.Context) {
+	currentLink := filepath.Join(s.homeDir, "current")
 	for {
 		if ctx.Err() != nil {
 			s.stopChild()
@@ -331,6 +356,27 @@ func (s *supervisor) run(ctx context.Context) {
 			continue
 		}
 
+		launchedTarget, _ := os.Readlink(currentLink)
+		s.drainRestartSignal()
+		s.mu.Lock()
+		s.manualRestart = false
+		s.mu.Unlock()
+
+		fastDelay := s.fastRestartDelay
+		if fastDelay <= 0 {
+			fastDelay = 200 * time.Millisecond
+		}
+		symlinkSwitched := func() (string, bool) {
+			if launchedTarget == "" {
+				return "", false
+			}
+			curTarget, rerr := os.Readlink(currentLink)
+			if rerr != nil || curTarget == "" || curTarget == launchedTarget {
+				return "", false
+			}
+			return curTarget, true
+		}
+
 		cmd := exec.Command(binPath, "serve", "--home", s.homeDir)
 		cmd.Env = append(os.Environ(), "MEWHUB_HOME="+s.homeDir, "NO_PROXY=127.0.0.1,localhost,::1")
 		cmd.Stdout = os.Stdout
@@ -338,6 +384,18 @@ func (s *supervisor) run(ctx context.Context) {
 
 		if err := cmd.Start(); err != nil {
 			log.Printf("watchdog: failed to start %s: %v", binPath, err)
+			if curTarget, switched := symlinkSwitched(); switched {
+				log.Printf("watchdog: start interrupted by current symlink switch (%s -> %s), retrying immediately", launchedTarget, curTarget)
+				s.mu.Lock()
+				s.consecutiveCrash = 0
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(fastDelay):
+					continue
+				}
+			}
 			rolledBack, restored, rbErr := s.handleTrialFailure(err.Error())
 			if rolledBack {
 				log.Printf("watchdog: auto-rolled back to %s after start failure", restored)
@@ -356,8 +414,10 @@ func (s *supervisor) run(ctx context.Context) {
 			}
 		}
 
+		cmdDone := make(chan struct{})
 		s.mu.Lock()
 		s.cmd = cmd
+		s.cmdDone = cmdDone
 		s.mode = "starting"
 		s.ready = false
 		s.totalRestarts++
@@ -365,23 +425,58 @@ func (s *supervisor) run(ctx context.Context) {
 
 		exitCh := make(chan error, 1)
 		go func() {
-			exitCh <- cmd.Wait()
+			waitErr := cmd.Wait()
+			close(cmdDone)
+			exitCh <- waitErr
 		}()
 
 		readyOK, exitErr := s.waitForReadyOrExit(ctx, exitCh)
 		if ctx.Err() != nil {
 			s.stopChild()
+			<-exitCh
 			return
 		}
 
 		if !readyOK {
+			manual := s.clearChildAndTakeManualRestart()
+			if curTarget, switched := symlinkSwitched(); switched || manual {
+				if exitErr == nil && !manual {
+					s.mu.Lock()
+					s.cmd = cmd
+					s.cmdDone = cmdDone
+					s.mu.Unlock()
+					s.stopChild()
+					<-exitCh
+					s.clearChildAndTakeManualRestart()
+				}
+				if switched {
+					log.Printf("watchdog: startup interrupted by current symlink switch (%s -> %s), relaunching cleanly", launchedTarget, curTarget)
+				} else {
+					log.Printf("watchdog: manual restart requested during startup, relaunching cleanly")
+				}
+				s.mu.Lock()
+				s.consecutiveCrash = 0
+				s.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(fastDelay):
+					continue
+				}
+			}
+
 			reason := "failed /readyz within timeout"
 			if exitErr != nil {
 				reason = fmt.Sprintf("daemon exited during startup: %v", exitErr)
 			} else {
 				log.Printf("watchdog: %s; terminating unresponsive child", reason)
+				s.mu.Lock()
+				s.cmd = cmd
+				s.cmdDone = cmdDone
+				s.mu.Unlock()
 				s.stopChild()
 				<-exitCh
+				s.clearChildAndTakeManualRestart()
 			}
 
 			rolledBack, restored, rbErr := s.handleTrialFailure(reason)
@@ -417,6 +512,11 @@ func (s *supervisor) run(ctx context.Context) {
 		s.lastReadyAt = time.Now()
 		s.mu.Unlock()
 
+		pollInterval := s.symlinkPollInterval
+		if pollInterval <= 0 {
+			pollInterval = 2 * time.Second
+		}
+		symlinkTicker := time.NewTicker(pollInterval)
 		confirmTimer := time.NewTimer(s.confirmHold)
 		confirmed := false
 
@@ -425,26 +525,69 @@ func (s *supervisor) run(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				confirmTimer.Stop()
+				symlinkTicker.Stop()
 				s.stopChild()
 				<-exitCh
+				s.clearChildAndTakeManualRestart()
 				return
 			case <-confirmTimer.C:
 				if !confirmed {
 					confirmed = true
 					s.confirmTentativeIfNeeded()
 				}
+			case <-symlinkTicker.C:
+				if curTarget, switched := symlinkSwitched(); switched {
+					confirmTimer.Stop()
+					symlinkTicker.Stop()
+					log.Printf("watchdog: detected current symlink switch (%s -> %s), restarting mewhubd", launchedTarget, curTarget)
+					s.stopChild()
+					<-exitCh
+					s.clearChildAndTakeManualRestart()
+					s.mu.Lock()
+					s.consecutiveCrash = 0
+					s.mu.Unlock()
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(fastDelay):
+						break monitorLoop
+					}
+				}
 			case err := <-exitCh:
 				confirmTimer.Stop()
-				s.mu.Lock()
-				s.cmd = nil
-				s.ready = false
-				s.mu.Unlock()
+				symlinkTicker.Stop()
+				manual := s.clearChildAndTakeManualRestart()
 
 				reason := "daemon exited cleanly"
 				if err != nil {
 					reason = fmt.Sprintf("daemon crashed: %v", err)
 				}
 				log.Printf("watchdog: %s", reason)
+
+				if curTarget, switched := symlinkSwitched(); switched {
+					log.Printf("watchdog: detected current symlink switch (%s -> %s) on exit, relaunching cleanly", launchedTarget, curTarget)
+					s.mu.Lock()
+					s.consecutiveCrash = 0
+					s.mu.Unlock()
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(fastDelay):
+						break monitorLoop
+					}
+				}
+				if manual {
+					log.Printf("watchdog: manual restart completed, relaunching cleanly")
+					s.mu.Lock()
+					s.consecutiveCrash = 0
+					s.mu.Unlock()
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(fastDelay):
+						break monitorLoop
+					}
+				}
 
 				if !confirmed {
 					rolledBack, restored, _ := s.handleTrialFailure(reason)
@@ -496,6 +639,7 @@ func (s *supervisor) recordFailure(reason string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cmd = nil
+	s.cmdDone = nil
 	s.ready = false
 	s.consecutiveCrash++
 	s.lastError = reason
@@ -526,20 +670,23 @@ func (s *supervisor) enterSafeMode(ctx context.Context, reason string) {
 func (s *supervisor) stopChild() {
 	s.mu.Lock()
 	cmd := s.cmd
+	cmdDone := s.cmdDone
 	s.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		_, _ = cmd.Process.Wait()
-		close(done)
-	}()
+	if cmdDone == nil {
+		return
+	}
 	select {
-	case <-done:
+	case <-cmdDone:
 	case <-time.After(3 * time.Second):
 		_ = cmd.Process.Kill()
+		select {
+		case <-cmdDone:
+		case <-time.After(1 * time.Second):
+		}
 	}
 }
 
@@ -568,7 +715,7 @@ func (s *supervisor) statusSnapshot() watchdogStatus {
 	return st
 }
 
-// serveSafeModeConn handles minimal HTTP/1.1 requests (/healthz, /status, POST /rollback) without importing net/http.
+// serveSafeModeConn handles minimal HTTP/1.1 requests (/healthz, /status, POST /restart, POST /rollback) without importing net/http.
 func (s *supervisor) serveSafeModeConn(conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
@@ -605,6 +752,17 @@ func (s *supervisor) serveSafeModeConn(conn net.Conn) {
 		body, _ := json.Marshal(s.statusSnapshot())
 		writeHTTP(200, "OK", body)
 
+	case method == "POST" && path == "/restart":
+		s.mu.Lock()
+		s.manualRestart = true
+		s.mu.Unlock()
+		s.stopChild()
+		select {
+		case s.restartCh <- struct{}{}:
+		default:
+		}
+		writeHTTP(200, "OK", []byte(`{"ok":true,"restarting":true}`))
+
 	case method == "POST" && path == "/rollback":
 		restored, err := s.rollbackSymlink()
 		if err != nil {
@@ -618,6 +776,9 @@ func (s *supervisor) serveSafeModeConn(conn net.Conn) {
 		st.Tentative = false
 		st.TentativeCrashes = 0
 		_ = s.saveUpdaterState(st)
+		s.mu.Lock()
+		s.manualRestart = true
+		s.mu.Unlock()
 		s.stopChild()
 		select {
 		case s.restartCh <- struct{}{}:

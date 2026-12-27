@@ -353,6 +353,29 @@ class _ChatDrawerState extends State<ChatDrawer> {
               child: WorkDrawerPanel(embedded: widget.embedded, onClose: _close),
             )
           else ...[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+              child: FilledButton.tonalIcon(
+                key: const ValueKey('chat-drawer-new-chat'),
+                style: FilledButton.styleFrom(
+                  shape: const StadiumBorder(),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  minimumSize: const Size(0, 36),
+                ),
+                onPressed: () {
+                  FocusManager.instance.primaryFocus?.unfocus();
+                  app.newChat();
+                  _close();
+                },
+                icon: const Icon(Icons.add_comment_outlined, size: 17),
+                label: Text(
+                  t('新建聊天', 'New chat'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.6),
+                ),
+              ),
+            ),
             SidebarChatToolbar(
               folders: folders,
               selectedFolderId: _selectedFolderId,

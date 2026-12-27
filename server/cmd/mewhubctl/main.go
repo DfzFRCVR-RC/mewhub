@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version      = "2.0.0"
+	version      = "2.2.1"
 	codexVersion = "0.180.0"
 )
 
@@ -261,16 +261,22 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 				if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
 					return fmt.Sprintf("systemd unit written to %s, but systemctl daemon-reload failed (%v: %s)", unitPath, err, strings.TrimSpace(string(out)))
 				}
-				if out, err := exec.Command("systemctl", "enable", "--now", "mewhub-watchdog.service").CombinedOutput(); err != nil {
-					return fmt.Sprintf("systemd unit written to %s, but systemctl enable --now failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
+				if out, err := exec.Command("systemctl", "enable", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+					return fmt.Sprintf("systemd unit written to %s, but systemctl enable failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
+				}
+				if out, err := exec.Command("systemctl", "restart", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+					return fmt.Sprintf("systemd unit written to %s, but systemctl restart failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 				}
 				return "systemd service active (" + unitPath + ")"
 			}
 			if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
 				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user daemon-reload failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 			}
-			if out, err := exec.Command("systemctl", "--user", "enable", "--now", "mewhub-watchdog.service").CombinedOutput(); err != nil {
-				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user enable --now failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
+			if out, err := exec.Command("systemctl", "--user", "enable", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user enable failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
+			}
+			if out, err := exec.Command("systemctl", "--user", "restart", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user restart failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 			}
 			return "systemd user service active (" + unitPath + ")"
 		}
@@ -730,7 +736,24 @@ func cmdUpgrade(args []string) error {
 	if err := upd.ApplyFromManifest(ctx, *manifest, "", mir); err != nil {
 		return fmt.Errorf("apply upgrade: %w", err)
 	}
-	fmt.Printf("Switched to %s in TENTATIVE mode. Restart mewhub-watchdog/mewhubd to activate.\n", manifest.PackVersion)
+	if err := notifyWatchdogRestart(); err == nil {
+		fmt.Printf("Switched to %s in TENTATIVE mode and signaled mewhub-watchdog to restart.\n", manifest.PackVersion)
+	} else {
+		fmt.Printf("Switched to %s in TENTATIVE mode. Restart mewhub-watchdog/mewhubd to activate (watchdog notify: %v).\n", manifest.PackVersion, err)
+	}
+	return nil
+}
+
+func notifyWatchdogRestart() error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Post("http://127.0.0.1:8444/restart", "application/json", nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 

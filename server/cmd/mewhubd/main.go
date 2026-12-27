@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version            = "2.2.0"
+	version            = "2.2.1"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
@@ -223,6 +223,8 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
 
 	var apiSrv *httpapi.Server
 
@@ -235,7 +237,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 	if cfg.UpstreamProxy != "" {
 		bridgeProxy.SetDefaultUpstreamProxy(cfg.UpstreamProxy)
 	}
-	proxyAddr, err := bridgeProxy.Start(ctx)
+	proxyAddr, err := bridgeProxy.Start(serveCtx)
 	if err != nil {
 		return fmt.Errorf("start loopback vault bridge: %w", err)
 	}
@@ -263,6 +265,10 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 			return nil
 		},
 	)
+	updMgr.SetOnRestartRequested(func(reason string) {
+		log.Printf("mewhubd: restart requested (%s); shutting down cleanly for supervisor relaunch...", reason)
+		time.AfterFunc(600*time.Millisecond, cancelServe)
+	})
 
 	tlsRes, err := tlsutil.Prepare(tlsutil.Options{
 		CertsDir:       paths.CertsDir,
@@ -302,7 +308,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 	reg.Register(&engine.ShellAdapter{})
 	reg.Register(&engine.MockAdapter{})
 
-	probe := sandbox.ProbeSandbox(ctx)
+	probe := sandbox.ProbeSandbox(serveCtx)
 	log.Printf("mewhubd: sandbox probe -> tier=%s (%s)", probe.Tier, probe.Details)
 
 	apiSrv = httpapi.NewServer(httpapi.Options{
@@ -324,7 +330,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		PackVersion:  version,
 		CodexVersion: codexVersion,
 	})
-	updMgr.StartAutoUpdater(ctx, apiSrv.HasActiveTurns)
+	updMgr.StartAutoUpdater(serveCtx, apiSrv.HasActiveTurns)
 	defer updMgr.Close()
 
 	listenAddr := cfg.ListenAddress()
@@ -366,7 +372,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 	}()
 
 	select {
-	case <-ctx.Done():
+	case <-serveCtx.Done():
 		log.Printf("mewhubd: shutting down gracefully...")
 		shCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()

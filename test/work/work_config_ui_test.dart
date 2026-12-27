@@ -575,6 +575,8 @@ void main() {
       // Section 2: Toggle provider sync switch
       final providerSwitch = find.byKey(const ValueKey('node-provider-switch-$zakoProviderId'));
       await tester.scrollUntilVisible(providerSwitch, 250, scrollable: find.byType(Scrollable).first);
+      await tester.ensureVisible(providerSwitch);
+      await tester.pumpAndSettle();
       await tester.tap(providerSwitch);
       await tester.runAsync(store.flush);
       await tester.pumpAndSettle();
@@ -716,11 +718,8 @@ void main() {
         await tester.pumpWidget(wrapApp(const WorkPreferencesPage()));
         await tester.pumpAndSettle();
 
-        // Toggle header quick switch
-        await tester.tap(find.byKey(const ValueKey('work-pref-header-switch')));
-        await tester.runAsync(store.flush);
-        await tester.pumpAndSettle();
-        expect(store.value.work.showHeaderSwitch, isFalse);
+        // Top-bar quick switch preference tile was removed (mode switching is sidebar-only)
+        expect(find.byKey(const ValueKey('work-pref-header-switch')), findsNothing);
 
         // Change default approval policy
         final policySeg = find.byKey(const ValueKey('work-pref-policy-segment'));

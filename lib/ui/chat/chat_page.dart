@@ -19,12 +19,10 @@ import '../../data/conversation.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
 import '../../state/tts.dart';
-import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/desktop_layout.dart';
 import '../widgets/motion.dart';
-import '../work/work_node_switcher_popover.dart';
 import '../work/workspace_shell.dart';
 import 'chat_drawer.dart';
 import 'chat_export_sheet.dart';
@@ -823,12 +821,6 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     final conv = c.conversation;
     final model = c.resolvedModel;
     final work = maybeWatchWorkState(context);
-    final showWorkSwitch = work != null && context.read<SettingsStore>().value.work.showHeaderSwitch;
-    final activeNode = work?.activeNode;
-    final activeNodeOnline =
-        activeNode != null &&
-        (work!.connectionStateFor(activeNode.id) == WorkConnectionState.connected ||
-            work.connectionStateFor(activeNode.id) == WorkConnectionState.degradedSse);
     return ChatHeader(
       title: conv.title,
       assistant: c.assistant.name,
@@ -837,31 +829,6 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
       inMap: inMap && !dockedMap,
       focusReading: _focusReading,
       hasMessages: !conv.isEmpty,
-      onSwitchToWork: showWorkSwitch
-          ? () {
-              _dismissFocus();
-              work.setMode(AppWorkspaceMode.work);
-            }
-          : null,
-      onPickWorkNode: showWorkSwitch
-          ? (anchorRect) {
-              _dismissFocus();
-              unawaited(
-                showWorkNodeSwitcherPopover(
-                  context,
-                  anchorRect: anchorRect,
-                  work: work,
-                  switchToWorkModeOnSelect: true,
-                ),
-              );
-            }
-          : null,
-      activeWorkNodeName: activeNode?.name,
-      activeWorkEngineLabel: WorkCodingEngine.resolve(activeNode?.defaultEngineId).shortName,
-      activeWorkNodeOnline: activeNodeOnline,
-      workNodeCount: work?.nodes.length ?? 0,
-      workBadgeCount: work?.totalPendingApprovals ?? 0,
-      workRunning: (work?.runningSessionCount ?? 0) > 0,
       enableWorkHandoff: work != null,
       onDrawer: wide
           ? null

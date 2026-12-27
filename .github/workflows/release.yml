@@ -369,7 +369,7 @@ jobs:
           set -euo pipefail
           export LC_ALL=C
 
-          PACK_VERSION="${VERSION}.0"
+          PACK_VERSION="${VERSION}"
           PACK_SERIAL=$(( BUILD * 100 ))
           CHANNEL="stable"
           if [[ "$PRERELEASE" == "true" ]]; then

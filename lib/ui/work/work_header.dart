@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/i18n.dart';
 import '../../work/work.dart';
+import '../chat/compact_popover.dart';
 import '../theme.dart';
 import '../widgets/desktop_layout.dart';
 import '../widgets/motion.dart';
@@ -9,8 +10,8 @@ import '../widgets/motion.dart';
 /// Visually isomorphic with [ChatHeader] for the Antigravity Work Mode stage.
 ///
 /// Features left sidebar/back button, center task title + Node/Engine/Repo/Branch
-/// context capsule, and right desktop quick actions, Chat-switch
-/// (`work-header-chat-switch`), New Task (`work-header-new`), and More overflow
+/// context capsule, and right desktop quick actions, Cloud computer picker
+/// (`work-header-node-picker`), New Work (`work-header-new`), and More overflow
 /// (`work-header-more`) controls.
 class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   const WorkHeader({
@@ -22,9 +23,9 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.connectionState,
     required this.hasSession,
     required this.inInspector,
-    required this.onSwitchToChat,
     required this.onNewSession,
     required this.onMenu,
+    this.onPickNode,
     this.engineLabel = 'Codex',
     this.onDrawer,
     this.onToggleSidebar,
@@ -40,7 +41,6 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     this.activeAgentCount = 0,
     this.onExport,
     this.onFork,
-    this.onTopUp,
   });
 
   final String title;
@@ -59,7 +59,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   final VoidCallback? onCloseInspector;
   final VoidCallback? onRename;
   final VoidCallback? onContextTap;
-  final VoidCallback onSwitchToChat;
+  final void Function(Rect anchorRect)? onPickNode;
   final VoidCallback onNewSession;
   final ValueChanged<String> onMenu;
   final int diffCount;
@@ -68,7 +68,6 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
   final int activeAgentCount;
   final VoidCallback? onExport;
   final VoidCallback? onFork;
-  final VoidCallback? onTopUp;
 
   @override
   Size get preferredSize => const Size.fromHeight(kToolbarHeight + 4);
@@ -303,16 +302,41 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                     const SizedBox(width: 6),
                   ],
                 ],
-                _WorkHeaderActionButton(
-                  key: const ValueKey('work-header-chat-switch'),
-                  tooltip: t('切回聊天', 'Switch to Chat'),
-                  onTap: () => _unfocusAnd(onSwitchToChat),
-                  child: Icon(Icons.chat_bubble_outline_rounded, size: 18.5, color: colors.onSurface),
-                ),
-                const SizedBox(width: 6),
+                if (onPickNode != null) ...[
+                  Builder(
+                    builder: (btnContext) => _WorkHeaderActionButton(
+                      key: const ValueKey('work-header-node-picker'),
+                      tooltip: t('选择云电脑', 'Select cloud computer'),
+                      onTap: () {
+                        FocusManager.instance.primaryFocus?.unfocus();
+                        onPickNode!(anchorRectOf(btnContext));
+                      },
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(Icons.dns_outlined, size: 18.5, color: colors.onSurface),
+                          Positioned(
+                            right: -2,
+                            top: -2,
+                            child: Container(
+                              width: 7.5,
+                              height: 7.5,
+                              decoration: BoxDecoration(
+                                color: dotColor,
+                                shape: BoxShape.circle,
+                                border: Border.all(color: mew.glassSurface, width: 1.2),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 _WorkHeaderActionButton(
                   key: const ValueKey('work-header-new'),
-                  tooltip: t('新建工作任务', 'New work task'),
+                  tooltip: t('新建工作', 'New work'),
                   onTap: () => _unfocusAnd(onNewSession),
                   child: Icon(Icons.add_task_rounded, size: 19, color: colors.primary),
                 ),
@@ -339,7 +363,6 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       if (hasSession) ...[
         ('export', Icons.ios_share_rounded, t('导出记录 (Markdown)', 'Export transcript (Markdown)'), false),
         ('fork', Icons.call_split_rounded, t('分叉任务 (Fork)', 'Fork task'), false),
-        ('topup', Icons.add_card_rounded, t('追加预算 (+USD)', 'Top up budget (+USD)'), false),
       ],
       (
         'inspector',
@@ -389,8 +412,6 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       onExport!();
     } else if (action == 'fork' && onFork != null) {
       onFork!();
-    } else if (action == 'topup' && onTopUp != null) {
-      onTopUp!();
     } else {
       onMenu(action);
     }

@@ -10,6 +10,13 @@ import '../../data/storage_manager.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import 'work_node_detail_page.dart';
+
+bool _isMetricsNotFoundError(String? err) {
+  if (err == null) return false;
+  final lower = err.toLowerCase();
+  return lower.contains('404') || lower.contains('not found') || lower.contains('server outdated');
+}
 
 WorkAppState? _maybeWatchWorkState(BuildContext context) {
   try {
@@ -149,6 +156,7 @@ class _WorkNodeMetricsCardState extends State<WorkNodeMetricsCard> {
   Timer? _timer;
   bool _live = true;
   bool _loading = false;
+  bool _upgrading = false;
   bool? _wasAutoFetchable;
   String? _error;
 
@@ -180,6 +188,22 @@ class _WorkNodeMetricsCardState extends State<WorkNodeMetricsCard> {
       _timer = Timer.periodic(_refreshInterval, (_) {
         if (mounted) unawaited(_refresh(silent: true));
       });
+    }
+  }
+
+  Future<void> _upgradeNode() async {
+    final work = _maybeReadWorkState(context);
+    if (work == null || _upgrading) return;
+    setState(() => _upgrading = true);
+    try {
+      await work.triggerNodeUpgrade(widget.nodeId, force: true);
+      if (!mounted) return;
+      toast(context, t('已下发远端热更任务，完成后将自动刷新监控', 'Remote upgrade started'));
+      await _refresh(force: true);
+    } catch (e) {
+      if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _upgrading = false);
     }
   }
 
@@ -364,7 +388,15 @@ class _WorkNodeMetricsCardState extends State<WorkNodeMetricsCard> {
               loading: _loading,
               isOnline: isOnline,
               error: _error,
+              upgrading: _upgrading,
               onRetry: () => unawaited(_refresh(force: true)),
+              onUpgrade: work == null ? null : () => unawaited(_upgradeNode()),
+              onOpenNodeDetail: work == null
+                  ? null
+                  : () => unawaited(
+                      Navigator.of(context)
+                          .push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: widget.nodeId))),
+                    ),
             )
           else ...[
             _GaugesSection(metrics: metrics),
@@ -449,18 +481,25 @@ class _EmptyTelemetryState extends StatelessWidget {
     required this.isOnline,
     required this.error,
     required this.onRetry,
+    this.upgrading = false,
+    this.onUpgrade,
+    this.onOpenNodeDetail,
   });
 
   final bool loading;
   final bool isOnline;
   final String? error;
   final VoidCallback onRetry;
+  final bool upgrading;
+  final VoidCallback? onUpgrade;
+  final VoidCallback? onOpenNodeDetail;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
 
     if (loading) {
       return Padding(
@@ -478,7 +517,87 @@ class _EmptyTelemetryState extends StatelessWidget {
       );
     }
 
-    final is404 = error != null && error!.contains('404');
+    if (_isMetricsNotFoundError(error)) {
+      return Container(
+        key: const ValueKey('metrics-upgrade-needed'),
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: mew.warning.withValues(alpha: dark ? 0.14 : 0.08),
+          borderRadius: MewRadius.rMd,
+          border: Border.all(color: mew.warning.withValues(alpha: 0.42), width: 0.9),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                IconBadge(Icons.system_update_alt_rounded, size: 36, iconSize: 19, color: mew.warning),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        t('需要升级远端服务器', 'Server upgrade required'),
+                        style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        t('缺少 GET /api/v1/node/metrics 接口', 'Missing GET /api/v1/node/metrics'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontFamily: 'monospace',
+                          color: mew.warning,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Text(
+              t(
+                '当前连接的云电脑运行较旧版本的 mewhubd，暂不支持实时系统监控接口（v2.2+）。请升级服务器拓展包后重试。',
+                'The connected node runs an older mewhubd without live telemetry API (GET /api/v1/node/metrics, v2.2+). Upgrade the server WorkPack to enable monitoring.',
+              ),
+              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (onUpgrade != null)
+                  FilledButton.icon(
+                    key: const ValueKey('metrics-upgrade-node-btn'),
+                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: upgrading ? null : onUpgrade,
+                    icon: upgrading
+                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.upgrade_rounded, size: 16),
+                    label: Text(t('立即更新服务器', 'Upgrade server now')),
+                  ),
+                if (onOpenNodeDetail != null)
+                  FilledButton.tonalIcon(
+                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                    onPressed: onOpenNodeDetail,
+                    icon: const Icon(Icons.tune_rounded, size: 15),
+                    label: Text(t('版本管理', 'Version & updates')),
+                  ),
+                OutlinedButton.icon(
+                  onPressed: onRetry,
+                  style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                  icon: const Icon(Icons.refresh_rounded, size: 15),
+                  label: Text(t('重试', 'Retry')),
+                ),
+              ],
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 18),
       decoration: BoxDecoration(
@@ -489,23 +608,17 @@ class _EmptyTelemetryState extends StatelessWidget {
       child: Column(
         children: [
           Icon(
-            is404
-                ? Icons.system_update_alt_rounded
-                : (isOnline ? Icons.monitor_heart_outlined : Icons.cloud_off_rounded),
+            isOnline ? Icons.monitor_heart_outlined : Icons.cloud_off_rounded,
             size: 28,
-            color: is404 ? mew.warning : scheme.onSurfaceVariant,
+            color: scheme.onSurfaceVariant,
           ),
           const SizedBox(height: 8),
           Text(
-            is404
-                ? t('远端节点版本较旧，不支持实时监控接口', 'Remote daemon is outdated and lacks metrics API')
-                : (error != null
-                      ? t('暂无法获取监控数据', 'Telemetry unavailable')
-                      : t('节点当前离线或暂无采样', 'Node offline — no metrics yet')),
+            error != null ? t('暂无法获取监控数据', 'Telemetry unavailable') : t('节点当前离线或暂无采样', 'Node offline — no metrics yet'),
             textAlign: TextAlign.center,
             style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
           ),
-          if (error != null && !is404) ...[
+          if (error != null) ...[
             const SizedBox(height: 4),
             Text(
               error!,

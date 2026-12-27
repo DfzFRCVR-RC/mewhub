@@ -571,29 +571,6 @@ class _WorkPageState extends State<WorkPage> {
     }
   }
 
-  Future<void> _topUpSessionBudget(WorkAppState work, WorkSessionController? controller) async {
-    _dismissFocus();
-    final node = work.activeNode;
-    final transport = node == null ? null : work.transportForNode(node.id);
-    if (controller == null || transport == null || !transport.isConnected) {
-      toast(context, t('节点离线，无法追加预算', 'Node offline; cannot top up budget'), error: true);
-      return;
-    }
-    final delta = await showDialog<double>(context: context, builder: (ctx) => const _BudgetTopUpDialog());
-    if (delta == null || delta <= 0 || !mounted) return;
-    try {
-      await transport.topUpSessionBudget(controller.session.id, delta);
-      if (mounted) {
-        toast(
-          context,
-          t('已追加 \$${delta.toStringAsFixed(2)} 任务预算', 'Added \$${delta.toStringAsFixed(2)} to session budget'),
-        );
-      }
-    } catch (e) {
-      if (mounted) toast(context, '$e', error: true);
-    }
-  }
-
   Future<void> _showKillSwitchSheet(WorkAppState work, WorkSessionController? controller) async {
     _dismissFocus();
     final level = await showModalBottomSheet<WorkKillSwitchLevel>(
@@ -997,8 +974,6 @@ class _WorkPageState extends State<WorkPage> {
         await _exportTranscriptMarkdown(work, controller);
       case 'fork':
         await _forkCurrentSession(work, controller);
-      case 'topup':
-        await _topUpSessionBudget(work, controller);
       case 'metrics':
         if (node != null) {
           unawaited(showNodeMetricsSheet(context, work: work, nodeId: node.id));
@@ -1103,7 +1078,10 @@ class _WorkPageState extends State<WorkPage> {
           onToggleSidebar: isTablet ? () => setState(() => _sidebarOpen = !_sidebarOpen) : null,
           sidebarOpen: _sidebarOpen,
           onContextTap: () => unawaited(Navigator.of(context).pushNamed('/work/pair')),
-          onSwitchToChat: () => work.setMode(AppWorkspaceMode.chat),
+          onPickNode: (_) {
+            _dismissFocus();
+            unawaited(Navigator.of(context).pushNamed('/work/pair'));
+          },
           onNewSession: () => unawaited(Navigator.of(context).pushNamed('/work/pair')),
           onMenu: (a) => unawaited(_handleHeaderMenu(work, null, a, hasPermanentInspector)),
         ),
@@ -1166,7 +1144,6 @@ class _WorkPageState extends State<WorkPage> {
           activeAgentCount: activeAgentCount,
           onExport: session == null ? null : () => unawaited(_exportTranscriptMarkdown(work, controller)),
           onFork: session == null ? null : () => unawaited(_forkCurrentSession(work, controller)),
-          onTopUp: session == null ? null : () => unawaited(_topUpSessionBudget(work, controller)),
           onDrawer: isTablet
               ? null
               : () {
@@ -1191,9 +1168,13 @@ class _WorkPageState extends State<WorkPage> {
                   if (next != null && mounted) await controller.rename(next.trim());
                 },
           onContextTap: () => unawaited(_showContextSheet(work, controller)),
-          onSwitchToChat: () {
+          onPickNode: (rect) {
             _dismissFocus();
-            work.setMode(AppWorkspaceMode.chat);
+            if (work.nodes.isEmpty) {
+              unawaited(Navigator.of(context).pushNamed('/work/pair'));
+            } else {
+              unawaited(showWorkNodeSwitcherPopover(context, anchorRect: rect, work: work));
+            }
           },
           onNewSession: () async {
             _dismissFocus();
@@ -1346,7 +1327,7 @@ class _WorkPageState extends State<WorkPage> {
     final topInset = MediaQuery.paddingOf(context).top + kToolbarHeight + 8;
     final showHydrating = controller != null && controller.isHydrating && entries.isEmpty;
     final updateProgress = work.updateProgressFor(activeNode.id);
-    final showLiveUpdate = updateProgress != null && !updateProgress.isTerminal;
+    final showLiveUpdate = updateProgress != null && updateProgress.stage != 'idle';
     final assessment = work.versionStatusFor(activeNode.id);
     final noticeKey = '${assessment.kind.name}:${assessment.serverVersion}:${assessment.cloudVersion}';
     final showVersionBanner =
@@ -1361,18 +1342,24 @@ class _WorkPageState extends State<WorkPage> {
           MewReadableColumn(
             maxWidth: kReadableWorkMaxWidth,
             child: _WorkTelemetryBar(
+              approvalPolicy: approvalPolicy,
               executionTier: executionTier,
               activeAgentCount: activeAgentCount,
               isRunning: isRunning,
-              reasoningEffort: reasoningEffort,
               skillCount: work.activeSkills.length,
               filesChanged: filesChanged,
               additions: additions,
               deletions: deletions,
               gitBranch: gitBranch,
               showGitPill: !isNoProject,
+              onPolicyChanged: (policy) {
+                if (controller != null) {
+                  unawaited(controller.updateApprovalPolicy(policy));
+                } else {
+                  unawaited(work.saveNode(activeNode.copyWith(defaultApprovalPolicy: policy)));
+                }
+              },
               onOpenAgents: () => unawaited(showAgentsInspectorSheet(context, work: work, controller: controller)),
-              onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
               onOpenSkills: () => unawaited(_openSkillsManager(work, workspacePath)),
               onOpenDiff: () => unawaited(_openDiffReviewer(work, controller, diffs, null, hasPermanentInspector)),
               onOpenGit: () {
@@ -1384,7 +1371,10 @@ class _WorkPageState extends State<WorkPage> {
           if (showLiveUpdate)
             MewReadableColumn(
               maxWidth: kReadableWorkMaxWidth,
-              child: _LiveUpdateBanner(progress: updateProgress),
+              child: _LiveUpdateBanner(
+                progress: updateProgress,
+                onDismiss: () => work.dismissUpdateProgress(activeNode.id),
+              ),
             )
           else if (showVersionBanner)
             MewReadableColumn(
@@ -1467,28 +1457,15 @@ class _WorkPageState extends State<WorkPage> {
               engineLabel: engineLabel,
               modelLabel: _resolveModelDisplay(context, controller, activeNode),
               pendingOutbox: outbox,
-              diffCount: filesChanged > 0 ? filesChanged : diffs.length,
-              filesChanged: filesChanged,
-              additions: additions,
-              deletions: deletions,
               sendOnEnter: sendOnEnter,
               onSend: (text) => _sendPrompt(work, text),
               onSteer: (text) => _steerTurn(work, text),
               onKillSwitch: () => unawaited(_showKillSwitchSheet(work, controller)),
-              onPolicyChanged: (policy) {
-                if (controller != null) {
-                  unawaited(controller.updateApprovalPolicy(policy));
-                } else {
-                  unawaited(work.saveNode(activeNode.copyWith(defaultApprovalPolicy: policy)));
-                }
-              },
               onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
               onExecutionTierChanged: (tier) => unawaited(_updateExecutionTier(work, controller, activeNode, tier)),
               onPickModel: () => unawaited(_pickModel(work, controller)),
-              onOpenSkills: () => unawaited(_openSkillsManager(work, workspacePath)),
               onFlushOutbox: controller == null ? null : () => unawaited(controller.flushOutbox()),
               onCancelOutbox: controller == null ? null : (id) => unawaited(controller.cancelQueuedCommand(id)),
-              onOpenInspector: hasPermanentInspector ? null : () => setState(() => _inspectorOpen = true),
             ),
           ),
         ],
@@ -1718,40 +1695,94 @@ class _WorkPageState extends State<WorkPage> {
   }
 }
 
+const Color _kTelemetryBypassTint = Color(0xFFD9532F);
+
 class _WorkTelemetryBar extends StatelessWidget {
   const _WorkTelemetryBar({
+    required this.approvalPolicy,
     required this.executionTier,
     required this.activeAgentCount,
     required this.isRunning,
-    required this.reasoningEffort,
     required this.skillCount,
     required this.filesChanged,
     required this.additions,
     required this.deletions,
     required this.gitBranch,
     required this.showGitPill,
+    required this.onPolicyChanged,
     required this.onOpenAgents,
-    required this.onReasoningChanged,
     required this.onOpenSkills,
     required this.onOpenDiff,
     required this.onOpenGit,
   });
 
+  final WorkApprovalPolicy approvalPolicy;
   final WorkExecutionTier executionTier;
   final int activeAgentCount;
   final bool isRunning;
-  final WorkReasoningEffort reasoningEffort;
   final int skillCount;
   final int filesChanged;
   final int additions;
   final int deletions;
   final String gitBranch;
   final bool showGitPill;
+  final ValueChanged<WorkApprovalPolicy> onPolicyChanged;
   final VoidCallback onOpenAgents;
-  final ValueChanged<WorkReasoningEffort> onReasoningChanged;
   final VoidCallback onOpenSkills;
   final VoidCallback onOpenDiff;
   final VoidCallback onOpenGit;
+
+  Future<void> _handlePolicySelected(BuildContext context, WorkApprovalPolicy policy) async {
+    if (policy == approvalPolicy) return;
+    if (policy == WorkApprovalPolicy.fullBypass) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      final ok = await confirm(
+        context,
+        t('启用「完全放行」模式？', 'Enable Full Bypass mode?'),
+        message: t(
+          '警告：L0–L3 所有文件修改、Shell 命令和危险操作都将直接自动执行，不再弹窗审批。请仅在受信任的隔离环境中使用。',
+          'Warning: All L0–L3 file edits and commands will execute automatically without asking for approval. Use only in trusted isolated environments.',
+        ),
+        ok: t('确认完全放行', 'Enable Full Bypass'),
+        destructive: true,
+      );
+      if (!ok || !context.mounted) return;
+    }
+    onPolicyChanged(policy);
+  }
+
+  List<MewDropdownOption<WorkApprovalPolicy>> _policyOptions(ColorScheme scheme, MewThemeColors mew) => [
+    MewDropdownOption(
+      value: WorkApprovalPolicy.plan,
+      label: t('规划', 'Plan'),
+      subtitle: t('仅分析与生成计划，不改动文件', 'Plan only without editing files'),
+      icon: Icons.architecture_rounded,
+      accentColor: scheme.tertiary,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.ask,
+      label: t('审批', 'Ask'),
+      subtitle: t('L0 只读放行，L1–L3 需确认（推荐）', 'Auto L0; confirm L1–L3'),
+      icon: Icons.verified_user_outlined,
+      accentColor: scheme.primary,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.sandboxAuto,
+      label: t('自动', 'Auto'),
+      subtitle: t('沙盒放行 L0–L1，高危仍审批', 'Auto L0–L1 inside sandbox'),
+      icon: Icons.bolt_rounded,
+      accentColor: mew.success,
+    ),
+    MewDropdownOption(
+      value: WorkApprovalPolicy.fullBypass,
+      label: t('完全放行', 'Full Bypass'),
+      subtitle: t('L0–L3 全部自动执行，不弹窗审批', 'Auto-run L0–L3 without prompting'),
+      icon: Icons.gpp_maybe_rounded,
+      badge: t('高危', 'Risk'),
+      accentColor: _kTelemetryBypassTint,
+      dividerBefore: true,
+    ),
+  ];
 
   @override
   Widget build(BuildContext context) {
@@ -1759,9 +1790,14 @@ class _WorkTelemetryBar extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final effectiveEffort = WorkReasoningEffort.effective(reasoningEffort, executionTier);
-    final isUltra = effectiveEffort.isUltra;
+    final isUltra = executionTier == WorkExecutionTier.ultra;
     const ultraAccent = Color(0xFFB35F2C);
+    final policyTint = switch (approvalPolicy) {
+      WorkApprovalPolicy.plan => scheme.tertiary,
+      WorkApprovalPolicy.ask => scheme.primary,
+      WorkApprovalPolicy.sandboxAuto => mew.success,
+      WorkApprovalPolicy.fullBypass => _kTelemetryBypassTint,
+    };
     final agentLabel = isUltra
         ? (activeAgentCount > 0 ? t('✦ $activeAgentCount 智能体', '✦ $activeAgentCount agents') : t('✦ 智能体', '✦ Agents'))
         : (activeAgentCount > 0 ? t('智能体 ($activeAgentCount)', 'Agents ($activeAgentCount)') : t('智能体', 'Agents'));
@@ -1776,7 +1812,19 @@ class _WorkTelemetryBar extends StatelessWidget {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            // 1. Subagents Count Pill
+            // 1. Approval Policy Pill
+            MewDropdownButton<WorkApprovalPolicy>(
+              key: const ValueKey('work-policy-pill'),
+              value: approvalPolicy,
+              options: _policyOptions(scheme, mew),
+              compact: true,
+              tint: policyTint,
+              title: t('审批策略', 'Approval policy'),
+              maxPopoverWidth: 268,
+              onChanged: (policy) => unawaited(_handlePolicySelected(context, policy)),
+            ),
+            const SizedBox(width: 6),
+            // 2. Subagents Count Pill
             Material(
               color: isUltra ? ultraAccent.withValues(alpha: dark ? 0.22 : 0.13) : mew.glassSurface,
               shape: StadiumBorder(
@@ -1810,28 +1858,6 @@ class _WorkTelemetryBar extends StatelessWidget {
                   ),
                 ),
               ),
-            ),
-            const SizedBox(width: 6),
-            // 2. Unified 6-Level Reasoning Effort Pill
-            MewDropdownButton<WorkReasoningEffort>(
-              key: const ValueKey('work-reasoning-pill'),
-              value: effectiveEffort,
-              compact: true,
-              leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-              tint: isUltra ? ultraAccent : scheme.tertiary,
-              title: null,
-              maxPopoverWidth: 268,
-              options: [
-                for (final effort in WorkReasoningEffort.values)
-                  MewDropdownOption(
-                    value: effort,
-                    label: effort.label,
-                    subtitle: t(effort.descZh, effort.descEn),
-                    icon: effort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                    accentColor: effort.isUltra ? ultraAccent : null,
-                  ),
-              ],
-              onChanged: onReasoningChanged,
             ),
             const SizedBox(width: 6),
             // 3. Skills Pill
@@ -2040,139 +2066,119 @@ class _HydratingHistoryCard extends StatelessWidget {
   }
 }
 
-class _BudgetTopUpDialog extends StatefulWidget {
-  const _BudgetTopUpDialog();
-
-  @override
-  State<_BudgetTopUpDialog> createState() => _BudgetTopUpDialogState();
-}
-
-class _BudgetTopUpDialogState extends State<_BudgetTopUpDialog> {
-  final _ctrl = TextEditingController(text: '5');
-  String? _error;
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final val = double.tryParse(_ctrl.text.trim());
-    if (val == null || val <= 0) {
-      setState(() => _error = t('请输入大于 0 的美元金额', 'Enter a USD amount greater than 0'));
-      return;
-    }
-    Navigator.of(context).pop(val);
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(t('追加任务预算 (+USD)', 'Top Up Session Budget (+USD)')),
-    content: Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: [
-            for (final preset in ['2', '5', '10', '20'])
-              ChoiceChip(
-                selected: _ctrl.text.trim() == preset,
-                label: Text('+\$$preset'),
-                onSelected: (_) => setState(() {
-                  _ctrl.text = preset;
-                  _error = null;
-                }),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _ctrl,
-          autofocus: false,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: InputDecoration(
-            prefixText: '\$ ',
-            labelText: t('追加金额 (USD)', 'Delta (USD)'),
-            errorText: _error,
-            isDense: true,
-          ),
-        ),
-      ],
-    ),
-    actions: [
-      TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(t('取消', 'Cancel'))),
-      FilledButton(onPressed: _submit, child: Text(t('确认追加', 'Top Up'))),
-    ],
-  );
-}
-
 class _LiveUpdateBanner extends StatelessWidget {
-  const _LiveUpdateBanner({required this.progress});
+  const _LiveUpdateBanner({required this.progress, required this.onDismiss});
 
   final WorkUpdateProgress progress;
+  final VoidCallback onDismiss;
+
+  String _stageLabel(String stage) => switch (stage.trim().toLowerCase()) {
+    'checking' => t('检查中', 'Checking'),
+    'downloading' => t('下载中', 'Downloading'),
+    'verifying' => t('校验中', 'Verifying'),
+    'extracting' => t('解压中', 'Extracting'),
+    'draining' => t('排空任务', 'Draining'),
+    'switching' => t('切换版本', 'Switching'),
+    'restarting' => t('正在重启', 'Restarting'),
+    'uploading_from_phone' => t('上传中', 'Uploading'),
+    'completed' || 'updated' || 'confirmed' => t('已完成', 'Completed'),
+    'failed' || 'error' => t('失败', 'Failed'),
+    'rolled_back' => t('已回滚', 'Rolled back'),
+    _ => stage.trim(),
+  };
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
     final pct = (progress.progress.clamp(0.0, 1.0) * 100).round();
-    final ver = progress.version.trim().isNotEmpty ? ' v${progress.version.trim()}' : '';
-    final label = t('正在更新服务器$ver · $pct%', 'Updating server$ver · $pct%');
+    final cleanVer = formatCleanWorkVersion(progress.version);
+    final verSuffix = cleanVer.isNotEmpty ? ' $cleanVer' : '';
+
+    final isSuccess = progress.isSuccess;
+    final isFailure = progress.isFailure;
+    final accent = isSuccess ? mew.success : (isFailure ? scheme.error : scheme.primary);
+    final label = isSuccess
+        ? t('已更新至$verSuffix', 'Updated to$verSuffix')
+        : isFailure
+        ? (progress.error.trim().isNotEmpty ? progress.error.trim() : t('服务器更新失败', 'Server update failed'))
+        : t('正在更新服务器$verSuffix · $pct%', 'Updating server$verSuffix · $pct%');
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
       child: Container(
         key: const ValueKey('work-live-update-banner'),
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+        padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
         decoration: BoxDecoration(
-          color: scheme.primary.withValues(alpha: 0.10),
+          color: accent.withValues(alpha: 0.11),
           borderRadius: MewRadius.rMd,
-          border: Border.all(color: scheme.primary.withValues(alpha: 0.30), width: 0.8),
+          border: Border.all(color: accent.withValues(alpha: 0.34), width: 0.8),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Row(
+              crossAxisAlignment: isFailure ? CrossAxisAlignment.start : CrossAxisAlignment.center,
               children: [
-                SizedBox(
-                  width: 13,
-                  height: 13,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary),
-                ),
+                if (isSuccess)
+                  Icon(Icons.check_circle_rounded, size: 16, color: accent)
+                else if (isFailure)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(Icons.error_outline_rounded, size: 16, color: accent),
+                  )
+                else
+                  SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2, color: accent)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     label,
-                    maxLines: 1,
+                    maxLines: isFailure ? 3 : 1,
                     overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.labelSmall?.copyWith(
                       fontWeight: FontWeight.w700,
                       color: scheme.onSurface,
+                      height: isFailure ? 1.3 : null,
                       fontFeatures: const [FontFeature.tabularFigures()],
                     ),
                   ),
                 ),
-                if (progress.stage.trim().isNotEmpty)
+                if (!isSuccess && !isFailure && progress.stage.trim().isNotEmpty) ...[
+                  const SizedBox(width: 6),
                   Text(
-                    progress.stage.trim(),
+                    _stageLabel(progress.stage),
                     style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, fontSize: 10.2),
                   ),
+                ],
+                IconButton(
+                  key: const ValueKey('work-live-update-dismiss'),
+                  tooltip: t('关闭提示', 'Dismiss'),
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints.tightFor(width: 26, height: 26),
+                  padding: EdgeInsets.zero,
+                  iconSize: 15,
+                  onPressed: onDismiss,
+                  icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant),
+                ),
               ],
             ),
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: MewRadius.rPill,
-              child: LinearProgressIndicator(
-                minHeight: 4,
-                value: progress.progress > 0 ? progress.progress.clamp(0.0, 1.0) : null,
-                backgroundColor: scheme.primary.withValues(alpha: 0.15),
-                color: scheme.primary,
+            if (!isSuccess && !isFailure) ...[
+              const SizedBox(height: 6),
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: ClipRRect(
+                  borderRadius: MewRadius.rPill,
+                  child: LinearProgressIndicator(
+                    minHeight: 4,
+                    value: progress.progress > 0 ? progress.progress.clamp(0.0, 1.0) : null,
+                    backgroundColor: accent.withValues(alpha: 0.15),
+                    color: accent,
+                  ),
+                ),
               ),
-            ),
+            ],
           ],
         ),
       ),

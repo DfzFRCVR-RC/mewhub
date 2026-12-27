@@ -283,12 +283,13 @@ func TestEndToEndAuthE2EESyncSessionTurnApprovalAndWipe(t *testing.T) {
 }
 
 type recordingWorker struct {
-	providerID string
-	modelID    string
-	closed     bool
-	resumed    []string
-	turns      []engine.TurnRequest
-	threadID   string
+	providerID   string
+	modelID      string
+	sessionToken string
+	closed       bool
+	resumed      []string
+	turns        []engine.TurnRequest
+	threadID     string
 }
 
 func (w *recordingWorker) EngineID() string { return "rec" }
@@ -325,7 +326,7 @@ func (a *recordingAdapter) Capabilities() engine.EngineCapabilities {
 	return engine.EngineCapabilities{ID: "rec", Name: "Recorder", Available: true}
 }
 func (a *recordingAdapter) StartWorker(_ context.Context, cfg engine.LaunchConfig, _ engine.Callbacks) (engine.Worker, error) {
-	w := &recordingWorker{providerID: cfg.ProviderID, modelID: cfg.ModelID}
+	w := &recordingWorker{providerID: cfg.ProviderID, modelID: cfg.ModelID, sessionToken: cfg.SessionToken}
 	a.workers = append(a.workers, w)
 	return w, nil
 }
@@ -1720,5 +1721,145 @@ func TestE2EEMultiDeviceSyncMergeInventoryAndReplace(t *testing.T) {
 	}
 	if _, ok := vaultStore.GetProvider("uuid-a"); ok {
 		t.Fatal("expected uuid-a to be removed after ?mode=replace")
+	}
+}
+
+func TestAdminUpgradeRollbackRestartAndUnlimitedBudget(t *testing.T) {
+	now := time.Now().UTC()
+	tarBytes, tarSHA := buildHTTPTestTarGz(t, map[string]string{
+		"pack.json":   `{"pack_version":"2.2.1","pack_serial":2200100,"codex_version":"0.180.0"}`,
+		"bin/mewhubd": "http-v221",
+	})
+
+	var manifestBytes []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "workpack-manifest.json"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(manifestBytes)
+		case strings.HasSuffix(r.URL.Path, ".tar.gz"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	manifest := updater.PackManifest{
+		ManifestVersion: 1,
+		PackVersion:     "2.2.1",
+		PackSerial:      2200100,
+		Channel:         "stable",
+		ReleasedAt:      now.Format(time.RFC3339),
+		ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		CodexVersion:    "0.180.0",
+		Compat:          updater.PackCompat{MinAppVersion: "2.2.0", ProtocolVersion: 1, SchemaVersion: 3},
+		Artifacts: map[string]updater.PackArtifact{
+			"linux-x86_64":  {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"linux-arm64":   {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"darwin-arm64":  {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"darwin-x86_64": {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+		},
+	}
+	manifestBytes, _ = json.Marshal(manifest)
+
+	homeDir := t.TempDir()
+	relV1 := filepath.Join(homeDir, "releases", "2.2.0")
+	if err := os.MkdirAll(filepath.Join(relV1, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir v1: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(relV1, "bin", "mewhubd"), []byte("v220"), 0o755); err != nil {
+		t.Fatalf("write v1: %v", err)
+	}
+	if err := os.Symlink(relV1, filepath.Join(homeDir, "current")); err != nil {
+		t.Fatalf("symlink v1: %v", err)
+	}
+
+	restartCh := make(chan string, 4)
+	upd := updater.NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+	upd.SetBaseURLForTest(srv.URL)
+	upd.SetOnRestartRequested(func(reason string) {
+		restartCh <- reason
+	})
+
+	_, apiSrv, _, _, doAuthed := setupUpdaterTestServer(t, upd)
+
+	// 1. POST /api/v1/admin/upgrade returns 200 with restarting=true and fires admin_upgrade callback.
+	upRes := doAuthed(http.MethodPost, "/api/v1/admin/upgrade", []byte(`{}`))
+	defer upRes.Body.Close()
+	if upRes.StatusCode != http.StatusOK {
+		t.Fatalf("admin upgrade status=%d, want 200", upRes.StatusCode)
+	}
+	var upOut map[string]any
+	if err := json.NewDecoder(upRes.Body).Decode(&upOut); err != nil {
+		t.Fatalf("decode upgrade response: %v", err)
+	}
+	if upOut["ok"] != true || upOut["restarting"] != true {
+		t.Fatalf("expected ok=true and restarting=true on upgrade, got %+v", upOut)
+	}
+	select {
+	case reason := <-restartCh:
+		if reason != "admin_upgrade" {
+			t.Fatalf("expected admin_upgrade, got %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for admin_upgrade restart callback")
+	}
+
+	// 2. POST /api/v1/admin/rollback returns 200 with restarting=true and fires admin_rollback callback.
+	rbRes := doAuthed(http.MethodPost, "/api/v1/admin/rollback", nil)
+	defer rbRes.Body.Close()
+	if rbRes.StatusCode != http.StatusOK {
+		t.Fatalf("admin rollback status=%d, want 200", rbRes.StatusCode)
+	}
+	var rbOut map[string]any
+	if err := json.NewDecoder(rbRes.Body).Decode(&rbOut); err != nil {
+		t.Fatalf("decode rollback response: %v", err)
+	}
+	if rbOut["ok"] != true || rbOut["restarting"] != true || rbOut["restored_version"] != "2.2.0" {
+		t.Fatalf("unexpected rollback response: %+v", rbOut)
+	}
+	select {
+	case reason := <-restartCh:
+		if reason != "admin_rollback" {
+			t.Fatalf("expected admin_rollback, got %q", reason)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for admin_rollback restart callback")
+	}
+
+	// 3. Default minted session token has zeroed unlimited BudgetPolicy{} (no $5/$25 cap).
+	tokMgr := vault.NewTokenManager()
+	recAdapter := &recordingAdapter{}
+	apiSrv.tokens = tokMgr
+	apiSrv.engines.Register(recAdapter)
+
+	sessRes := doAuthed(http.MethodPost, "/api/v1/sessions", []byte(`{"workspace_id":"_none","engine_id":"rec"}`))
+	defer sessRes.Body.Close()
+	if sessRes.StatusCode != http.StatusCreated {
+		t.Fatalf("create session status=%d", sessRes.StatusCode)
+	}
+	var sess protocol.Session
+	if err := json.NewDecoder(sessRes.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	turnRes := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"hello budget"}`))
+	defer turnRes.Body.Close()
+	if turnRes.StatusCode != http.StatusAccepted {
+		t.Fatalf("start turn status=%d", turnRes.StatusCode)
+	}
+	if len(recAdapter.workers) != 1 || recAdapter.workers[0].sessionToken == "" {
+		t.Fatalf("expected recording worker with minted session token, got %+v", recAdapter.workers)
+	}
+	scope, ok := tokMgr.Validate(recAdapter.workers[0].sessionToken)
+	if !ok {
+		t.Fatal("expected minted session token to validate")
+	}
+	if scope.Budget != (vault.BudgetPolicy{}) {
+		t.Fatalf("expected zeroed unlimited BudgetPolicy{}, got %+v", scope.Budget)
+	}
+	if err := tokMgr.RecordUsage(sess.SessionID, 5_000_000, 0, 5_000_000, 500.0); err != nil {
+		t.Fatalf("expected unlimited default session budget to allow $500 usage, got %v", err)
 	}
 }

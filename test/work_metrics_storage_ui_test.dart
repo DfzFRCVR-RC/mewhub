@@ -61,6 +61,9 @@ class _FakeWorkAppState extends WorkAppState {
     this.initialOverview,
     this.initialPolicy = const WorkUpdatePolicy(),
     this.initialPackStatus,
+    this.initialUpdateProgress,
+    this.metricsError,
+    this.storageError,
     this.fakeTransport,
   });
 
@@ -69,9 +72,13 @@ class _FakeWorkAppState extends WorkAppState {
   WorkStorageOverview? initialOverview;
   WorkUpdatePolicy initialPolicy;
   WorkPackStatus? initialPackStatus;
+  WorkUpdateProgress? initialUpdateProgress;
+  Object? metricsError;
+  Object? storageError;
   final WorkTransportClient? fakeTransport;
 
   int upgradeCallCount = 0;
+  bool? lastUpgradeForce;
   int checkUpdateCallCount = 0;
   WorkUpdatePolicy? lastSavedPolicy;
   String? lastCleanedWorkspace;
@@ -115,6 +122,9 @@ class _FakeWorkAppState extends WorkAppState {
   WorkPackStatus? packStatusFor(String nodeId) => initialPackStatus;
 
   @override
+  WorkUpdateProgress? updateProgressFor(String nodeId) => initialUpdateProgress;
+
+  @override
   WorkVersionAssessment versionStatusFor(String nodeId) {
     final pack = initialPackStatus;
     final node = _mutableNodes.where((n) => n.id == nodeId).firstOrNull;
@@ -128,6 +138,7 @@ class _FakeWorkAppState extends WorkAppState {
 
   @override
   Future<WorkNodeMetrics> fetchNodeMetrics(String nodeId) async {
+    if (metricsError != null) throw metricsError!;
     final metrics = initialMetrics;
     if (metrics == null) throw StateError('offline');
     return metrics;
@@ -135,6 +146,7 @@ class _FakeWorkAppState extends WorkAppState {
 
   @override
   Future<WorkStorageOverview> fetchStorageOverview(String nodeId) async {
+    if (storageError != null) throw storageError!;
     final ov = initialOverview;
     if (ov == null) throw StateError('no overview');
     return ov;
@@ -239,6 +251,7 @@ class _FakeWorkAppState extends WorkAppState {
     String? targetVersion,
   }) async {
     upgradeCallCount++;
+    lastUpgradeForce = force;
   }
 
   @override
@@ -549,6 +562,16 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
+    // Pill-clipped segmented tabs replace raw Material TabBar
+    final segmentedTabs = find.byKey(const ValueKey('storage-segmented-tabs'));
+    expect(segmentedTabs, findsOneWidget);
+    final tabInkWells = tester.widgetList<InkWell>(find.descendant(of: segmentedTabs, matching: find.byType(InkWell)));
+    expect(tabInkWells.length, 3);
+    for (final inkWell in tabInkWells) {
+      expect(inkWell.borderRadius, MewRadius.rPill);
+    }
+    expect(find.descendant(of: segmentedTabs, matching: find.byType(TabBar)), findsNothing);
+
     // Tab 0: Workspaces
     expect(find.byType(PieChart), findsOneWidget);
     expect(find.text('mewhub-app'), findsOneWidget);
@@ -590,7 +613,116 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('WorkNodeDetailPage shows version mismatch banner, auto-update policy, and unified 6-level effort', (
+  testWidgets('DataManagementPage shows upgrade card on HTTP 404 in Workspaces and Scratch tabs', (tester) async {
+    final h = await tester.runAsync(_createTestHarness);
+    final work = _FakeWorkAppState(
+      store: h!.store,
+      db: h.db,
+      initialNodes: [_sampleNode()],
+      storageError: ApiException('Not found', status: 404),
+    )..seed();
+
+    addTearDown(() async {
+      work.dispose();
+      await tester.runAsync(() async {
+        h.app.dispose();
+        await h.db.close();
+        if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+      });
+    });
+
+    tester.view.physicalSize = const Size(1200, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(_wrapApp(store: h.store, app: h.app, work: work, child: const DataManagementPage()));
+    await _pumpUntil(
+      tester,
+      () =>
+          find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isNotEmpty &&
+          find.byType(CircularProgressIndicator).evaluate().isEmpty,
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-open-node-detail-btn')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('storage-upgrade-node-btn')));
+    await _pumpUntil(
+      tester,
+      () => work.upgradeCallCount == 1 && find.byType(CircularProgressIndicator).evaluate().isEmpty,
+    );
+    await tester.pumpAndSettle();
+    expect(work.upgradeCallCount, 1);
+    expect(work.lastUpgradeForce, isTrue);
+
+    // Switch to Scratch tab: also renders upgrade card on 404
+    await tester.tap(find.text('无项目缓存'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('storage-remote-upgrade-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('storage-upgrade-node-btn')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Non-404 network error renders generic error card instead
+    work.storageError = StateError('connection refused');
+    await tester.tap(find.text('重试'));
+    await _pumpUntil(
+      tester,
+      () =>
+          find.byKey(const ValueKey('storage-remote-upgrade-card')).evaluate().isEmpty &&
+          find.byType(CircularProgressIndicator).evaluate().isEmpty,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('无法读取无项目缓存'), findsOneWidget);
+  });
+
+  testWidgets('WorkNodeMetricsCard shows upgrade-needed state on HTTP 404', (tester) async {
+    final h = await tester.runAsync(_createTestHarness);
+    final work = _FakeWorkAppState(
+      store: h!.store,
+      db: h.db,
+      initialNodes: [_sampleNode()],
+      metricsError: ApiException('Not found', status: 404),
+    )..seed();
+
+    addTearDown(() async {
+      work.dispose();
+      await tester.runAsync(() async {
+        h.app.dispose();
+        await h.db.close();
+        if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+      });
+    });
+
+    await tester.pumpWidget(
+      _wrapApp(
+        store: h.store,
+        app: h.app,
+        work: work,
+        child: const Scaffold(
+          body: SingleChildScrollView(
+            padding: EdgeInsets.all(16),
+            child: WorkNodeMetricsCard(nodeId: 'node-1'),
+          ),
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () => find.byKey(const ValueKey('metrics-upgrade-needed')).evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('metrics-upgrade-needed')), findsOneWidget);
+    expect(find.byKey(const ValueKey('metrics-upgrade-node-btn')), findsOneWidget);
+    expect(find.text('版本管理'), findsOneWidget);
+    expect(find.text('重试'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('metrics-upgrade-node-btn')));
+    await tester.pumpAndSettle();
+    expect(work.upgradeCallCount, 1);
+    expect(work.lastUpgradeForce, isTrue);
+  });
+
+  testWidgets('WorkNodeDetailPage elevates version management, removes budgets, and renders clean terminal progress', (
     tester,
   ) async {
     final h = await tester.runAsync(_createTestHarness);
@@ -602,14 +734,15 @@ void main() {
       initialMetrics: _sampleMetrics(),
       initialPolicy: const WorkUpdatePolicy(autoCheckEnabled: true, autoApplyEnabled: false, checkIntervalHours: 24),
       initialPackStatus: WorkPackStatus(
-        currentVersion: '2.1.0',
-        availableVersion: '2.2.0',
+        currentVersion: '2.1.0.0',
+        availableVersion: '2.2.0.0',
         updateAvailable: true,
         etag: '"abc"',
         lastCheckAtMs: DateTime(2026, 12, 26, 10, 0).millisecondsSinceEpoch,
         nextCheckAtMs: DateTime(2026, 12, 27, 10, 0).millisecondsSinceEpoch,
         rateLimitedUntilMs: futureCooldown,
       ),
+      initialUpdateProgress: const WorkUpdateProgress(stage: 'completed', progress: 1.0, version: '2.2.1.0'),
     )..seed();
 
     addTearDown(() async {
@@ -640,7 +773,28 @@ void main() {
     expect(find.byKey(const ValueKey('node-detail-storage-tile')), findsOneWidget);
 
     final mainScrollable = find.byType(Scrollable).first;
-    // Scroll down to WorkPack & Effort sections
+    // Scroll down to elevated Version Management card
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('node-detail-check-update-btn')),
+      300,
+      scrollable: mainScrollable,
+    );
+    await tester.pump();
+    expect(find.byKey(const ValueKey('node-detail-check-update-btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('node-detail-remote-upgrade-btn')), findsOneWidget);
+    expect(find.text('v2.1.0'), findsWidgets);
+    expect(find.text('v2.2.0'), findsWidgets);
+    expect(find.text('v2.1.0.0'), findsNothing);
+    expect(find.text('v2.2.0.0'), findsNothing);
+    expect(find.text('v2.2.1.0'), findsNothing);
+    expect(find.text('服务器已更新至 v2.2.1'), findsOneWidget);
+    expect(find.text('100%'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('node-detail-check-update-btn')));
+    await tester.pumpAndSettle();
+    expect(work.checkUpdateCallCount, 1);
+
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('node-detail-version-mismatch-banner')),
       300,
@@ -660,6 +814,9 @@ void main() {
       scrollable: mainScrollable,
     );
     await tester.pump();
+    expect(find.text('Codex 策略与默认档位'), findsOneWidget);
+    expect(find.byKey(const ValueKey('node-detail-turn-budget-field')), findsNothing);
+    expect(find.byKey(const ValueKey('node-detail-daily-budget-field')), findsNothing);
     expect(find.byType(SegmentedButton<WorkExecutionTier>), findsNothing);
     expect(find.byKey(const ValueKey('node-detail-coding-engines-tile')), findsOneWidget);
     expect(find.text('Codex'), findsWidgets);

@@ -127,9 +127,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('WorkspaceShell toggles Chat <-> Work via header >_ and sidebar pill while preserving drafts', (
-    tester,
-  ) async {
+  testWidgets('WorkspaceShell toggles Chat <-> Work strictly via sidebar while preserving drafts', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -142,22 +140,49 @@ void main() {
     await tester.enterText(chatInput, 'Draft survives mode switch');
     await _frames(tester, 5);
 
-    // Switch to Work Mode via top-right >_ icon.
-    expect(find.byKey(const ValueKey('chat-header-work-switch')), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('chat-header-work-switch')));
+    // Top-right quick-switch button is removed from ChatHeader.
+    expect(find.byKey(const ValueKey('chat-header-work-switch')), findsNothing);
+    expect(find.byKey(const ValueKey('chat-header-work-node-picker')), findsNothing);
+
+    // Open drawer, verify prominent 新建聊天 CTA, and switch to Work Mode via sidebar pill.
+    await tester.tap(find.byKey(const ValueKey('chat-header-drawer')));
     await _frames(tester, 10);
+    expect(find.byKey(const ValueKey('chat-drawer-new-chat')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('sidebar-mode-work')));
+    await _frames(tester, 8);
+    expect(find.byKey(const ValueKey('work-drawer-new-session')), findsOneWidget);
+    tester
+        .state<ScaffoldState>(
+          find.ancestor(of: find.byKey(const ValueKey('sidebar-mode-work')), matching: find.byType(Scaffold)).first,
+        )
+        .closeDrawer();
+    await _frames(tester, 20);
 
     expect(work.isWorkMode, isTrue);
     expect(find.byType(WorkOnboardingCard), findsOneWidget);
     expect(find.byType(WorkInstallGuideCard), findsOneWidget);
     expect(find.byKey(const ValueKey('work-onboarding-connect')), findsOneWidget);
 
-    // Switch back to Chat Mode via WorkHeader button.
-    await tester.tap(find.byKey(const ValueKey('work-header-chat-switch')));
+    // WorkHeader has cloud-computer picker instead of Chat switch button.
+    expect(find.byKey(const ValueKey('work-header-chat-switch')), findsNothing);
+    expect(find.byKey(const ValueKey('work-header-node-picker')), findsOneWidget);
+
+    // Switch back to Chat Mode via sidebar pill.
+    await tester.tap(find.byKey(const ValueKey('work-header-drawer')));
+    await _frames(tester, 15);
+    await tester.tap(find.byKey(const ValueKey('sidebar-mode-chat')));
     await _frames(tester, 10);
+    tester
+        .state<ScaffoldState>(
+          find.ancestor(of: find.byKey(const ValueKey('sidebar-mode-chat')), matching: find.byType(Scaffold)).first,
+        )
+        .closeDrawer();
+    await _frames(tester, 20);
 
     expect(work.isWorkMode, isFalse);
     expect(find.text('Draft survives mode switch'), findsOneWidget);
+    await tester.runAsync(() => db.listWorkSessions());
+    await _frames(tester, 2);
     expect(tester.takeException(), isNull);
   });
 
@@ -446,7 +471,6 @@ void main() {
                   onSend: (_) async {},
                   onSteer: (_) async {},
                   onKillSwitch: () {},
-                  onPolicyChanged: (_) {},
                   onPickModel: () {},
                   onCancelOutbox: (id) => cancelledOutbox = id,
                 ),
@@ -535,7 +559,8 @@ void main() {
     await tester.pumpWidget(wrapWithWork(const WorkPage()));
     await _frames(tester);
     expect(find.byKey(const ValueKey('work-header-drawer')), findsOneWidget);
-    expect(find.byKey(const ValueKey('work-composer-inspector')), findsOneWidget);
+    expect(find.byKey(const ValueKey('work-composer-inspector')), findsNothing);
+    expect(find.byKey(const ValueKey('work-diff-stats-pill')), findsOneWidget);
     expect(find.byType(ChatDrawer), findsNothing);
 
     // 2. Landscape (600-899dp): 55/45 dual-column with permanent Inspector.

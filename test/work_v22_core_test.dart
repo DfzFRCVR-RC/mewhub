@@ -358,6 +358,9 @@ void main() {
       await HttpOverrides.runWithHttpOverrides(() async {
         final requests = <String>[];
         var return404ForUpgradeCheck = false;
+        var livePackVersion = '2.1.0';
+        var liveAvailableVersion = '2.2.0.0';
+        var liveUpdateAvailable = true;
         WebSocket? serverWs;
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         addTearDown(() async {
@@ -381,12 +384,12 @@ void main() {
                 jsonEncode({
                   'node_id': 'n1',
                   'node_name': 'Node 1',
-                  'pack_version': '2.1.0',
+                  'pack_version': livePackVersion,
                   'protocol_version': 1,
                   'pack_status': {
-                    'current_version': '2.1.0',
-                    'available_version': '2.2.0.0',
-                    'update_available': true,
+                    'current_version': livePackVersion,
+                    'available_version': liveAvailableVersion,
+                    'update_available': liveUpdateAvailable,
                     'min_app_version': '2.0.0',
                   },
                   'workspaces': const [],
@@ -497,11 +500,14 @@ void main() {
             case 'GET /api/v1/admin/pack/status':
               req.response.write(jsonEncode({'current_version': '2.1.0', 'available_version': '2.1.9'}));
             case 'POST /api/v1/admin/upgrade':
+              livePackVersion = (body['target_version'] as String?) ?? '2.2.0.0';
+              liveAvailableVersion = '';
+              liveUpdateAvailable = false;
               req.response.write(
                 jsonEncode({
                   'ok': true,
                   'pack_status': {
-                    'current_version': body['target_version'] ?? '2.2.0.0',
+                    'current_version': livePackVersion,
                     'available_version': '',
                     'update_available': false,
                   },
@@ -1466,6 +1472,177 @@ void main() {
         expect(legacyFetched, isNotNull);
         expect(legacyFetched!.providers, isEmpty);
         expect(legacyFetched.totalKeyCount, 0);
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('v2.2.1: version formatting, update progress lifecycle, and unlimited budget defaults', () {
+    test('formatCleanWorkVersion normalizes leading v and strips trailing .0 on 4-part versions only', () {
+      expect(formatCleanWorkVersion(''), '');
+      expect(formatCleanWorkVersion('   '), '');
+      expect(formatCleanWorkVersion('2.2.0.0'), 'v2.2.0');
+      expect(formatCleanWorkVersion('v2.2.0.0'), 'v2.2.0');
+      expect(formatCleanWorkVersion('V2.2.0.0'), 'v2.2.0');
+      expect(formatCleanWorkVersion('vv2.2.0.0'), 'v2.2.0');
+      expect(formatCleanWorkVersion('2.2.1'), 'v2.2.1');
+      expect(formatCleanWorkVersion('v2.2.1'), 'v2.2.1');
+      expect(formatCleanWorkVersion('2.2.0'), 'v2.2.0');
+      expect(formatCleanWorkVersion('2.2.0.1'), 'v2.2.0.1');
+      expect(formatCleanWorkVersion('2.2.0-beta.1'), 'v2.2.0-beta.1');
+    });
+
+    test('WorkUpdateProgress classifies isSuccess, isFailure, and isTerminal accurately', () {
+      for (final stage in ['updated', 'completed', 'confirmed']) {
+        final p = WorkUpdateProgress(stage: stage, progress: 1.0);
+        expect(p.isSuccess, isTrue, reason: stage);
+        expect(p.isFailure, isFalse, reason: stage);
+        expect(p.isTerminal, isTrue, reason: stage);
+      }
+      for (final stage in ['failed', 'error']) {
+        final p = WorkUpdateProgress(stage: stage, progress: 1.0, error: 'boom');
+        expect(p.isSuccess, isFalse, reason: stage);
+        expect(p.isFailure, isTrue, reason: stage);
+        expect(p.isTerminal, isTrue, reason: stage);
+      }
+      for (final stage in ['rolled_back', 'idle']) {
+        final p = WorkUpdateProgress(stage: stage);
+        expect(p.isSuccess, isFalse, reason: stage);
+        expect(p.isFailure, isFalse, reason: stage);
+        expect(p.isTerminal, isTrue, reason: stage);
+      }
+      for (final stage in ['checking', 'downloading', 'verifying', 'switching', 'restarting']) {
+        final p = WorkUpdateProgress(stage: stage, progress: 0.5);
+        expect(p.isSuccess, isFalse, reason: stage);
+        expect(p.isFailure, isFalse, reason: stage);
+        expect(p.isTerminal, isFalse, reason: stage);
+      }
+    });
+
+    test('WorkNode defaults budgetTurnUsd and budgetDailyUsd to 0.0 (unlimited)', () {
+      final created = WorkNode(name: 'Default Node', address: '127.0.0.1');
+      expect(created.budgetTurnUsd, 0.0);
+      expect(created.budgetDailyUsd, 0.0);
+
+      final parsed = WorkNode.fromJson(const {'name': 'Parsed Node', 'address': '127.0.0.1'});
+      expect(parsed.budgetTurnUsd, 0.0);
+      expect(parsed.budgetDailyUsd, 0.0);
+
+      final explicit = WorkNode.fromJson(const {
+        'name': 'Custom Budget',
+        'address': '127.0.0.1',
+        'budget_turn_usd': 3.5,
+        'budget_daily_usd': 40.0,
+      });
+      expect(explicit.budgetTurnUsd, 3.5);
+      expect(explicit.budgetDailyUsd, 40.0);
+    });
+
+    test('dismissUpdateProgress clears banner immediately and completed broadcast auto-dismisses', () async {
+      final tempDir = await Directory.systemTemp.createTemp('mewhub_v221_upd');
+      AppPaths.support = tempDir;
+      AppPaths.cache = tempDir;
+      FlutterSecureStorage.setMockInitialValues({});
+      final store = await SettingsStore.load();
+      final db = await AppDatabase.open(p.join(tempDir.path, 'mewhub.db'));
+      addTearDown(() async {
+        await db.close();
+        store.dispose();
+        await store.flush();
+        await tempDir.delete(recursive: true);
+      });
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        WebSocket? serverWs;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          if (req.uri.path == '/api/v1/ws') {
+            serverWs = await WebSocketTransformer.upgrade(req);
+            return;
+          }
+          req.response.headers.contentType = ContentType.json;
+          switch ('${req.method} ${req.uri.path}') {
+            case 'GET /api/v1/node/capabilities':
+              req.response.write(
+                jsonEncode({
+                  'node_id': 'n-upd',
+                  'node_name': 'Upd Node',
+                  'pack_version': '2.2.1',
+                  'protocol_version': 1,
+                  'workspaces': const [],
+                }),
+              );
+            case 'GET /api/v1/workspaces':
+              req.response.write(jsonEncode({'workspaces': const []}));
+            case 'GET /api/v1/skills':
+              req.response.write(jsonEncode({'skills': const []}));
+            case 'GET /api/v1/sessions':
+              req.response.write(jsonEncode({'sessions': const []}));
+            case 'POST /api/v1/admin/upgrade/check':
+              req.response.write(
+                jsonEncode({'current_version': '2.0.1', 'available_version': '2.2.1', 'update_available': true}),
+              );
+            default:
+              req.response.statusCode = 404;
+              req.response.write(jsonEncode({'error': 'not found'}));
+          }
+          await req.response.close();
+        });
+
+        final keys = await generateDeviceKeys(deviceId: 'dev-upd-v221');
+        final secrets = WorkNodeSecrets(
+          deviceId: keys.deviceId,
+          deviceEd25519PrivB64: keys.ed25519PrivB64,
+          deviceEd25519PubB64: keys.ed25519PubB64,
+          accessToken: 'tok-upd',
+        );
+        final work = WorkAppState(store: store, db: db);
+        addTearDown(work.dispose);
+        await work.saveNode(
+          WorkNode(id: 'n-upd', name: 'Upd Node', address: '127.0.0.1', port: server.port, useTls: false),
+          secrets: secrets,
+        );
+        await work.init(autoConnect: false);
+        await work.connectNode('n-upd');
+        await _waitFor(() => serverWs != null);
+
+        // refreshNodeVersionStatus reconciles live binary version over stale updater-state.json.
+        final reconciled = await work.refreshNodeVersionStatus('n-upd');
+        expect(reconciled.currentVersion, '2.2.1');
+        expect(reconciled.updateAvailable, isFalse);
+        expect(work.nodes.single.packVersion, '2.2.1');
+
+        // Manual dismiss removes an active progress banner immediately.
+        serverWs!.add(
+          jsonEncode({
+            'type': 'pack.update_progress',
+            'session_id': '_node',
+            'seq': 1,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'payload': {'stage': 'downloading', 'progress': 0.4, 'version': '2.2.1'},
+          }),
+        );
+        await _waitFor(() => work.updateProgressFor('n-upd')?.stage == 'downloading');
+        work.dismissUpdateProgress('n-upd');
+        expect(work.updateProgressFor('n-upd'), isNull);
+
+        // Completed broadcast shows briefly then auto-dismisses so banners never get stuck.
+        serverWs!.add(
+          jsonEncode({
+            'type': 'pack.update_progress',
+            'session_id': '_node',
+            'seq': 2,
+            'ts_ms': DateTime.now().millisecondsSinceEpoch,
+            'payload': {'stage': 'completed', 'progress': 1.0, 'version': '2.2.1'},
+          }),
+        );
+        await _waitFor(() => work.updateProgressFor('n-upd')?.stage == 'completed');
+        await _waitFor(() => work.updateProgressFor('n-upd') == null, timeout: const Duration(seconds: 5));
+        expect(work.updateProgressFor('n-upd'), isNull);
       }, _DirectHttpOverrides());
     });
   });

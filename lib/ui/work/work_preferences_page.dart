@@ -154,16 +154,6 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
             index: 0,
             title: t('Codex 内置策略与档位', 'Codex policy & execution defaults'),
             children: [
-              SwitchListTile(
-                key: const ValueKey('work-pref-header-switch'),
-                secondary: const IconBadge(Icons.terminal_rounded),
-                title: Text(t('顶栏显示 >_ 快捷切换按钮', 'Show >_ quick switch in top bar')),
-                subtitle: Text(
-                  t('在聊天顶栏显示一键切换图标，随时在聊天与云电脑之间秒切', 'Show a compact toggle in the chat header to jump into Work Mode'),
-                ),
-                value: workPrefs.showHeaderSwitch,
-                onChanged: (v) => store.update((s) => s.copyWith(work: s.work.copyWith(showHeaderSwitch: v))),
-              ),
               ListTile(
                 leading: IconBadge(
                   activeEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,

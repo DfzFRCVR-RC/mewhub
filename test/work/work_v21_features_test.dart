@@ -485,50 +485,55 @@ void main() {
       },
     );
 
+    testWidgets('WorkHeader node picker opens node switcher popover while ChatHeader omits work switch at 360px', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(360, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.runAsync(() async {
+        await work.saveNode(WorkNode(id: 'node-1', name: 'Tokyo Rig', address: 'tokyo.example.com'));
+        await work.saveNode(WorkNode(id: 'node-2', name: 'EU Build', address: 'eu.example.com'));
+        work.selectNode('node-1');
+      });
+
+      await tester.pumpWidget(wrapWithWork(const WorkspaceShell()));
+      await _frames(tester);
+
+      // ChatHeader no longer shows quick switch or split node picker.
+      expect(find.byKey(const ValueKey('chat-header-work-switch')), findsNothing);
+      expect(find.byKey(const ValueKey('chat-header-work-node-picker')), findsNothing);
+
+      // Switch into Work Mode and open the WorkHeader cloud-computer picker.
+      work.setMode(AppWorkspaceMode.work);
+      await _frames(tester, 10);
+
+      expect(find.byKey(const ValueKey('work-header-chat-switch')), findsNothing);
+      expect(find.byKey(const ValueKey('work-header-node-picker')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('work-header-node-picker')));
+      await _frames(tester, 10);
+      expect(find.byKey(const ValueKey('work-node-switcher-popover')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('work-node-popover-item-node-2')));
+      await _frames(tester, 10);
+      expect(work.activeNodeId, 'node-2');
+      expect(work.isWorkMode, isTrue);
+      await tester.runAsync(store.flush);
+      await tester.pump(const Duration(milliseconds: 600));
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets(
-      'ChatHeader split picker opens node switcher popover while preserving chat-header-work-switch at 360px',
+      'WorkComposer fits slash, 6-level reasoning/Ultra, and model picker cleanly at 360px with no duplicates',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.reset);
 
-        await tester.runAsync(() async {
-          await work.saveNode(WorkNode(id: 'node-1', name: 'Tokyo Rig', address: 'tokyo.example.com'));
-          await work.saveNode(WorkNode(id: 'node-2', name: 'EU Build', address: 'eu.example.com'));
-          work.selectNode('node-1');
-        });
-
-        await tester.pumpWidget(wrapWithWork(const WorkspaceShell()));
-        await _frames(tester);
-
-        expect(find.byKey(const ValueKey('chat-header-work-switch')), findsOneWidget);
-        expect(find.byKey(const ValueKey('chat-header-work-node-picker')), findsOneWidget);
-
-        await tester.tap(find.byKey(const ValueKey('chat-header-work-node-picker')));
-        await _frames(tester, 10);
-        expect(find.byKey(const ValueKey('work-node-switcher-popover')), findsOneWidget);
-
-        await tester.tap(find.byKey(const ValueKey('work-node-popover-item-node-2')));
-        await _frames(tester, 10);
-        expect(work.activeNodeId, 'node-2');
-        expect(work.isWorkMode, isTrue);
-        await tester.runAsync(store.flush);
-        await tester.pump(const Duration(milliseconds: 600));
-        expect(tester.takeException(), isNull);
-      },
-    );
-
-    testWidgets(
-      'WorkComposer supports 4-way policy with fullBypass confirmation, 6 reasoning levels, Ultra, Skills, and diff stats at 360px',
-      (tester) async {
-        tester.view.physicalSize = const Size(360, 800);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-
-        var policy = WorkApprovalPolicy.ask;
         var effort = WorkReasoningEffort.medium;
         var tier = WorkExecutionTier.standard;
-        var skillsOpened = 0;
 
         Widget buildComposer() => wrapWithWork(
           StatefulBuilder(
@@ -538,21 +543,15 @@ void main() {
                 child: WorkComposer(
                   isRunning: false,
                   isOnline: true,
-                  approvalPolicy: policy,
+                  approvalPolicy: WorkApprovalPolicy.ask,
                   reasoningEffort: effort,
                   executionTier: tier,
                   modelLabel: 'gpt-5.3-codex',
-                  filesChanged: 2,
-                  additions: 12,
-                  deletions: 4,
                   onSend: (_) async {},
                   onSteer: (_) async {},
                   onKillSwitch: () {},
-                  onPolicyChanged: (next) => setState(() => policy = next),
                   onReasoningChanged: (next) => setState(() => effort = next),
                   onExecutionTierChanged: (next) => setState(() => tier = next),
-                  onOpenSkills: () => skillsOpened++,
-                  onOpenInspector: () {},
                   onPickModel: () {},
                 ),
               ),
@@ -563,37 +562,18 @@ void main() {
         await tester.pumpWidget(buildComposer());
         await _frames(tester, 10);
 
-        // Live +12 -4 diff chip visible on inspector quick button.
-        expect(find.byKey(const ValueKey('work-composer-inspector')), findsOneWidget);
-        expect(find.text('+12'), findsOneWidget);
-        expect(find.text('-4'), findsOneWidget);
+        // Duplicated controls are removed from WorkComposer.
+        expect(find.byKey(const ValueKey('work-composer-policy')), findsNothing);
+        expect(find.byKey(const ValueKey('work-composer-skills')), findsNothing);
+        expect(find.byKey(const ValueKey('work-composer-inspector')), findsNothing);
+        expect(find.byKey(const ValueKey('work-composer-ultra')), findsNothing);
 
-        // Open policy dropdown and verify all 4 policies incl. fullBypass; cancel keeps Ask.
-        await tester.tap(find.byKey(const ValueKey('work-composer-policy')));
-        await _frames(tester, 10);
-        expect(find.text('规划'), findsOneWidget);
-        expect(find.text('审批'), findsWidgets);
-        expect(find.text('自动'), findsOneWidget);
-        expect(find.text('完全放行'), findsOneWidget);
-
-        await tester.tap(find.text('完全放行').last);
-        await _frames(tester, 10);
-        expect(find.text('启用「完全放行」模式？'), findsOneWidget);
-        await tester.tap(find.text('取消'));
-        await _frames(tester, 10);
-        expect(policy, WorkApprovalPolicy.ask);
-
-        // Re-select fullBypass and confirm.
-        await tester.tap(find.byKey(const ValueKey('work-composer-policy')));
-        await _frames(tester, 10);
-        await tester.tap(find.text('完全放行').last);
-        await _frames(tester, 10);
-        await tester.tap(find.text('确认完全放行'));
-        await _frames(tester, 10);
-        expect(policy, WorkApprovalPolicy.fullBypass);
+        // Single-row clean controls visible at 360px.
+        expect(find.byKey(const ValueKey('work-composer-slash')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-composer-reasoning')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-composer-model')), findsOneWidget);
 
         // Open reasoning effort dropdown and verify all 6 unified levels, then pick xHigh.
-        expect(find.byKey(const ValueKey('work-composer-ultra')), findsNothing);
         await tester.tap(find.byKey(const ValueKey('work-composer-reasoning')));
         await _frames(tester, 10);
         for (final label in ['Low', 'Medium', 'High', 'xHigh', 'Max', '✦ Ultra']) {
@@ -611,18 +591,12 @@ void main() {
         await _frames(tester, 10);
         expect(effort, WorkReasoningEffort.ultra);
         expect(tier, WorkExecutionTier.ultra);
-
-        // Scroll horizontal row to tap Skills pill.
-        await tester.ensureVisible(find.byKey(const ValueKey('work-composer-skills')));
-        await tester.tap(find.byKey(const ValueKey('work-composer-skills')));
-        await _frames(tester, 5);
-        expect(skillsOpened, 1);
         expect(tester.takeException(), isNull);
       },
     );
 
     testWidgets(
-      'WorkPage renders telemetry bar, hides git pill for _none, shows WorkAgentActivityCard, with zero overflow at 360px',
+      'WorkPage renders policy pill in telemetry bar (no duplicate reasoning), hides git pill for _none, shows WorkAgentActivityCard at 360px',
       (tester) async {
         tester.view.physicalSize = const Size(360, 800);
         tester.view.devicePixelRatio = 1;
@@ -681,8 +655,9 @@ void main() {
         await _frames(tester, 12);
 
         expect(find.byKey(const ValueKey('work-telemetry-bar')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-policy-pill')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-agents-pill')), findsOneWidget);
-        expect(find.byKey(const ValueKey('work-reasoning-pill')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-reasoning-pill')), findsNothing);
         expect(find.byKey(const ValueKey('work-skills-pill')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-diff-stats-pill')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-git-pill')), findsOneWidget);
@@ -691,6 +666,21 @@ void main() {
         expect(find.text('-5'), findsWidgets);
         expect(find.byType(WorkAgentActivityCard), findsOneWidget);
         expect(find.text('verifier-a'), findsOneWidget);
+
+        // Policy dropdown moved up to telemetry bar preserves Full Bypass confirmation dialog.
+        await tester.tap(find.byKey(const ValueKey('work-policy-pill')));
+        await _frames(tester, 10);
+        expect(find.text('规划'), findsOneWidget);
+        expect(find.text('审批'), findsWidgets);
+        expect(find.text('自动'), findsOneWidget);
+        expect(find.text('完全放行'), findsOneWidget);
+        await tester.tap(find.text('完全放行').last);
+        await _frames(tester, 10);
+        expect(find.text('启用「完全放行」模式？'), findsOneWidget);
+        await tester.tap(find.text('取消'));
+        await _frames(tester, 10);
+        expect(projCtrl.session.approvalPolicy, WorkApprovalPolicy.ask);
+
         expect(tester.takeException(), isNull);
 
         // Switch to a No-Project (_none) session: git pill must hide.

@@ -1561,7 +1561,7 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 			return
 		}
 	} else {
-		manifest, err = s.updater.CheckUpdateWithOptions(r.Context(), mirror, req.Force)
+		manifest, err = s.updater.CheckUpdateWithOptions(r.Context(), mirror, true)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -1583,8 +1583,13 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
+		"restarting":  true,
 		"pack_status": s.updater.Status(),
 	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	s.updater.RequestRestart("admin_upgrade")
 }
 
 func (s *Server) handleAdminUpgradeUpload(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -1610,9 +1615,14 @@ func (s *Server) handleAdminRollback(w http.ResponseWriter, _ *http.Request, _ *
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":               true,
+		"restarting":       true,
 		"restored_version": restored,
 		"pack_status":      s.updater.Status(),
 	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	s.updater.RequestRestart("admin_rollback")
 }
 
 func (s *Server) handleAdminDrain(w http.ResponseWriter, r *http.Request, _ *auth.Device) {

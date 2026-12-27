@@ -59,19 +59,20 @@ var (
 // Manager coordinates checking, verifying, downloading, staging, applying,
 // confirming, and rolling back MewHub WorkPack releases.
 type Manager struct {
-	mu                sync.Mutex
-	homeDir           string
-	pinnedPubKey      ed25519.PublicKey
-	pinnedPubKeyB64   string
-	onProgress        func(ProgressEvent)
-	onDrain           func(ctx context.Context) error
-	onUpdateAvailable func(PackStatus)
-	httpClient        *http.Client
-	baseURL           string
-	nowFn             func() time.Time
-	cooldownDuration  time.Duration
-	idleRetryDuration time.Duration
-	startupDelay      time.Duration
+	mu                 sync.Mutex
+	homeDir            string
+	pinnedPubKey       ed25519.PublicKey
+	pinnedPubKeyB64    string
+	onProgress         func(ProgressEvent)
+	onDrain            func(ctx context.Context) error
+	onUpdateAvailable  func(PackStatus)
+	onRestartRequested func(reason string)
+	httpClient         *http.Client
+	baseURL            string
+	nowFn              func() time.Time
+	cooldownDuration   time.Duration
+	idleRetryDuration  time.Duration
+	startupDelay       time.Duration
 
 	state        persistedUpdaterState
 	lastRawBytes map[string][]byte // keyed by pack_version:pack_serial for signature verification
@@ -130,7 +131,9 @@ func NewManager(
 		}
 	}
 
-	if err := m.loadState(); err != nil && homeDir != "" {
+	loadErr := m.loadState()
+	loadedFromDisk := homeDir != "" && loadErr == nil
+	if loadErr != nil && homeDir != "" {
 		if rawMeta, readErr := os.ReadFile(filepath.Join(homeDir, "current", "pack.json")); readErr == nil {
 			var meta embeddedPackMeta
 			if json.Unmarshal(rawMeta, &meta) == nil {
@@ -148,6 +151,22 @@ func NewManager(
 	}
 	if m.state.CurrentVersion == "" && currentVer != "" {
 		m.state.CurrentVersion = currentVer
+	}
+	if currentVer != "" && currentVer != "dev" {
+		stateChanged := false
+		if m.state.CurrentVersion != currentVer && (loadedFromDisk || CompareSemver(m.state.CurrentVersion, currentVer) != 0) {
+			m.state.CurrentVersion = currentVer
+			stateChanged = true
+		}
+		if m.state.AvailableVersion != "" && CompareSemver(m.state.AvailableVersion, currentVer) <= 0 {
+			m.state.AvailableVersion = ""
+			stateChanged = true
+		}
+		if stateChanged && homeDir != "" {
+			if _, statErr := os.Stat(filepath.Join(homeDir, "state")); statErr == nil {
+				_ = m.saveStateLocked()
+			}
+		}
 	}
 	if m.state.CodexVersion == "" && codexVer != "" {
 		m.state.CodexVersion = codexVer
@@ -182,6 +201,33 @@ func (m *Manager) SetOnUpdateAvailable(cb func(PackStatus)) {
 	m.mu.Lock()
 	m.onUpdateAvailable = cb
 	m.mu.Unlock()
+}
+
+// SetOnRestartRequested registers a callback invoked outside Manager's mutex
+// whenever an upgrade or rollback needs the daemon to restart into the new slot.
+func (m *Manager) SetOnRestartRequested(cb func(reason string)) {
+	m.mu.Lock()
+	m.onRestartRequested = cb
+	m.mu.Unlock()
+}
+
+// RequestRestart emits a restarting progress event and invokes the registered
+// restart callback outside Manager's mutex.
+func (m *Manager) RequestRestart(reason string) {
+	m.mu.Lock()
+	curVer := m.state.CurrentVersion
+	cb := m.onRestartRequested
+	m.mu.Unlock()
+
+	m.emitProgress(ProgressEvent{
+		Stage:    "restarting",
+		Progress: 0.98,
+		Version:  curVer,
+		Message:  "Restarting daemon to activate " + curVer,
+	})
+	if cb != nil {
+		cb(reason)
+	}
 }
 
 // SetBaseURLForTest overrides the release base URL (for example an httptest.Server URL).
@@ -274,6 +320,7 @@ func (m *Manager) SetPolicy(p UpdatePolicy) UpdatePolicy {
 func (m *Manager) Status() PackStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reconcileDiskStateLocked()
 	return m.statusLocked()
 }
 
@@ -657,6 +704,8 @@ func (m *Manager) autoUpdateLoop(ctx context.Context, isBusy func() bool) {
 				if errors.Is(err, ErrUpgradeInProgress) {
 					continue
 				}
+			} else {
+				m.RequestRestart("auto_update")
 			}
 			deferringApply = false
 			pendingManifest = nil
@@ -681,10 +730,14 @@ func (m *Manager) autoUpdateLoop(ctx context.Context, isBusy func() bool) {
 			deferringApply = true
 			continue
 		}
-		if err := m.ApplyFromManifest(ctx, *manifest, "", policy.MirrorPrefix); errors.Is(err, ErrUpgradeInProgress) {
-			cp := *manifest
-			pendingManifest = &cp
-			deferringApply = true
+		if err := m.ApplyFromManifest(ctx, *manifest, "", policy.MirrorPrefix); err != nil {
+			if errors.Is(err, ErrUpgradeInProgress) {
+				cp := *manifest
+				pendingManifest = &cp
+				deferringApply = true
+			}
+		} else {
+			m.RequestRestart("auto_update")
 		}
 	}
 }
@@ -1026,7 +1079,7 @@ func (m *Manager) applyFromTarballUnchecked(
 	}
 	m.state.LastError = ""
 	m.state.UpdatedAt = time.Now().UnixMilli()
-	_ = m.saveStateLocked()
+	_ = m.saveStateRawLocked()
 
 	m.pruneOldReleasesLocked(currentLink, prevLink)
 	m.mu.Unlock()
@@ -1171,8 +1224,13 @@ func (m *Manager) HandleChunkUpload(w http.ResponseWriter, r *http.Request) {
 		"upload_id":      uploadID,
 		"received_bytes": received,
 		"applied":        true,
+		"restarting":     true,
 		"pack_status":    m.Status(),
 	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	m.RequestRestart("chunk_upload_upgrade")
 }
 
 // Rollback atomically switches the current symlink back to the previous release
@@ -1204,6 +1262,7 @@ func (m *Manager) RecordCrashAndMaybeRollback() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.reconcileDiskStateLocked()
 	if !m.state.Tentative {
 		return false, nil
 	}
@@ -1420,12 +1479,15 @@ func (m *Manager) ensureDirs() error {
 	return nil
 }
 
+func (m *Manager) stateFilePath() string {
+	return filepath.Join(m.homeDir, "state", updaterStateFileName)
+}
+
 func (m *Manager) loadState() error {
 	if m.homeDir == "" {
 		return nil
 	}
-	path := filepath.Join(m.homeDir, "state", updaterStateFileName)
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(m.stateFilePath())
 	if err != nil {
 		return err
 	}
@@ -1437,7 +1499,46 @@ func (m *Manager) loadState() error {
 	return nil
 }
 
+// reconcileDiskStateLocked merges out-of-process state transitions made by
+// mewhub-watchdog (confirmation, rollback, or crash-count bumps) for the same
+// CurrentVersion so mewhubd never clobbers them with stale in-memory state.
+func (m *Manager) reconcileDiskStateLocked() {
+	if m.homeDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(m.stateFilePath())
+	if err != nil {
+		return
+	}
+	var disk persistedUpdaterState
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return
+	}
+	if disk.CurrentVersion != m.state.CurrentVersion {
+		return
+	}
+	if !disk.Tentative && (disk.State == "confirmed" || disk.State == "rolled_back") && m.state.Tentative {
+		m.state.Tentative = false
+		m.state.TentativeCrashes = disk.TentativeCrashes
+		m.state.State = disk.State
+		if m.state.LastError == "" {
+			m.state.LastError = disk.LastError
+		} else if disk.State == "confirmed" && disk.LastError == "" {
+			m.state.LastError = ""
+		}
+		return
+	}
+	if m.state.Tentative && disk.Tentative && disk.TentativeCrashes > m.state.TentativeCrashes {
+		m.state.TentativeCrashes = disk.TentativeCrashes
+	}
+}
+
 func (m *Manager) saveStateLocked() error {
+	m.reconcileDiskStateLocked()
+	return m.saveStateRawLocked()
+}
+
+func (m *Manager) saveStateRawLocked() error {
 	if m.homeDir == "" {
 		return nil
 	}
@@ -1448,14 +1549,15 @@ func (m *Manager) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(filepath.Join(m.homeDir, "state", updaterStateFileName), raw, 0o600)
+	return atomicWriteFile(m.stateFilePath(), raw, 0o600)
 }
 
 func (m *Manager) setLastError(msg string) {
 	m.mu.Lock()
+	m.reconcileDiskStateLocked()
 	m.state.LastError = msg
 	m.state.UpdatedAt = time.Now().UnixMilli()
-	_ = m.saveStateLocked()
+	_ = m.saveStateRawLocked()
 	m.mu.Unlock()
 }
 
@@ -1788,13 +1890,14 @@ func (m *Manager) syncAvailableFromManifestLocked(manifest *PackManifest) {
 
 func (m *Manager) recordCheckFailure(nowMs int64, isLatest bool, status, msg string) {
 	m.mu.Lock()
+	m.reconcileDiskStateLocked()
 	if isLatest {
 		m.state.LastCheckAt = nowMs
 		m.state.LastCheckStatus = status
 	}
 	m.state.LastError = msg
 	m.state.UpdatedAt = nowMs
-	_ = m.saveStateLocked()
+	_ = m.saveStateRawLocked()
 	m.mu.Unlock()
 }
 

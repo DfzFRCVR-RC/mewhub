@@ -917,12 +917,8 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 			SessionID:        sess.SessionID,
 			WorkspaceID:      sess.WorkspaceID,
 			AllowedProviders: allowed,
-			Budget: vault.BudgetPolicy{
-				MaxTurnUSD:      5.0,
-				MaxDailyUSD:     25.0,
-				MaxLoopFailures: 4,
-			},
-			ExpiresAt: time.Now().Add(2 * time.Hour),
+			Budget:           vault.BudgetPolicy{},
+			ExpiresAt:        time.Now().Add(2 * time.Hour),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("mint session token: %w", err)

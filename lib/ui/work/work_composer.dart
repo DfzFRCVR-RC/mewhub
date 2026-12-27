@@ -7,7 +7,6 @@ import '../../core/i18n.dart';
 import '../../core/util.dart';
 import '../../work/work.dart';
 import '../theme.dart';
-import '../widgets/common.dart';
 import '../widgets/desktop_layout.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
@@ -15,36 +14,28 @@ import 'work_slash_palette.dart';
 
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
 /// Codex native slash command palette (`Actions`), anchored [MewDropdownButton]
-/// approval policy & unified 6-level reasoning effort (`Low`..`✦ Ultra`),
-/// skills picker, live diff stats chip, mid-turn Steer, red Kill Switch,
-/// and dashed offline outbox queue cards (`work_outbox`).
+/// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, mid-turn
+/// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
   const WorkComposer({
     super.key,
     required this.isRunning,
     required this.isOnline,
-    required this.approvalPolicy,
+    this.approvalPolicy = WorkApprovalPolicy.ask,
     required this.modelLabel,
     required this.onSend,
     required this.onSteer,
     required this.onKillSwitch,
-    required this.onPolicyChanged,
     required this.onPickModel,
     this.engineLabel = 'Codex',
     this.pendingOutbox = const [],
     this.onFlushOutbox,
     this.onCancelOutbox,
-    this.diffCount = 0,
-    this.onOpenInspector,
     this.sendOnEnter = false,
     this.reasoningEffort = WorkReasoningEffort.high,
     this.onReasoningChanged,
     this.executionTier = WorkExecutionTier.standard,
     this.onExecutionTierChanged,
-    this.onOpenSkills,
-    this.filesChanged = 0,
-    this.additions = 0,
-    this.deletions = 0,
   });
 
   final bool isRunning;
@@ -55,22 +46,15 @@ class WorkComposer extends StatefulWidget {
   final Future<void> Function(String text) onSend;
   final Future<void> Function(String instruction) onSteer;
   final VoidCallback onKillSwitch;
-  final ValueChanged<WorkApprovalPolicy> onPolicyChanged;
   final VoidCallback onPickModel;
   final List<WorkOutboxItem> pendingOutbox;
   final VoidCallback? onFlushOutbox;
   final ValueChanged<String>? onCancelOutbox;
-  final int diffCount;
-  final VoidCallback? onOpenInspector;
   final bool sendOnEnter;
   final WorkReasoningEffort reasoningEffort;
   final ValueChanged<WorkReasoningEffort>? onReasoningChanged;
   final WorkExecutionTier executionTier;
   final ValueChanged<WorkExecutionTier>? onExecutionTierChanged;
-  final VoidCallback? onOpenSkills;
-  final int filesChanged;
-  final int additions;
-  final int deletions;
 
   @override
   State<WorkComposer> createState() => WorkComposerState();
@@ -267,58 +251,6 @@ class WorkComposerState extends State<WorkComposer> {
     }
   }
 
-  Future<void> _handlePolicySelected(WorkApprovalPolicy policy) async {
-    if (policy == widget.approvalPolicy) return;
-    if (policy == WorkApprovalPolicy.fullBypass) {
-      unfocus();
-      final ok = await confirm(
-        context,
-        t('启用「完全放行」模式？', 'Enable Full Bypass mode?'),
-        message: t(
-          '警告：L0–L3 所有文件修改、Shell 命令和危险操作都将直接自动执行，不再弹窗审批。请仅在受信任的隔离环境中使用。',
-          'Warning: All L0–L3 file edits and commands will execute automatically without asking for approval. Use only in trusted isolated environments.',
-        ),
-        ok: t('确认完全放行', 'Enable Full Bypass'),
-        destructive: true,
-      );
-      if (!ok || !mounted) return;
-    }
-    widget.onPolicyChanged(policy);
-  }
-
-  List<MewDropdownOption<WorkApprovalPolicy>> _policyOptions(ColorScheme scheme, MewThemeColors mew) => [
-    MewDropdownOption(
-      value: WorkApprovalPolicy.plan,
-      label: t('规划', 'Plan'),
-      subtitle: t('仅分析与生成计划，不改动文件', 'Plan only without editing files'),
-      icon: Icons.architecture_rounded,
-      accentColor: scheme.tertiary,
-    ),
-    MewDropdownOption(
-      value: WorkApprovalPolicy.ask,
-      label: t('审批', 'Ask'),
-      subtitle: t('L0 只读放行，L1–L3 需确认（推荐）', 'Auto L0; confirm L1–L3'),
-      icon: Icons.verified_user_outlined,
-      accentColor: scheme.primary,
-    ),
-    MewDropdownOption(
-      value: WorkApprovalPolicy.sandboxAuto,
-      label: t('自动', 'Auto'),
-      subtitle: t('沙盒放行 L0–L1，高危仍审批', 'Auto L0–L1 inside sandbox'),
-      icon: Icons.bolt_rounded,
-      accentColor: mew.success,
-    ),
-    MewDropdownOption(
-      value: WorkApprovalPolicy.fullBypass,
-      label: t('完全放行', 'Full Bypass'),
-      subtitle: t('L0–L3 全部自动执行，不弹窗审批', 'Auto-run L0–L3 without prompting'),
-      icon: Icons.gpp_maybe_rounded,
-      badge: t('高危', 'Risk'),
-      accentColor: _kBypassTint,
-      dividerBefore: true,
-    ),
-  ];
-
   List<MewDropdownOption<WorkReasoningEffort>> _reasoningOptions() => [
     for (final effort in WorkReasoningEffort.values)
       MewDropdownOption(
@@ -341,12 +273,6 @@ class WorkComposerState extends State<WorkComposer> {
     final isUltra = effectiveEffort.isUltra;
     final slashCommands = _slashCommands;
     final paletteOpen = slashCommands.isNotEmpty;
-    final policyTint = switch (widget.approvalPolicy) {
-      WorkApprovalPolicy.plan => scheme.tertiary,
-      WorkApprovalPolicy.ask => scheme.primary,
-      WorkApprovalPolicy.sandboxAuto => mew.success,
-      WorkApprovalPolicy.fullBypass => _kBypassTint,
-    };
 
     return SafeArea(
       top: false,
@@ -426,87 +352,46 @@ class WorkComposerState extends State<WorkComposer> {
                     child: Row(
                       children: [
                         Expanded(
-                          child: SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                _SlashToggleButton(
-                                  key: const ValueKey('work-composer-slash'),
-                                  active: paletteOpen,
-                                  onTap: _toggleSlashPalette,
+                          child: Row(
+                            children: [
+                              _SlashToggleButton(
+                                key: const ValueKey('work-composer-slash'),
+                                active: paletteOpen,
+                                onTap: _toggleSlashPalette,
+                              ),
+                              const SizedBox(width: 6),
+                              MewDropdownButton<WorkReasoningEffort>(
+                                key: const ValueKey('work-composer-reasoning'),
+                                value: effectiveEffort,
+                                options: _reasoningOptions(),
+                                compact: true,
+                                leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                                tint: isUltra ? _kUltraAccent : scheme.tertiary,
+                                title: null,
+                                maxPopoverWidth: 268,
+                                onChanged: (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
+                                    ? null
+                                    : (effort) {
+                                        widget.onReasoningChanged?.call(effort);
+                                        widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
+                                      },
+                              ),
+                              const SizedBox(width: 6),
+                              Flexible(
+                                child: _CompactChip(
+                                  key: const ValueKey('work-composer-model'),
+                                  icon: Icons.auto_awesome_rounded,
+                                  label: widget.modelLabel.isEmpty ? t('默认模型', 'Default') : widget.modelLabel,
+                                  onTap: () {
+                                    unfocus();
+                                    widget.onPickModel();
+                                  },
                                 ),
-                                const SizedBox(width: 6),
-                                MewDropdownButton<WorkApprovalPolicy>(
-                                  key: const ValueKey('work-composer-policy'),
-                                  value: widget.approvalPolicy,
-                                  options: _policyOptions(scheme, mew),
-                                  compact: true,
-                                  tint: policyTint,
-                                  title: t('审批策略', 'Approval policy'),
-                                  maxPopoverWidth: 268,
-                                  onChanged: (policy) => unawaited(_handlePolicySelected(policy)),
-                                ),
-                                const SizedBox(width: 6),
-                                MewDropdownButton<WorkReasoningEffort>(
-                                  key: const ValueKey('work-composer-reasoning'),
-                                  value: effectiveEffort,
-                                  options: _reasoningOptions(),
-                                  compact: true,
-                                  leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                                  tint: isUltra ? _kUltraAccent : scheme.tertiary,
-                                  title: null,
-                                  maxPopoverWidth: 268,
-                                  onChanged:
-                                      (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
-                                      ? null
-                                      : (effort) {
-                                          widget.onReasoningChanged?.call(effort);
-                                          widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
-                                        },
-                                ),
-                                const SizedBox(width: 6),
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(maxWidth: 164),
-                                  child: _CompactChip(
-                                    key: const ValueKey('work-composer-model'),
-                                    icon: Icons.auto_awesome_rounded,
-                                    label: widget.modelLabel.isEmpty ? t('默认模型', 'Default') : widget.modelLabel,
-                                    onTap: () {
-                                      unfocus();
-                                      widget.onPickModel();
-                                    },
-                                  ),
-                                ),
-                                if (widget.onOpenSkills != null) ...[
-                                  const SizedBox(width: 6),
-                                  _CompactChip(
-                                    key: const ValueKey('work-composer-skills'),
-                                    icon: Icons.auto_fix_high_rounded,
-                                    label: t('技能', 'Skills'),
-                                    onTap: () {
-                                      unfocus();
-                                      widget.onOpenSkills!();
-                                    },
-                                  ),
-                                ],
-                                if (widget.onOpenInspector != null) ...[
-                                  const SizedBox(width: 6),
-                                  _InspectorQuickButton(
-                                    diffCount: widget.filesChanged > 0 ? widget.filesChanged : widget.diffCount,
-                                    additions: widget.additions,
-                                    deletions: widget.deletions,
-                                    onTap: () {
-                                      unfocus();
-                                      widget.onOpenInspector!();
-                                    },
-                                  ),
-                                ],
-                              ],
-                            ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 8),
                         if (widget.isRunning) ...[
                           if (_hasText) ...[
                             FilledButton.tonalIcon(
@@ -797,81 +682,6 @@ class _CompactChip extends StatelessWidget {
                 ),
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _InspectorQuickButton extends StatelessWidget {
-  const _InspectorQuickButton({
-    required this.diffCount,
-    required this.additions,
-    required this.deletions,
-    required this.onTap,
-  });
-
-  final int diffCount;
-  final int additions;
-  final int deletions;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final mew = MewThemeColors.of(context);
-    final hasLineStats = additions > 0 || deletions > 0;
-    final hasChanges = diffCount > 0 || hasLineStats;
-    return Tooltip(
-      message: t('检视器（文件 / Diff / 终端）', 'Inspector (Files / Diff / Terminal)'),
-      child: Material(
-        color: hasChanges ? scheme.primary.withValues(alpha: 0.12) : mew.cardSurface,
-        shape: StadiumBorder(
-          side: BorderSide(color: hasChanges ? scheme.primary.withValues(alpha: 0.35) : mew.cardBorder, width: 0.8),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: const ValueKey('work-composer-inspector'),
-          onTap: onTap,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.difference_outlined, size: 14, color: hasChanges ? scheme.primary : scheme.onSurfaceVariant),
-                if (hasLineStats) ...[
-                  const SizedBox(width: 4),
-                  Text(
-                    '+$additions',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: mew.success,
-                      fontWeight: FontWeight.w800,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  const SizedBox(width: 3),
-                  Text(
-                    '-$deletions',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: scheme.error,
-                      fontWeight: FontWeight.w800,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ] else if (diffCount > 0) ...[
-                  const SizedBox(width: 4),
-                  Text(
-                    '$diffCount',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      color: scheme.primary,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
-              ],
-            ),
           ),
         ),
       ),

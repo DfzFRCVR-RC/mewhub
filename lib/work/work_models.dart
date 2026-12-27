@@ -423,8 +423,8 @@ class WorkNode {
     this.defaultReasoningEffort = WorkReasoningEffort.high,
     this.defaultExecutionTier = WorkExecutionTier.standard,
     this.defaultEngineId = 'codex-appserver',
-    this.budgetTurnUsd = 2.0,
-    this.budgetDailyUsd = 20.0,
+    this.budgetTurnUsd = 0.0,
+    this.budgetDailyUsd = 0.0,
     this.webhookOverride,
     this.providerOverrides = const {},
     this.syncRevision = 0,
@@ -576,8 +576,8 @@ class WorkNode {
       ),
       defaultExecutionTier: WorkExecutionTier.fromWire(j['defaultExecutionTier'] ?? j['default_execution_tier']),
       defaultEngineId: rawEngineId.isEmpty ? 'codex-appserver' : rawEngineId,
-      budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 2.0),
-      budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 20.0),
+      budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 0.0),
+      budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 0.0),
       webhookOverride: rawWebhook == null ? null : WorkWebhookConfig.fromJson(rawWebhook),
       providerOverrides: overrides,
       syncRevision: asInt(j['syncRevision'] ?? j['sync_revision']),
@@ -2109,6 +2109,25 @@ WorkVersionAssessment evaluateNodeVersionStatus({
   );
 }
 
+final _fourPartTrailingZeroPattern = RegExp(r'^(\d+\.\d+\.\d+)\.0$');
+
+/// Formats a raw version string with a single leading `v` and strips a
+/// trailing `.0` only on 4-part `x.y.z.0` versions (e.g. `'2.2.0.0'` -> `'v2.2.0'`).
+String formatCleanWorkVersion(String raw) {
+  var s = raw.trim();
+  if (s.isEmpty) return '';
+  while (s.startsWith('v') || s.startsWith('V')) {
+    s = s.substring(1);
+  }
+  s = s.trim();
+  if (s.isEmpty) return '';
+  final match = _fourPartTrailingZeroPattern.firstMatch(s);
+  if (match != null) {
+    s = match.group(1)!;
+  }
+  return 'v$s';
+}
+
 /// Real-time progress update during a remote or phone-relayed WorkPack upgrade.
 class WorkUpdateProgress {
   const WorkUpdateProgress({
@@ -2125,7 +2144,9 @@ class WorkUpdateProgress {
   final String version;
   final String error;
 
-  bool get isTerminal => stage == 'updated' || stage == 'rolled_back' || stage == 'failed' || stage == 'idle';
+  bool get isSuccess => stage == 'updated' || stage == 'completed' || stage == 'confirmed';
+  bool get isFailure => stage == 'failed' || stage == 'error';
+  bool get isTerminal => isSuccess || isFailure || stage == 'rolled_back' || stage == 'idle';
 
   factory WorkUpdateProgress.fromJson(Map<String, dynamic> j) => WorkUpdateProgress(
     stage: asStr(j['stage'], 'idle'),

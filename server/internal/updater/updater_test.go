@@ -761,3 +761,390 @@ func TestUpdaterAutoApplyDefersWhenBusyAndAppliesWhenIdleAndClosesCleanly(t *tes
 	mgr.Close()
 }
 
+func TestUpdaterAuthoritativeCurrentVersionOverridesStaleState(t *testing.T) {
+	homeDir := t.TempDir()
+	stateDir := filepath.Join(homeDir, "state")
+	if err := os.MkdirAll(stateDir, 0o755); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	staleJSON := `{"current_version":"2.2.0.0","available_version":"2.2.1","state":"confirmed","tentative":false}`
+	statePath := filepath.Join(stateDir, updaterStateFileName)
+	if err := os.WriteFile(statePath, []byte(staleJSON), 0o600); err != nil {
+		t.Fatalf("write stale state: %v", err)
+	}
+
+	// Case 1: upgraded binary (2.2.1) overrides stale 2.2.0.0 and clears <= available_version.
+	mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+	st := mgr.Status()
+	if st.CurrentVersion != "2.2.1" || st.AvailableVersion != "" || st.UpdateAvailable {
+		t.Fatalf("expected authoritative 2.2.1 with cleared available_version, got %+v", st)
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read persisted state: %v", err)
+	}
+	var persisted persistedUpdaterState
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("unmarshal persisted state: %v", err)
+	}
+	if persisted.CurrentVersion != "2.2.1" || persisted.AvailableVersion != "" {
+		t.Fatalf("expected persisted state updated to 2.2.1 / empty available, got %+v", persisted)
+	}
+
+	// Case 2: un-restarted older binary (2.0.1) overrides newer on-disk state (2.2.0.0).
+	staleNewerJSON := `{"current_version":"2.2.0.0","available_version":"","state":"tentative","tentative":true}`
+	if err := os.WriteFile(statePath, []byte(staleNewerJSON), 0o600); err != nil {
+		t.Fatalf("write stale newer state: %v", err)
+	}
+	mgrOld := NewManager(homeDir, "2.0.1", "0.180.0", "stable", "", nil, nil)
+	if got := mgrOld.Status().CurrentVersion; got != "2.0.1" {
+		t.Fatalf("expected running binary version 2.0.1 to override stale state, got %q", got)
+	}
+	rawOld, _ := os.ReadFile(statePath)
+	var persistedOld persistedUpdaterState
+	_ = json.Unmarshal(rawOld, &persistedOld)
+	if persistedOld.CurrentVersion != "2.0.1" {
+		t.Fatalf("expected persisted current_version=2.0.1, got %q", persistedOld.CurrentVersion)
+	}
+}
+
+func TestUpdaterRequestRestartOnChunkUploadAndAutoUpdate(t *testing.T) {
+	t.Run("chunk_upload_upgrade", func(t *testing.T) {
+		homeDir := t.TempDir()
+		tarBytes, tarSHA := buildTestTarGz(t, map[string]string{
+			"pack.json":   `{"pack_version":"2.2.1","pack_serial":2200100,"codex_version":"0.180.0"}`,
+			"bin/mewhubd": "chunked-v221",
+		})
+		var sawRestartingStage atomic.Bool
+		var gotReason atomic.Value
+		mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", func(ev ProgressEvent) {
+			if ev.Stage == "restarting" && ev.Progress == 0.98 && ev.Version == "2.2.1" {
+				sawRestartingStage.Store(true)
+			}
+		}, nil)
+		mgr.SetOnRestartRequested(func(reason string) {
+			gotReason.Store(reason)
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/pack/upload", bytes.NewReader(tarBytes))
+		req.Header.Set("X-Upload-Id", "restart-test")
+		req.Header.Set("X-Chunk-Offset", "0")
+		req.Header.Set("X-Total-Size", strconv.Itoa(len(tarBytes)))
+		req.Header.Set("X-Expected-SHA256", tarSHA)
+		rec := httptest.NewRecorder()
+		mgr.HandleChunkUpload(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"applied":true`) || !strings.Contains(rec.Body.String(), `"restarting":true`) {
+			t.Fatalf("chunk upload failed: %d %s", rec.Code, rec.Body.String())
+		}
+		if !sawRestartingStage.Load() {
+			t.Fatal("expected restarting progress event at 0.98")
+		}
+		if reason, _ := gotReason.Load().(string); reason != "chunk_upload_upgrade" {
+			t.Fatalf("expected restart reason chunk_upload_upgrade, got %q", reason)
+		}
+	})
+
+	t.Run("auto_update", func(t *testing.T) {
+		homeDir := t.TempDir()
+		tarBytes, tarSHA := buildTestTarGz(t, map[string]string{
+			"pack.json":   `{"pack_version":"2.2.1","pack_serial":2200100,"codex_version":"0.180.0"}`,
+			"bin/mewhubd": "auto-v221",
+		})
+		plat := currentPlatformKey()
+		var srv *httptest.Server
+		var manifestBytes []byte
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "workpack-manifest.json"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(manifestBytes)
+			case strings.HasSuffix(r.URL.Path, ".tar.gz"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(tarBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		now := time.Now().UTC()
+		manifest := PackManifest{
+			ManifestVersion: 1,
+			PackVersion:     "2.2.1",
+			PackSerial:      2200100,
+			Channel:         "stable",
+			ReleasedAt:      now.Format(time.RFC3339),
+			ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+			CodexVersion:    "0.180.0",
+			Compat:          PackCompat{MinAppVersion: "2.2.0", ProtocolVersion: 1, SchemaVersion: 3},
+			Artifacts: map[string]PackArtifact{
+				plat: {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			},
+		}
+		manifestBytes, _ = json.Marshal(manifest)
+
+		restartCh := make(chan string, 1)
+		mgr := NewManager(homeDir, "2.2.0", "0.180.0", "stable", "", nil, nil)
+		mgr.SetBaseURLForTest(srv.URL)
+		mgr.SetTimingForTest(5*time.Minute, 20*time.Millisecond, 10*time.Millisecond)
+		mgr.SetOnRestartRequested(func(reason string) {
+			select {
+			case restartCh <- reason:
+			default:
+			}
+		})
+		mgr.SetPolicy(UpdatePolicy{
+			AutoCheckEnabled:   true,
+			AutoApplyEnabled:   true,
+			CheckIntervalHours: 24,
+			Channel:            "stable",
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		mgr.StartAutoUpdater(ctx, nil)
+		defer mgr.Close()
+
+		select {
+		case reason := <-restartCh:
+			if reason != "auto_update" {
+				t.Fatalf("expected restart reason auto_update, got %q", reason)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for auto_update restart callback")
+		}
+	})
+}
+
+func TestUpdaterReconcilesWatchdogConfirmationWithoutClobber(t *testing.T) {
+	writeStateFile := func(t *testing.T, homeDir string, st persistedUpdaterState) string {
+		t.Helper()
+		stateDir := filepath.Join(homeDir, "state")
+		if err := os.MkdirAll(stateDir, 0o755); err != nil {
+			t.Fatalf("mkdir state: %v", err)
+		}
+		path := filepath.Join(stateDir, updaterStateFileName)
+		raw, err := json.MarshalIndent(st, "", "  ")
+		if err != nil {
+			t.Fatalf("marshal state: %v", err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatalf("write state: %v", err)
+		}
+		return path
+	}
+
+	readStateFile := func(t *testing.T, path string) persistedUpdaterState {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read state: %v", err)
+		}
+		var st persistedUpdaterState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("unmarshal state: %v", err)
+		}
+		return st
+	}
+
+	t.Run("status_and_set_policy_preserve_confirmed", func(t *testing.T) {
+		homeDir := t.TempDir()
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:  "2.2.1",
+			PreviousVersion: "2.2.0",
+			State:           "tentative",
+			Tentative:       true,
+			LastError:       "stale trial warning",
+		})
+		mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+
+		// Simulate mewhub-watchdog confirming the release out-of-process.
+		writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			PreviousVersion:  "2.2.0",
+			State:            "confirmed",
+			Tentative:        false,
+			TentativeCrashes: 0,
+			LastError:        "",
+		})
+
+		st := mgr.Status()
+		if st.State != "confirmed" || st.Tentative || st.LastError != "" {
+			t.Fatalf("expected Status() reconciled to confirmed with cleared error, got %+v", st)
+		}
+
+		// Calling SetPolicy invokes saveStateLocked(); disk must stay confirmed.
+		mgr.SetPolicy(UpdatePolicy{
+			AutoCheckEnabled:   true,
+			AutoApplyEnabled:   false,
+			CheckIntervalHours: 12,
+			Channel:            "stable",
+		})
+		disk := readStateFile(t, statePath)
+		if disk.State != "confirmed" || disk.Tentative || disk.TentativeCrashes != 0 || disk.LastError != "" {
+			t.Fatalf("expected disk to stay confirmed after SetPolicy, got %+v", disk)
+		}
+	})
+
+	t.Run("save_state_without_prior_status_preserves_confirmed_and_rolled_back", func(t *testing.T) {
+		// Confirmed without calling Status() first (mirrors autoUpdateLoop startup check).
+		homeDir := t.TempDir()
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion: "2.2.1",
+			State:          "tentative",
+			Tentative:      true,
+		})
+		mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+
+		writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			State:            "confirmed",
+			Tentative:        false,
+			TentativeCrashes: 0,
+			LastError:        "",
+		})
+		mgr.SetPolicy(UpdatePolicy{
+			AutoCheckEnabled:   false,
+			CheckIntervalHours: 24,
+			Channel:            "stable",
+		})
+		disk := readStateFile(t, statePath)
+		if disk.State != "confirmed" || disk.Tentative {
+			t.Fatalf("expected saveStateLocked to preserve watchdog confirmation, got %+v", disk)
+		}
+		if st := mgr.Status(); st.State != "confirmed" || st.Tentative {
+			t.Fatalf("expected in-memory status updated to confirmed, got %+v", st)
+		}
+
+		// Watchdog rolled_back on same CurrentVersion preserves state and LastError.
+		rbHome := t.TempDir()
+		rbStatePath := writeStateFile(t, rbHome, persistedUpdaterState{
+			CurrentVersion: "2.2.1",
+			State:          "tentative",
+			Tentative:      true,
+		})
+		rbMgr := NewManager(rbHome, "2.2.1", "0.180.0", "stable", "", nil, nil)
+		writeStateFile(t, rbHome, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			State:            "rolled_back",
+			Tentative:        false,
+			TentativeCrashes: 0,
+			LastError:        "auto-rolled back by watchdog",
+		})
+		rbMgr.SetPolicy(UpdatePolicy{
+			AutoCheckEnabled:   false,
+			CheckIntervalHours: 24,
+			Channel:            "stable",
+		})
+		rbDisk := readStateFile(t, rbStatePath)
+		if rbDisk.State != "rolled_back" || rbDisk.Tentative || rbDisk.LastError != "auto-rolled back by watchdog" {
+			t.Fatalf("expected rolled_back state and error preserved, got %+v", rbDisk)
+		}
+	})
+
+	t.Run("preserves_external_crash_counter_and_rolls_back_on_second_crash", func(t *testing.T) {
+		homeDir := t.TempDir()
+		prevDir := filepath.Join(homeDir, "releases", "2.2.0")
+		curDir := filepath.Join(homeDir, "releases", "2.2.1")
+		if err := os.MkdirAll(prevDir, 0o755); err != nil {
+			t.Fatalf("mkdir prevDir: %v", err)
+		}
+		if err := os.MkdirAll(curDir, 0o755); err != nil {
+			t.Fatalf("mkdir curDir: %v", err)
+		}
+		if err := os.Symlink(prevDir, filepath.Join(homeDir, "previous")); err != nil {
+			t.Fatalf("symlink previous: %v", err)
+		}
+		if err := os.Symlink(curDir, filepath.Join(homeDir, "current")); err != nil {
+			t.Fatalf("symlink current: %v", err)
+		}
+
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			PreviousVersion:  "2.2.0",
+			State:            "tentative",
+			Tentative:        true,
+			TentativeCrashes: 0,
+		})
+		mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+
+		// Watchdog records 1st crash externally.
+		writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			PreviousVersion:  "2.2.0",
+			State:            "tentative",
+			Tentative:        true,
+			TentativeCrashes: 1,
+		})
+
+		mgr.SetPolicy(UpdatePolicy{
+			AutoCheckEnabled:   true,
+			CheckIntervalHours: 24,
+			Channel:            "stable",
+		})
+		disk := readStateFile(t, statePath)
+		if !disk.Tentative || disk.State != "tentative" || disk.TentativeCrashes != 1 {
+			t.Fatalf("expected external tentative_crashes=1 preserved, got %+v", disk)
+		}
+
+		// Next crash hits tentativeCrashLimit (2) and triggers rollback.
+		rolled, err := mgr.RecordCrashAndMaybeRollback()
+		if err != nil || !rolled {
+			t.Fatalf("expected 2nd combined crash to roll back: rolled=%v err=%v", rolled, err)
+		}
+		if st := mgr.Status(); st.CurrentVersion != "2.2.0" || st.Tentative || st.State != "rolled_back" {
+			t.Fatalf("unexpected status after rollback: %+v", st)
+		}
+	})
+
+	t.Run("same_version_reapply_enters_tentative_without_reverting", func(t *testing.T) {
+		homeDir := t.TempDir()
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			PreviousVersion:  "2.2.0",
+			PackSerial:       2200100,
+			State:            "confirmed",
+			Tentative:        false,
+			TentativeCrashes: 0,
+		})
+		mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+
+		tarBytes, tarSHA := buildTestTarGz(t, map[string]string{
+			"pack.json":   `{"pack_version":"2.2.1","pack_serial":2200100,"codex_version":"0.180.0"}`,
+			"bin/mewhubd": "v221-reapplied",
+		})
+		tarPath := filepath.Join(homeDir, "reapply.tar.gz")
+		if err := os.WriteFile(tarPath, tarBytes, 0o600); err != nil {
+			t.Fatalf("write tarball: %v", err)
+		}
+
+		if err := mgr.ApplyFromTarball(context.Background(), tarPath, tarSHA, nil, ""); err != nil {
+			t.Fatalf("ApplyFromTarball same version failed: %v", err)
+		}
+		disk := readStateFile(t, statePath)
+		if disk.CurrentVersion != "2.2.1" || !disk.Tentative || disk.State != "tentative" || disk.TentativeCrashes != 0 {
+			t.Fatalf("expected same-version re-apply to persist tentative=true, got %+v", disk)
+		}
+		if st := mgr.Status(); st.CurrentVersion != "2.2.1" || !st.Tentative || st.State != "tentative" {
+			t.Fatalf("expected Status() to remain tentative after same-version re-apply, got %+v", st)
+		}
+	})
+
+	t.Run("mark_confirmed_does_not_adopt_stale_crash_count", func(t *testing.T) {
+		homeDir := t.TempDir()
+		statePath := writeStateFile(t, homeDir, persistedUpdaterState{
+			CurrentVersion:   "2.2.1",
+			State:            "tentative",
+			Tentative:        true,
+			TentativeCrashes: 1,
+		})
+		mgr := NewManager(homeDir, "2.2.1", "0.180.0", "stable", "", nil, nil)
+		if err := mgr.MarkConfirmed(); err != nil {
+			t.Fatalf("MarkConfirmed: %v", err)
+		}
+		disk := readStateFile(t, statePath)
+		if disk.Tentative || disk.State != "confirmed" || disk.TentativeCrashes != 0 {
+			t.Fatalf("expected confirmed state with 0 crashes, got %+v", disk)
+		}
+	})
+}

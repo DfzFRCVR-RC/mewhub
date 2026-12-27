@@ -14,6 +14,7 @@ import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
+import '../work/work_node_detail_page.dart';
 
 const _kCacheCategoryPresets = <String>[
   'node_modules',
@@ -24,6 +25,12 @@ const _kCacheCategoryPresets = <String>[
   'dist',
   '.gradle',
 ];
+
+bool _isRemoteNotFoundError(String? err) {
+  if (err == null) return false;
+  final lower = err.toLowerCase();
+  return lower.contains('404') || lower.contains('not found') || lower.contains('server outdated');
+}
 
 AppState? _maybeReadAppState(BuildContext context) {
   try {
@@ -84,6 +91,7 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
   final Set<String> _selectedChatIds = <String>{};
   final Set<String> _selectedSessionIds = <String>{};
   bool _busyAction = false;
+  bool _upgradingRemote = false;
 
   @override
   void initState() {
@@ -197,6 +205,21 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
       if (mounted) toast(context, '$e', error: true);
     } finally {
       if (mounted) setState(() => _busyAction = false);
+    }
+  }
+
+  Future<void> _upgradeRemoteNode(WorkAppState work, String nodeId) async {
+    if (_upgradingRemote) return;
+    setState(() => _upgradingRemote = true);
+    try {
+      await work.triggerNodeUpgrade(nodeId, force: true);
+      if (!mounted) return;
+      toast(context, t('已下发远端热更任务，完成后正在刷新存储状态', 'Remote upgrade started'));
+      await _loadRemote();
+    } catch (e) {
+      if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _upgradingRemote = false);
     }
   }
 
@@ -605,34 +628,17 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: scheme.surfaceContainerLow,
-                    borderRadius: MewRadius.rPill,
-                    border: Border.all(color: MewThemeColors.of(context).subtleBorder, width: 0.8),
-                  ),
-                  padding: const EdgeInsets.all(4),
-                  child: TabBar(
-                    controller: _tabController,
-                    dividerColor: Colors.transparent,
-                    indicatorSize: TabBarIndicatorSize.tab,
-                    indicator: BoxDecoration(
-                      color: scheme.primary.withValues(alpha: theme.brightness == Brightness.dark ? 0.24 : 0.13),
-                      borderRadius: MewRadius.rPill,
-                    ),
-                    labelColor: scheme.primary,
-                    unselectedLabelColor: scheme.onSurfaceVariant,
-                    labelStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
-                    unselectedLabelStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
-                    tabs: [
-                      Tab(text: t('工作区', 'Workspaces')),
-                      Tab(text: t('无项目缓存', 'Scratch')),
-                      Tab(text: t('聊天与数据', 'Chats & Data')),
-                    ],
-                  ),
+                child: _StorageSegmentedTabs(
+                  key: const ValueKey('storage-segmented-tabs'),
+                  controller: _tabController,
+                  tabs: [
+                    (Icons.folder_outlined, t('工作区', 'Workspaces')),
+                    (Icons.auto_awesome_outlined, t('无项目缓存', 'Scratch')),
+                    (Icons.storage_rounded, t('聊天与数据', 'Chats & Data')),
+                  ],
                 ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               Expanded(
                 child: TabBarView(
                   controller: _tabController,
@@ -644,6 +650,26 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRemoteUpgradeView(WorkAppState work, String nodeId, {required bool isScratch}) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: _RemoteStorageUpgradeCard(
+            endpointHint: isScratch ? '/api/v1/storage/scratch' : '/api/v1/storage/overview',
+            upgrading: _upgradingRemote,
+            onUpgrade: () => unawaited(_upgradeRemoteNode(work, nodeId)),
+            onOpenNodeDetail: () => unawaited(
+              Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: nodeId))),
+            ),
+            onRetry: () => unawaited(_loadRemote()),
           ),
         ),
       ),
@@ -662,6 +688,9 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
       return const Center(child: CircularProgressIndicator());
     }
     if (_remoteError != null && _overview == null) {
+      if (_isRemoteNotFoundError(_remoteError)) {
+        return _buildRemoteUpgradeView(work, nodeId, isScratch: false);
+      }
       return EmptyState(
         icon: Icons.cloud_off_rounded,
         title: t('无法读取远端存储信息', 'Remote storage unavailable'),
@@ -683,12 +712,15 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     final usedRatio = diskTotal > 0 ? (totalWs / diskTotal).clamp(0.0, 1.0) : 0.0;
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
       children: [
         MewCard(
-          padding: const EdgeInsets.all(14),
+          borderRadius: MewRadius.rLg,
+          borderColor: mew.cardBorder,
+          padding: const EdgeInsets.all(16),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -719,7 +751,7 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
             ],
           ),
         ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 12),
         if (workspaces.isEmpty)
           EmptyState(
             icon: Icons.folder_open_rounded,
@@ -736,7 +768,7 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
               onRemoveRecord: () => unawaited(_removeWorkspaceRecord(work, nodeId, ws)),
               onDeleteFiles: () => unawaited(_deleteWorkspaceAndFiles(work, nodeId, ws)),
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
           ],
       ],
     );
@@ -754,6 +786,9 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
       return const Center(child: CircularProgressIndicator());
     }
     if (_remoteError != null && _overview == null) {
+      if (_isRemoteNotFoundError(_remoteError)) {
+        return _buildRemoteUpgradeView(work, nodeId, isScratch: true);
+      }
       return EmptyState(
         icon: Icons.cloud_off_rounded,
         title: t('无法读取无项目缓存', 'Scratch cache unavailable'),
@@ -1476,8 +1511,10 @@ class _StorageSummaryHeroCard extends StatelessWidget {
     );
 
     return MewCard(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(16),
       borderRadius: MewRadius.rLg,
+      borderColor: mew.cardBorder,
+      elevated: true,
       child: LayoutBuilder(
         builder: (context, constraints) {
           if (constraints.maxWidth < 460) {
@@ -1604,7 +1641,9 @@ class _WorkspaceStorageCard extends StatelessWidget {
 
     return MewCard(
       key: ValueKey('workspace-storage-card-${workspace.id}'),
-      padding: const EdgeInsets.all(14),
+      borderRadius: MewRadius.rLg,
+      borderColor: mew.cardBorder,
+      padding: const EdgeInsets.all(16),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1969,6 +2008,190 @@ class _ScratchPreviewDialog extends StatelessWidget {
               ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+class _StorageSegmentedTabs extends StatelessWidget {
+  const _StorageSegmentedTabs({super.key, required this.controller, required this.tabs});
+
+  final TabController controller;
+  final List<(IconData, String)> tabs;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final listenable = controller.animation ?? controller;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: MewRadius.rPill,
+        border: Border.all(color: mew.subtleBorder, width: 0.9),
+      ),
+      child: ClipRRect(
+        borderRadius: MewRadius.rPill,
+        child: Padding(
+          padding: const EdgeInsets.all(4),
+          child: AnimatedBuilder(
+            animation: listenable,
+            builder: (context, _) {
+              final rawValue = controller.animation?.value ?? controller.index.toDouble();
+              final activeIndex = rawValue.round().clamp(0, tabs.length - 1);
+              return Row(
+                children: [
+                  for (var i = 0; i < tabs.length; i++)
+                    Expanded(
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: MewRadius.rPill,
+                          onTap: () => controller.animateTo(i),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 220),
+                            curve: Curves.easeOutCubic,
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: i == activeIndex ? mew.elevatedSurface : Colors.transparent,
+                              borderRadius: MewRadius.rPill,
+                              border: i == activeIndex
+                                  ? Border.all(color: dark ? mew.cardBorder : mew.subtleBorder, width: 0.8)
+                                  : null,
+                              boxShadow: i == activeIndex ? MewShadows.soft(context) : null,
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Icon(
+                                  tabs[i].$1,
+                                  size: 16,
+                                  color: i == activeIndex ? scheme.primary : scheme.onSurfaceVariant,
+                                ),
+                                const SizedBox(width: 5),
+                                Flexible(
+                                  child: Text(
+                                    tabs[i].$2,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: i == activeIndex ? FontWeight.w700 : FontWeight.w500,
+                                      color: i == activeIndex ? scheme.primary : scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RemoteStorageUpgradeCard extends StatelessWidget {
+  const _RemoteStorageUpgradeCard({
+    required this.endpointHint,
+    required this.upgrading,
+    required this.onUpgrade,
+    required this.onOpenNodeDetail,
+    required this.onRetry,
+  });
+
+  final String endpointHint;
+  final bool upgrading;
+  final VoidCallback onUpgrade;
+  final VoidCallback onOpenNodeDetail;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    return MewCard(
+      key: const ValueKey('storage-remote-upgrade-card'),
+      borderRadius: MewRadius.rLg,
+      borderColor: mew.warning.withValues(alpha: 0.45),
+      elevated: true,
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              IconBadge(Icons.system_update_alt_rounded, size: 40, iconSize: 21, color: mew.warning),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('需要升级远端服务器', 'Server upgrade required'),
+                      style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      t('缺少 $endpointHint 接口', 'Missing $endpointHint endpoint'),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontFamily: 'monospace',
+                        color: mew.warning,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Text(
+            t(
+              '当前连接的云电脑运行较旧版本的 mewhubd，暂不支持工作区存储分析与无项目缓存接口（v2.2+）。请立即更新服务器拓展包后再重试。',
+              'The connected cloud computer is running an older mewhubd version that lacks storage and scratch APIs (v2.2+). Upgrade the server WorkPack and retry.',
+            ),
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.5),
+          ),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.icon(
+                key: const ValueKey('storage-upgrade-node-btn'),
+                onPressed: upgrading ? null : onUpgrade,
+                icon: upgrading
+                    ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.upgrade_rounded, size: 17),
+                label: Text(t('立即更新服务器', 'Upgrade server now')),
+              ),
+              FilledButton.tonalIcon(
+                key: const ValueKey('storage-open-node-detail-btn'),
+                onPressed: onOpenNodeDetail,
+                icon: const Icon(Icons.tune_rounded, size: 16),
+                label: Text(t('版本管理', 'Version & updates')),
+              ),
+              OutlinedButton.icon(
+                onPressed: onRetry,
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(t('重试', 'Retry')),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }

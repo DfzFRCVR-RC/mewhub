@@ -168,7 +168,6 @@ void main() {
                   onSend: (text) async => sent.add(text),
                   onSteer: (_) async {},
                   onKillSwitch: () {},
-                  onPolicyChanged: (_) {},
                   onReasoningChanged: (next) => setState(() => effort = next),
                   onExecutionTierChanged: (next) => setState(() => tier = next),
                   onPickModel: () {},
@@ -283,7 +282,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('ChatHeader _WorkSplitSwitchPill renders node name + Codex badge cleanly at 360px and 1440px', (
+    testWidgets('ChatHeader renders clean new/more controls without top-bar work switch at 360px and 1440px', (
       tester,
     ) async {
       for (final size in [const Size(360, 800), const Size(1440, 900)]) {
@@ -309,20 +308,16 @@ void main() {
                 onNew: () {},
                 onMenu: (_) {},
                 onCloseMap: () {},
-                onSwitchToWork: () {},
-                onPickWorkNode: (_) {},
-                activeWorkNodeName: 'Tokyo Cloud Box',
-                activeWorkEngineLabel: 'Codex',
-                activeWorkNodeOnline: true,
-                workNodeCount: 2,
               ),
             ),
           ),
         );
         await _frames(tester, 5);
 
-        expect(find.text('Tokyo Cloud Box'), findsOneWidget);
-        expect(find.text('Codex'), findsOneWidget);
+        expect(find.byKey(const ValueKey('chat-header-new')), findsOneWidget);
+        expect(find.byKey(const ValueKey('chat-header-more')), findsOneWidget);
+        expect(find.byKey(const ValueKey('chat-header-work-switch')), findsNothing);
+        expect(find.byKey(const ValueKey('chat-header-work-node-picker')), findsNothing);
         expect(find.textContaining('远端代理'), findsNothing);
         expect(tester.takeException(), isNull);
       }
