@@ -113,5 +113,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ env.TAG }}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MewHub $TAG" --notes "MewHub $TAG" --prerelease
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MewHub $TAG" --notes "MewHub $TAG"
           gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS-linux.txt --clobber
