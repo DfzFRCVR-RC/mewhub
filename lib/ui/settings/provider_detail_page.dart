@@ -120,7 +120,9 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     final pasted = data?.text?.trim() ?? '';
     if (pasted.isEmpty) {
-      if (mounted) toast(context, t('剪贴板为空', 'Clipboard is empty'), error: true);
+      if (mounted) {
+        toast(context, t('剪贴板为空', 'Clipboard is empty'), error: true);
+      }
       return;
     }
     await HapticFeedback.selectionClick();
@@ -168,7 +170,9 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
           if (!existing.contains(r.id)) ModelRegistry.guess(r.id, displayName: r.name),
       ];
       _save(_p.copyWith(models: [..._p.models, ...add]));
-      if (mounted) toast(context, t('已添加 ${add.length} 个模型', 'Added ${add.length} models'));
+      if (mounted) {
+        toast(context, t('已添加 ${add.length} 个模型', 'Added ${add.length} models'));
+      }
     } catch (e) {
       if (mounted) toast(context, '$e', error: true);
     } finally {
@@ -261,7 +265,9 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
           ],
         ),
       );
-      if (openSettings == true && mounted) await Navigator.of(context).pushNamed('/settings/network/proxies');
+      if (openSettings == true && mounted) {
+        await Navigator.of(context).pushNamed('/settings/network/proxies');
+      }
       return;
     }
     final selected = await showModalBottomSheet<String>(
@@ -355,16 +361,16 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
             ] else ...[
               IconButton(tooltip: t('分享', 'Share'), icon: const Icon(Icons.qr_code_2_rounded), onPressed: _share),
               IconButton(
-                  tooltip: t('删除', 'Delete'),
-                  icon: Icon(Icons.delete_outline_rounded, color: scheme.error),
-                  onPressed: () async {
-                    if (await confirm(context, t('删除「${_p.name}」？', 'Delete "${_p.name}"?'), destructive: true)) {
-                      _deleted = true;
-                      _store.removeProvider(_p.id);
-                      if (context.mounted) Navigator.pop(context);
-                    }
-                  },
-                ),
+                tooltip: t('删除', 'Delete'),
+                icon: Icon(Icons.delete_outline_rounded, color: scheme.error),
+                onPressed: () async {
+                  if (await confirm(context, t('删除「${_p.name}」？', 'Delete "${_p.name}"?'), destructive: true)) {
+                    _deleted = true;
+                    _store.removeProvider(_p.id);
+                    if (context.mounted) Navigator.pop(context);
+                  }
+                },
+              ),
             ],
           ],
         ),
@@ -388,12 +394,7 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                   onChanged: (_) => setState(() {}),
                   onDone: _saveFields,
                 ),
-                _Field(
-                  controller: _url,
-                  label: 'Base URL',
-                  hint: 'https://api.example.com/v1',
-                  onDone: _saveFields,
-                ),
+                _Field(controller: _url, label: 'Base URL', hint: 'https://api.example.com/v1', onDone: _saveFields),
                 if (!_isNew) _apiKeyField(context),
                 if (_isNew)
                   SwitchListTile(
@@ -658,7 +659,9 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                   TextButton.icon(
                     onPressed: () async {
                       final m = await editModel(context, null);
-                      if (m != null) _save(_p.copyWith(models: [..._p.models, m]));
+                      if (m != null) {
+                        _save(_p.copyWith(models: [..._p.models, m]));
+                      }
                     },
                     icon: const Icon(Icons.add_rounded, size: 18),
                     label: Text(t('添加', 'Add')),
@@ -765,7 +768,6 @@ class _Field extends StatelessWidget {
     required this.label,
     this.hint,
     this.obscure = false,
-    this.enabled = true,
     this.suffix,
     this.onChanged,
     required this.onDone,
@@ -775,7 +777,6 @@ class _Field extends StatelessWidget {
   final String? hint;
   final bool obscure;
   final Widget? suffix;
-  final bool enabled;
   final ValueChanged<String>? onChanged;
   final VoidCallback onDone;
 
@@ -788,7 +789,6 @@ class _Field extends StatelessWidget {
       },
       child: TextField(
         controller: controller,
-        enabled: enabled,
         obscureText: obscure,
         autocorrect: false,
         enableSuggestions: !obscure,

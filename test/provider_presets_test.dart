@@ -41,8 +41,20 @@ void main() {
   });
 
   test('normalization preserves order and enabled state without adding providers', () {
-    final a = ProviderConfig(id: 'a', name: 'A', kind: ProviderKind.openai, baseUrl: 'https://a.example/v1', enabled: false);
-    final b = ProviderConfig(id: 'b', name: 'B', kind: ProviderKind.openai, baseUrl: 'https://b.example/v1', enabled: true);
+    final a = ProviderConfig(
+      id: 'a',
+      name: 'A',
+      kind: ProviderKind.openai,
+      baseUrl: 'https://a.example/v1',
+      enabled: false,
+    );
+    final b = ProviderConfig(
+      id: 'b',
+      name: 'B',
+      kind: ProviderKind.openai,
+      baseUrl: 'https://b.example/v1',
+      enabled: true,
+    );
     expect(normalizeProviders([a, b]).map((p) => p.id), ['a', 'b']);
     expect(normalizeProviders([]), isEmpty);
   });
@@ -67,7 +79,9 @@ void main() {
     final seen = <http.Request>[];
     final client = MockClient((req) async {
       seen.add(req);
-      if (req.url.path.isEmpty) return http.Response("<link href='/brand.png?x=1&amp;y=2' rel='shortcut icon'>", 200);
+      if (req.url.path.isEmpty) {
+        return http.Response("<link href='/brand.png?x=1&amp;y=2' rel='shortcut icon'>", 200);
+      }
       return http.Response.bytes(png, 200);
     });
     final icon = await loadSiteIcon(Uri.parse(host), client: client);

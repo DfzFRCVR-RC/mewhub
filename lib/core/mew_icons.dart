@@ -79,20 +79,14 @@ abstract final class MewIcons {
     rocket,
   ];
 
-  static Widget icon(
-    String asset, {
-    double size = 24,
-    Color? color,
-    Key? key,
-  }) =>
-      SvgPicture.asset(
-        asset,
-        key: key,
-        width: size,
-        height: size,
-        colorFilter: color == null ? null : ColorFilter.mode(color, BlendMode.srcIn),
-        fit: BoxFit.contain,
-      );
+  static Widget icon(String asset, {double size = 24, Color? color, Key? key}) => SvgPicture.asset(
+    asset,
+    key: key,
+    width: size,
+    height: size,
+    colorFilter: color == null ? null : ColorFilter.mode(color, BlendMode.srcIn),
+    fit: BoxFit.contain,
+  );
 }
 
 /// Renders a Lucide SVG for asset paths (`assets/icons/*.svg`), or falls back to

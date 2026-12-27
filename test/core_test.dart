@@ -143,7 +143,8 @@ void main() {
     test('settings defaults are valid', () {
       final s = AppSettings.initial();
       expect(s.assistants, isNotEmpty);
-      expect(s.providers.any((p) => p.kind == ProviderKind.anthropic), isTrue);
+      expect(s.providers, isEmpty);
+      expect(s.assistants.length, 3);
       final again = AppSettings.fromJson(jsonDecode(jsonEncode(s.toJson())) as Map<String, dynamic>);
       expect(again.providers.length, s.providers.length);
       expect(again.currentAssistantId, s.currentAssistantId);

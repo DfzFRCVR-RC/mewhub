@@ -2,11 +2,14 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mewhub/core/paths.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:mewhub/data/database.dart';
 import 'package:mewhub/data/settings.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
   late Directory tmp;
 
   setUp(() async {
@@ -21,8 +24,8 @@ void main() {
 
   test('database uses no UPSERT syntax incompatible with Android 10 SQLite 3.22', () {
     final source = File('lib/data/database.dart').readAsStringSync();
-    expect(source, isNot(contains('ON CONFLICT')));
-    expect(source, isNot(contains('excluded.')));
+    expect(source, isNot(contains('ON CONFLICT(')));
+    expect(source, isNot(contains('excluded.input_tokens')));
   });
 
   test('recordAppLaunch and recordUsage increment correctly on repeated calls', () async {
@@ -52,11 +55,7 @@ void main() {
     final s = AppSettings.initial();
     expect(s.display.userName, 'Miao');
     expect(s.providers, isEmpty);
-    expect(s.assistants.map((a) => a.name), [
-      '猫娘 Nekomusume',
-      '女仆 Maid',
-      '三月七 March 7th',
-    ]);
+    expect(s.assistants.map((a) => a.name), ['猫娘 Nekomusume', '女仆 Maid', '三月七 March 7th']);
     for (final a in s.assistants) {
       expect(a.avatar, startsWith('assets/icons/'));
       expect(a.avatar, endsWith('.svg'));

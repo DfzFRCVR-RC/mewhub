@@ -10,7 +10,6 @@ import 'package:mewhub/core/i18n.dart';
 import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/core/paths.dart';
 import 'package:mewhub/data/database.dart';
-import 'package:mewhub/ai/provider_config.dart';
 import 'package:mewhub/state/settings_store.dart';
 import 'package:mewhub/ui/settings/provider_detail_page.dart';
 import 'package:mewhub/ui/settings/settings_page.dart';
@@ -391,7 +390,15 @@ void main() {
       addTearDown(() => HttpOverrides.global = prevOverrides);
 
       // Add a user provider with an API key so it is pre-selected in the initial sync dialog
-      store.upsertProvider(ProviderConfig(kind: ProviderKind.openai, id: _fixtureProviderId, name: 'Fixture Gateway', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-zako-test-key'));
+      store.upsertProvider(
+        ProviderConfig(
+          kind: ProviderKind.openai,
+          id: _fixtureProviderId,
+          name: 'Fixture Gateway',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-zako-test-key',
+        ),
+      );
       await tester.runAsync(store.flush);
 
       var snapshotReceived = false;
@@ -698,7 +705,8 @@ void main() {
       await _pumpUntil(
         tester,
         () =>
-            revokedEntityIds.isNotEmpty && !store.value.work.syncedProvidersFor('node-sync-1').contains(_fixtureProviderId),
+            revokedEntityIds.isNotEmpty &&
+            !store.value.work.syncedProvidersFor('node-sync-1').contains(_fixtureProviderId),
       );
       await tester.pump();
       await tester.runAsync(store.flush);

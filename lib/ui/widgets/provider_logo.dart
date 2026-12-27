@@ -233,4 +233,3 @@ class _MonogramContent extends StatelessWidget {
     );
   }
 }
-

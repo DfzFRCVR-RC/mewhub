@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 
 import '../../core/mew_icons.dart';
+
 import 'package:flutter/services.dart';
 
 import '../../ai/model_registry.dart';
@@ -646,7 +647,8 @@ class AvatarView extends StatelessWidget {
   final double size;
   final bool bordered;
 
-  bool get _isImage => value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg') || value.endsWith('.svg');
+  bool get _isImage =>
+      value.contains('/') || value.endsWith('.png') || value.endsWith('.jpg') || value.endsWith('.svg');
 
   @override
   Widget build(BuildContext context) {
