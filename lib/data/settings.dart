@@ -737,7 +737,10 @@ class AppSettings {
         if (assistant.id == defaultAssistantId)
           defaults[defaultAssistantId]!
         else
-          assistant.copyWith(avatar: _isEmojiAvatar(assistant.avatar) ? MewIcons.sparkles : assistant.avatar),
+          assistant.copyWith(
+            name: _legacyAssistantName(assistant.name),
+            avatar: _isEmojiAvatar(assistant.avatar) ? MewIcons.sparkles : assistant.avatar,
+          ),
     ];
     final cur = asStr(j['currentAssistantId']);
     final currentId = list.any((a) => a.id == cur) ? cur : list.first.id;
@@ -750,7 +753,7 @@ class AppSettings {
       language: enumByName(AppLang.values, j['language'], AppLang.system),
       accentIndex: asInt(j['accentIndex']),
       providers: normalizeProviders(
-        j['providers'] == null ? defaultProviders() : mapList(j['providers'], ProviderConfig.fromJson),
+        _mergeProviders(j['providers'] == null ? null : mapList(j['providers'], ProviderConfig.fromJson)),
       ),
       assistants: list,
       currentAssistantId: currentId,
@@ -888,4 +891,31 @@ bool _isEmojiAvatar(String value) {
     return false;
   }
   return value.isNotEmpty;
+}
+
+/// Always keep the built-in official provider: restore it if missing so it can
+/// never be deleted by an older build or a tampered config.
+List<ProviderConfig> _mergeProviders(List<ProviderConfig>? stored) {
+  final list = stored ?? const <ProviderConfig>[];
+  if (list.any((p) => p.id == miaowuProviderId)) {
+    return [
+      for (final p in list)
+        p.id == miaowuProviderId
+            ? p.copyWith(
+                name: miaowuProvider().name,
+                baseUrl: miaowuProvider().baseUrl,
+                builtIn: true,
+                official: true,
+                enabled: true,
+              )
+            : p,
+    ];
+  }
+  return [miaowuProvider(), ...list];
+}
+
+/// Older builds concatenated a Chinese and an English name; keep the Chinese one.
+String _legacyAssistantName(String name) {
+  const map = {'猫娘 Nekomusume': '猫娘', '女仆 Maid': '女仆', '三月七 March 7th': '三月七'};
+  return map[name] ?? name;
 }

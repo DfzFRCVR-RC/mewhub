@@ -256,6 +256,7 @@ class _ProviderCard extends StatelessWidget {
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (p.official) ...[const SizedBox(width: 6), _OfficialTag()],
                     ],
                   ),
                   const SizedBox(height: 5),
@@ -274,10 +275,16 @@ class _ProviderCard extends StatelessWidget {
                 ],
               ),
             ),
-            Switch(
-              value: p.enabled,
-              onChanged: (v) => store.upsertProvider(p.copyWith(enabled: v)),
-            ),
+            if (p.official)
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: Icon(Icons.chevron_right_rounded, color: scheme.onSurfaceVariant),
+              )
+            else
+              Switch(
+                value: p.enabled,
+                onChanged: (v) => store.upsertProvider(p.copyWith(enabled: v)),
+              ),
           ],
         ),
       ),
@@ -333,5 +340,33 @@ Future<bool> importProviderCode(BuildContext context, String code) async {
   } catch (e) {
     if (context.mounted) toast(context, t('无法识别的配置: $e', 'Unrecognised config: $e'), error: true);
     return false;
+  }
+}
+
+class _OfficialTag extends StatelessWidget {
+  const _OfficialTag();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.28), width: 0.8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.verified_rounded, size: 11, color: scheme.primary),
+          const SizedBox(width: 2),
+          Text(
+            t('官方', 'Official'),
+            style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: scheme.onPrimaryContainer),
+          ),
+        ],
+      ),
+    );
   }
 }

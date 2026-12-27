@@ -25,6 +25,8 @@ class Placeholders {
     'char': ('助手名称', 'Assistant name'),
   };
 
+  /// Replaces `{{user}}`, `{{char}}`, `{{cur_date}}` etc. — used by the
+  /// system prompt, preset messages and the assistant greeting.
   static String apply(String text, {required AppSettings s, required Assistant a, ModelConfig? model}) {
     if (!text.contains('{{')) return text;
     final now = DateTime.now();
@@ -45,6 +47,9 @@ class Placeholders {
     };
     return text.replaceAllMapped(RegExp(r'\{\{\s*([a-zA-Z_]+)\s*\}\}'), (m) => values[m.group(1)!] ?? m.group(0)!);
   }
+
+  /// Applies placeholders to a new-chat greeting (no model context yet).
+  static String forGreeting(String text, AppSettings s, Assistant a) => apply(text, s: s, a: a);
 
   /// Message template: `{{message}}`, `{{role}}`, `{{time}}`, `{{date}}`.
   static String template(String tpl, ChatMessage m) {

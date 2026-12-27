@@ -360,17 +360,18 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
               ),
             ] else ...[
               IconButton(tooltip: t('分享', 'Share'), icon: const Icon(Icons.qr_code_2_rounded), onPressed: _share),
-              IconButton(
-                tooltip: t('删除', 'Delete'),
-                icon: Icon(Icons.delete_outline_rounded, color: scheme.error),
-                onPressed: () async {
-                  if (await confirm(context, t('删除「${_p.name}」？', 'Delete "${_p.name}"?'), destructive: true)) {
-                    _deleted = true;
-                    _store.removeProvider(_p.id);
-                    if (context.mounted) Navigator.pop(context);
-                  }
-                },
-              ),
+              if (!_p.official)
+                IconButton(
+                  tooltip: t('删除', 'Delete'),
+                  icon: Icon(Icons.delete_outline_rounded, color: scheme.error),
+                  onPressed: () async {
+                    if (await confirm(context, t('删除「${_p.name}」？', 'Delete "${_p.name}"?'), destructive: true)) {
+                      _deleted = true;
+                      _store.removeProvider(_p.id);
+                      if (context.mounted) Navigator.pop(context);
+                    }
+                  },
+                ),
             ],
           ],
         ),
@@ -380,7 +381,7 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
             SettingsGroup(
               title: t('基本', 'Basics'),
               children: [
-                if (!_isNew)
+                if (!_isNew && !_p.official)
                   SwitchListTile(
                     secondary: const IconBadge(Icons.power_settings_new_rounded),
                     title: Text(t('启用', 'Enabled')),
@@ -393,8 +394,15 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                   label: t('名称', 'Name'),
                   onChanged: (_) => setState(() {}),
                   onDone: _saveFields,
+                  enabled: !_p.official,
                 ),
-                _Field(controller: _url, label: 'Base URL', hint: 'https://api.example.com/v1', onDone: _saveFields),
+                _Field(
+                  controller: _url,
+                  label: 'Base URL',
+                  hint: 'https://api.example.com/v1',
+                  onDone: _saveFields,
+                  enabled: !_p.official,
+                ),
                 if (!_isNew) _apiKeyField(context),
                 if (_isNew)
                   SwitchListTile(
@@ -768,6 +776,7 @@ class _Field extends StatelessWidget {
     required this.label,
     this.hint,
     this.obscure = false,
+    this.enabled = true,
     this.suffix,
     this.onChanged,
     required this.onDone,
@@ -776,6 +785,7 @@ class _Field extends StatelessWidget {
   final String label;
   final String? hint;
   final bool obscure;
+  final bool enabled;
   final Widget? suffix;
   final ValueChanged<String>? onChanged;
   final VoidCallback onDone;
@@ -789,6 +799,7 @@ class _Field extends StatelessWidget {
       },
       child: TextField(
         controller: controller,
+        enabled: enabled,
         obscureText: obscure,
         autocorrect: false,
         enableSuggestions: !obscure,

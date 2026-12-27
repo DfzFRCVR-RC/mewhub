@@ -10,14 +10,35 @@ import 'package:mewhub/data/provider_branding.dart';
 import 'package:mewhub/data/settings.dart';
 
 void main() {
-  test('fresh install has no preset providers', () {
+  test('fresh install ships exactly one official Miaowu provider', () {
     final list = AppSettings.initial().providers;
-    expect(list, isEmpty);
-    expect(defaultProviders(), isEmpty);
-    expect(normalizeProviders([]), isEmpty);
+    expect(list, hasLength(1));
+    expect(list.single.name, 'Miaowu');
+    expect(list.single.official, isTrue);
+    expect(list.single.baseUrl, 'https://miaoapi.ciyo.kdns.fr/v1');
+    expect(defaultProviders().single.id, miaowuProviderId);
   });
 
-  test('existing settings preserve user-added providers without injecting any preset', () {
+  test('bare provider URLs get /v1 appended automatically', () {
+    expect(
+      ProviderConfig(kind: ProviderKind.openai, name: 'x', baseUrl: 'https://miaoapi.ciyo.kdns.fr/').baseUrl,
+      'https://miaoapi.ciyo.kdns.fr/v1',
+    );
+    expect(
+      ProviderConfig.fromJson({'name': 'x', 'baseUrl': 'https://api.example.com'}).baseUrl,
+      'https://api.example.com/v1',
+    );
+    expect(
+      ProviderConfig.fromJson({'name': 'x', 'baseUrl': 'https://api.example.com/v1'}).baseUrl,
+      'https://api.example.com/v1',
+    );
+    expect(
+      ProviderConfig.fromJson({'name': 'x', 'baseUrl': 'https://generativelanguage.googleapis.com/v1beta'}).baseUrl,
+      'https://generativelanguage.googleapis.com/v1beta',
+    );
+  });
+
+  test('existing settings preserve user-added providers without injecting presets', () {
     final custom = ProviderConfig(
       id: 'custom',
       kind: ProviderKind.openai,
@@ -34,10 +55,10 @@ void main() {
       'chatModelId': 'model',
     };
     final s = AppSettings.fromJson(old);
-    expect(s.providers.map((p) => p.id), ['custom', 'p-ollama']);
-    expect(s.providers.first.toJson(), custom.toJson());
+    expect(s.providers.map((p) => p.id), ['p-miaowu', 'custom', 'p-ollama']);
+    expect(s.providers.firstWhere((p) => p.id == 'custom').toJson(), custom.toJson());
     expect(s.chatModelId, 'model');
-    expect(AppSettings.fromJson(s.toJson()).providers.map((p) => p.id), ['custom', 'p-ollama']);
+    expect(AppSettings.fromJson(s.toJson()).providers.map((p) => p.id), ['p-miaowu', 'custom', 'p-ollama']);
   });
 
   test('normalization preserves order and enabled state without adding providers', () {
@@ -62,7 +83,11 @@ void main() {
   test('every built-in provider brand icon asset exists and custom providers get deterministic monograms', () {
     for (final entry in providerIconAssets.entries) {
       expect(File(entry.value).existsSync(), isTrue, reason: entry.key);
-      expect(File(entry.value).readAsBytesSync().take(4), [137, 80, 78, 71]);
+      if (entry.value.endsWith('.png')) {
+        expect(File(entry.value).readAsBytesSync().take(4), [137, 80, 78, 71]);
+      } else {
+        expect(File(entry.value).readAsStringSync(), startsWith('<svg'));
+      }
       expect(builtInProviderBrandStyles.containsKey(entry.key), isTrue, reason: entry.key);
     }
     expect(providerMonogram('My Gateway'), 'MG');

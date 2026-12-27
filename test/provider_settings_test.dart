@@ -52,7 +52,9 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(app(const ProvidersPage(), dark: dark));
       await tester.pumpAndSettle();
-      expect(store.value.providers, isEmpty);
+      expect(store.value.providers, hasLength(1));
+      expect(store.value.providers.single.official, isTrue);
+      expect(find.text('Miaowu'), findsOneWidget);
       expect(find.text('添加'), findsOneWidget);
       await tester.tap(find.text('添加'));
       await tester.pumpAndSettle();

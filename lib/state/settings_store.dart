@@ -339,15 +339,22 @@ class SettingsStore extends ChangeNotifier {
   void upsertProvider(ProviderConfig p) => update((s) {
     final list = [...s.providers];
     final i = list.indexWhere((e) => e.id == p.id);
+    final next = i >= 0 && list[i].official
+        ? p.copyWith(name: list[i].name, baseUrl: list[i].baseUrl, builtIn: true, official: true, enabled: true)
+        : p;
     if (i >= 0) {
-      list[i] = p;
+      list[i] = next;
     } else {
-      list.add(p);
+      list.add(next);
     }
     return s.copyWith(providers: list);
   });
 
-  void removeProvider(String id) => update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
+  void removeProvider(String id) {
+    final target = _settings.providers.where((e) => e.id == id).firstOrNull;
+    if (target != null && target.official) return;
+    update((s) => s.copyWith(providers: s.providers.where((e) => e.id != id).toList()));
+  }
 
   void upsertProxy(ProxyConfig proxy) => update((s) {
     final list = [...s.proxies];

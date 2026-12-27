@@ -15,6 +15,7 @@ const providerIconAssets = {
   'p-volc': 'assets/providers/volc.png',
   'p-zhipu': 'assets/providers/zhipu.png',
   'p-xai': 'assets/providers/xai.png',
+  'p-miaowu': 'assets/providers/miaowu.svg',
 };
 
 /// How a bundled provider icon asset should be framed inside its circular badge.
@@ -88,6 +89,15 @@ class ProviderBrandStyle {
 /// Tuned per-provider styling matching each bundled full-bleed 512×512 HD brand emblem
 /// All 12 render edge-to-edge with zero dark inversion.
 const Map<String, ProviderBrandStyle> builtInProviderBrandStyles = {
+  'p-miaowu': ProviderBrandStyle(
+    accent: Color(0xFFE98CAE),
+    lightBgStart: Color(0xFFF7C6D9),
+    lightBgEnd: Color(0xFFF09BB8),
+    darkBgStart: Color(0xFF8A4B62),
+    darkBgEnd: Color(0xFF5E3044),
+    surface: ProviderIconSurface.fullBleedArt,
+    backdropTone: ProviderBackdropTone.vibrant,
+  ),
   'p-openai': ProviderBrandStyle(
     accent: Color(0xFF10A37F),
     lightBgStart: Color(0xFF16352F),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import '../../ai/provider_config.dart';
 import '../../data/provider_branding.dart';
@@ -157,7 +158,15 @@ class _ProviderLogoState extends State<ProviderLogo> {
 
   Widget _buildAssetContent(String asset, ProviderBrandStyle style, double size, bool dark) {
     final fit = style.surface == ProviderIconSurface.fullBleedArt ? BoxFit.cover : BoxFit.contain;
-    Widget buildFallback() => Image.asset(asset, fit: fit, filterQuality: FilterQuality.high);
+    Widget buildFallback() {
+      if (asset.endsWith('.svg')) {
+        return Padding(
+          padding: EdgeInsets.all(size * 0.18),
+          child: SvgPicture.asset(asset, fit: BoxFit.contain),
+        );
+      }
+      return Image.asset(asset, fit: fit, filterQuality: FilterQuality.high);
+    }
 
     Widget image = buildFallback();
 

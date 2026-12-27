@@ -68,27 +68,27 @@ Never solve homework outright. Work through problems one step at a time, asking 
 List<Assistant> defaultAssistants() => [
   Assistant(
     id: defaultAssistantId,
-    name: '猫娘 Nekomusume',
+    name: '猫娘',
     avatar: MewIcons.cat,
     systemPrompt: catgirlPersona,
     tags: const ['猫娘', '陪伴'],
-    greeting: '{{user}} 回来啦？本猫娘已经在这里等了一会儿了，尾巴都摇累了。今天想聊些什么，或者要我帮你整理点什么？',
+    greeting: '主人回来啦？本猫娘已经在这里等了一会儿了，尾巴都摇累了。今天想聊些什么，或者要我帮你整理点什么？',
   ),
   Assistant(
-    name: '女仆 Maid',
+    name: '女仆',
     avatar: MewIcons.chefHat,
     systemPrompt: maidPersona,
     temperature: 0.4,
     localTools: const {LocalTool.timeInfo},
     tags: const ['女仆', '管家'],
-    greeting: '欢迎回来，{{user}} 大人。今日的日程与事务已备妥，请问先从哪一件开始安排？',
+    greeting: '欢迎回来，主人。今日的日程与事务已备妥，请问先从哪一件开始安排？',
   ),
   Assistant(
-    name: '三月七 March 7th',
+    name: '三月七',
     avatar: MewIcons.snowflake,
     systemPrompt: march7thPersona,
     tags: const ['星穹列车', '存护'],
-    greeting: '嘿，{{user}}！这回我可没惹麻烦，还随时准备帮上忙。先拍张照留个纪念，然后我们开始吧。',
+    greeting: '嘿，开拓者！这回我可没惹麻烦，还随时准备帮上忙。先拍张照留个纪念，然后我们开始吧。',
   ),
 ];
 
@@ -96,8 +96,22 @@ List<ModeInjection> defaultModes() => [
   ModeInjection(id: '00000000-0000-4000-8000-0000000000a1', name: '学习模式 Learning', content: learningModePrompt),
 ];
 
-/// No preset providers: users add every provider manually in Settings → Providers.
-List<ProviderConfig> defaultProviders() => const [];
+const miaowuProviderId = 'p-miaowu';
+const miaowuBaseUrl = 'https://miaoapi.ciyo.kdns.fr/v1';
+
+/// 官方内置供应商 Miaowu（原版二改）。地址不带 /v1 时自动补齐。
+ProviderConfig miaowuProvider() => ProviderConfig(
+  id: miaowuProviderId,
+  kind: ProviderKind.openai,
+  name: 'Miaowu',
+  baseUrl: miaowuBaseUrl,
+  builtIn: true,
+  enabled: true,
+  official: true,
+);
+
+/// 只有一个内置官方供应商，用户可自行增删。
+List<ProviderConfig> defaultProviders() => [miaowuProvider()];
 
 /// Normalization never injects providers; user order and enabled state are preserved.
 List<ProviderConfig> normalizeProviders(List<ProviderConfig> providers) => providers;

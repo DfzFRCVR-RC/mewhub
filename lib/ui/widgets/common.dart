@@ -845,7 +845,10 @@ class AvatarView extends StatelessWidget {
     final mew = MewThemeColors.of(context);
     Widget inner;
     if (value.startsWith('assets/icons/') && value.endsWith('.svg')) {
-      inner = MewIcons.icon(value, size: size * 0.62, color: scheme.primary);
+      inner = Padding(
+        padding: EdgeInsets.all(size * 0.16),
+        child: MewIcons.icon(value, size: size * 0.62, color: scheme.primary),
+      );
     } else if (value.startsWith('asset:')) {
       inner = Image.asset(
         value.substring('asset:'.length),
@@ -858,7 +861,10 @@ class AvatarView extends StatelessWidget {
         inner = Transform.scale(scale: 1.35, child: inner);
       }
     } else if (value.endsWith('.svg') && value.contains('/')) {
-      inner = MewSvgOrMono(asset: value, size: size * 0.62, color: scheme.primary, fallback: MewIcons.cat);
+      inner = Padding(
+        padding: EdgeInsets.all(size * 0.16),
+        child: MewSvgOrMono(asset: value, size: size * 0.62, color: scheme.primary, fallback: MewIcons.cat),
+      );
     } else if (value.isNotEmpty && _isImage) {
       inner = Image.file(
         File(AppPaths.resolve(value)),

@@ -202,7 +202,7 @@ class ProviderConfig {
     required this.name,
     this.enabled = true,
     this.apiKey = '',
-    required this.baseUrl,
+    required String baseUrl,
     this.models = const [],
     this.headers = const [],
     this.useResponsesApi = false,
@@ -215,7 +215,9 @@ class ProviderConfig {
     this.balancePath = '',
     this.proxyId = '',
     this.builtIn = false,
-  }) : id = id ?? newId();
+    this.official = false,
+  }) : baseUrl = _normalizeBaseUrl(baseUrl),
+       id = id ?? newId();
 
   final String id;
   final ProviderKind kind;
@@ -226,6 +228,19 @@ class ProviderConfig {
   /// picked round-robin per request.
   final String apiKey;
   final String baseUrl;
+
+  /// 形如 `https://example.com` 的 OpenAI 兼容地址自动补 `/v1`。
+  /// 已带路径（`/v1`、`/v1beta` 等）或已有自定义路径时保持不变。
+  String get normalizedBaseUrl {
+    final u = baseUrl.trim();
+    if (u.isEmpty) return u;
+    final uri = Uri.tryParse(u);
+    if (uri == null) return u.replaceAll(RegExp(r'/+$'), '');
+    final path = uri.path.replaceAll(RegExp(r'/+$'), '');
+    if (path.isEmpty) return '${u.replaceAll(RegExp(r'/+$'), '')}/v1';
+    return u.replaceAll(RegExp(r'/+$'), '');
+  }
+
   final List<ModelConfig> models;
   final List<KeyValue> headers;
 
@@ -250,6 +265,9 @@ class ProviderConfig {
   final String proxyId;
 
   final bool builtIn;
+
+  /// 官方内置（应用二改方提供的默认供应商）。
+  final bool official;
 
   Iterable<String> get _rawKeys => apiKey.split(RegExp(r'[\s,]+')).map((e) => e.trim()).where((e) => e.isNotEmpty);
 
@@ -277,7 +295,17 @@ class ProviderConfig {
     ProviderKind.google => vertex ? 'Vertex AI' : 'Google Gemini',
   };
 
-  String get trimmedBaseUrl => baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  String get trimmedBaseUrl => normalizedBaseUrl;
+
+  static String _normalizeBaseUrl(String raw) {
+    final u = raw.trim();
+    if (u.isEmpty) return u;
+    final uri = Uri.tryParse(u);
+    if (uri == null) return u.replaceAll(RegExp(r'/+$'), '');
+    final path = uri.path.replaceAll(RegExp(r'/+$'), '');
+    if (path.isEmpty) return '${u.replaceAll(RegExp(r'/+$'), '')}/v1';
+    return u.replaceAll(RegExp(r'/+$'), '');
+  }
 
   /// Chat Completions has no generic native search tool. Its OpenRouter
   /// adapter can request the web plugin; the other protocols have native tools.
@@ -309,6 +337,8 @@ class ProviderConfig {
     String? balancePath,
     String? proxyId,
     String? id,
+    bool? builtIn,
+    bool? official,
   }) => ProviderConfig(
     id: id ?? this.id,
     kind: kind ?? this.kind,
@@ -327,7 +357,8 @@ class ProviderConfig {
     balanceUrl: balanceUrl ?? this.balanceUrl,
     balancePath: balancePath ?? this.balancePath,
     proxyId: proxyId ?? this.proxyId,
-    builtIn: builtIn,
+    builtIn: builtIn ?? this.builtIn,
+    official: official ?? this.official,
   );
 
   factory ProviderConfig.fromJson(Map<String, dynamic> j) => ProviderConfig(
@@ -336,7 +367,7 @@ class ProviderConfig {
     name: asStr(j['name'], 'Provider'),
     enabled: asBool(j['enabled'], true),
     apiKey: asStr(j['apiKey']),
-    baseUrl: asStr(j['baseUrl']),
+    baseUrl: _normalizeBaseUrl(asStr(j['baseUrl'])),
     models: mapList(j['models'], ModelConfig.fromJson),
     headers: mapList(j['headers'], KeyValue.fromJson),
     useResponsesApi: asBool(j['useResponsesApi']),
@@ -349,6 +380,7 @@ class ProviderConfig {
     balancePath: asStr(j['balancePath']),
     proxyId: asStr(j['proxyId']),
     builtIn: asBool(j['builtIn']),
+    official: asBool(j['official']),
   );
 
   /// [withSecrets] = false strips the API key (for share codes without keys).
@@ -371,5 +403,6 @@ class ProviderConfig {
     'balancePath': balancePath,
     'proxyId': proxyId,
     'builtIn': builtIn,
+    'official': official,
   };
 }

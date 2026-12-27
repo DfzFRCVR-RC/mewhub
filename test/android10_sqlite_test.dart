@@ -54,8 +54,9 @@ void main() {
   test('fresh settings have three SVG-avatar personas and user name Miao', () {
     final s = AppSettings.initial();
     expect(s.display.userName, 'Miao');
-    expect(s.providers, isEmpty);
-    expect(s.assistants.map((a) => a.name), ['猫娘 Nekomusume', '女仆 Maid', '三月七 March 7th']);
+    expect(s.providers, hasLength(1));
+    expect(s.providers.single.name, 'Miaowu');
+    expect(s.assistants.map((a) => a.name), ['猫娘', '女仆', '三月七']);
     for (final a in s.assistants) {
       expect(a.avatar, startsWith('assets/icons/'));
       expect(a.avatar, endsWith('.svg'));
