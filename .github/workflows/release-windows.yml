@@ -1,0 +1,96 @@
+name: Release Windows x64 ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build (e.g. v2.3.1)'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.47.9'
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      build: ${{ steps.v.outputs.build }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - id: v
+        shell: bash
+        run: |
+          tag="$TAG"
+          version="${tag#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag '$tag' is not semver (expected vMAJOR.MINOR.PATCH[-suffix])"
+            exit 1
+          fi
+          core="${version%%-*}"
+          IFS=. read -r ma mi pa <<< "$core"
+          build=$(( ma * 10000 + mi * 100 + pa ))
+          pre=false
+          [[ "$version" == *-* ]] && pre=true
+          {
+            echo "version=$core"
+            echo "build=$build"
+            echo "prerelease=$pre"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $tag -> version $core ($build), prerelease=$pre"
+
+  windows:
+    name: Windows x64 ZIP
+    needs: [meta, test]
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          BUILD: ${{ needs.meta.outputs.build }}
+        run: |
+          flutter build windows --release --build-name="$env:VERSION" --build-number="$env:BUILD"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/MewHub-$($env:VERSION)-windows-x64.zip" -Force
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          (cd dist && sha256sum ./*.zip | sed -e 's/\r$//' -e 's/ \*/  /' > SHA256SUMS-windows.txt)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ env.TAG }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MewHub $TAG" --notes "MewHub $TAG" --prerelease
+          gh release upload "$TAG" dist/*.zip dist/SHA256SUMS-windows.txt --clobber
