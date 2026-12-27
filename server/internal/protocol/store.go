@@ -407,6 +407,18 @@ func (s *Store) UpdateSessionFields(sessionID string, opts SessionUpdate) (*Sess
 	return s.GetSession(sessionID)
 }
 
+// UpdateWorkspaceSessions updates cached workspace_name and workspace_path for all sessions belonging to workspaceID.
+func (s *Store) UpdateWorkspaceSessions(workspaceID, newName, newPath string) error {
+	if workspaceID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`UPDATE sessions SET workspace_name = ?, workspace_path = ? WHERE workspace_id = ?`,
+		newName, newPath, workspaceID,
+	)
+	return err
+}
+
 // AddSessionUsage increments cumulative token and cost totals on a session row.
 func (s *Store) AddSessionUsage(sessionID string, inputTokens, outputTokens int64, estimatedUSD float64) error {
 	now := time.Now().UnixMilli()

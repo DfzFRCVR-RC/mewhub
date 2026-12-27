@@ -1568,3 +1568,138 @@ func TestOutboundReasoningEffortUltraMaxAndAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgeAliasedProviderModelAndDeduplicatedFailover(t *testing.T) {
+	const (
+		keyA      = "sk-dedup-a-11111111"
+		keyB      = "sk-dedup-b-22222222"
+		keyC      = "sk-dedup-c-33333333"
+		keyD      = "sk-dedup-d-44444444"
+		keyE      = "sk-dedup-e-55555555"
+		localModA = "11111111-1111-4111-8111-111111111111"
+		localModB = "22222222-2222-4222-8222-222222222222"
+	)
+
+	var mu sync.Mutex
+	var attemptedAuths []string
+	var capturedModels []string
+	failAll := false
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		attemptedAuths = append(attemptedAuths, r.Header.Get("Authorization"))
+		capturedModels = append(capturedModels, asString(body["model"]))
+		shouldFail := failAll
+		mu.Unlock()
+
+		if shouldFail {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"rate limited"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"resp_alias_ok","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":3}}`)
+	}))
+	defer upstream.Close()
+
+	store, err := vault.NewStore("", vault.ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	pAJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:              "uuid-phone-a",
+		Kind:            "openai",
+		Name:            "OpenAI",
+		BaseURL:         upstream.URL + "/v1",
+		UseResponsesAPI: true,
+		Keys:            []string{keyA, keyB, keyC},
+		Models:          []vault.ModelEntry{{ID: "gpt-5.3-codex", LocalID: localModA}},
+	})
+	pBJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:              "uuid-phone-b",
+		Kind:            "openai",
+		Name:            "OpenAI",
+		BaseURL:         upstream.URL + "/v1/",
+		UseResponsesAPI: true,
+		Keys:            []string{keyC, keyD, keyE},
+		Models:          []vault.ModelEntry{{ID: "gpt-5.3-codex", LocalID: localModB}},
+	})
+	if _, _, err := store.ApplySnapshotWithReport([]vault.SyncEntity{
+		{EntityID: "provider:uuid-phone-a", Kind: "provider", HLC: "2026-12-27T01:00:00Z#1", WriterDevice: "phone-a", Payload: pAJSON},
+	}, "phone-a"); err != nil {
+		t.Fatalf("snapshot phone-a: %v", err)
+	}
+	if _, report, err := store.ApplySnapshotWithReport([]vault.SyncEntity{
+		{EntityID: "provider:uuid-phone-b", Kind: "provider", HLC: "2026-12-27T01:05:00Z#1", WriterDevice: "phone-b", Payload: pBJSON},
+	}, "phone-b"); err != nil {
+		t.Fatalf("snapshot phone-b: %v", err)
+	} else if report.KeysAdded != 2 || report.KeysDeduplicated != 1 || report.KeysTotal != 5 {
+		t.Fatalf("unexpected merge report: %+v", report)
+	}
+
+	tokens := vault.NewTokenManager()
+	tokCanon, _ := tokens.Mint(vault.TokenScope{
+		SessionID:        "s-alias-canon",
+		AllowedProviders: []string{"uuid-phone-a"},
+		Budget:           vault.BudgetPolicy{MaxTurnUSD: 1.0},
+	})
+	tokAlias, _ := tokens.Mint(vault.TokenScope{
+		SessionID:        "s-alias-alt",
+		AllowedProviders: []string{"uuid-phone-b"},
+		Budget:           vault.BudgetPolicy{MaxTurnUSD: 1.0},
+	})
+	proxy := NewProxy(store, tokens, "", nil)
+
+	// 1. Canonical token can call BOTH canonical provider ID and alias provider ID, and AliasLocalID rewrites to canonical model ID.
+	for _, tc := range []struct {
+		tok   string
+		path  string
+		model string
+	}{
+		{tokCanon, "/p/uuid-phone-a/v1/responses", localModA},
+		{tokCanon, "/p/uuid-phone-b/v1/responses", localModB},
+		{tokAlias, "/p/uuid-phone-a/v1/responses", localModB},
+	} {
+		body := fmt.Sprintf(`{"model":%q,"stream":false,"input":"ping"}`, tc.model)
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tc.tok)
+		rec := httptest.NewRecorder()
+		proxy.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s with model %s expected 200, got %d: %s", tc.path, tc.model, rec.Code, rec.Body.String())
+		}
+	}
+	mu.Lock()
+	for i, m := range capturedModels {
+		if m != "gpt-5.3-codex" {
+			t.Fatalf("request %d upstream model=%q, want gpt-5.3-codex", i, m)
+		}
+	}
+	attemptedAuths = nil
+	failAll = true
+	mu.Unlock()
+
+	// 2. On 429 across all keys, failover tries EXACTLY the 5 unique keys once each (no duplicate attempt for keyC).
+	reqFail := httptest.NewRequest(http.MethodPost, "/p/uuid-phone-b/v1/responses", strings.NewReader(`{"model":"gpt-5.3-codex","stream":false,"input":"failover"}`))
+	reqFail.Header.Set("Authorization", "Bearer "+tokCanon)
+	recFail := httptest.NewRecorder()
+	proxy.Handler().ServeHTTP(recFail, reqFail)
+	if recFail.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after exhausting all unique keys, got %d", recFail.Code)
+	}
+	mu.Lock()
+	gotAuths := append([]string(nil), attemptedAuths...)
+	mu.Unlock()
+	if len(gotAuths) != 5 {
+		t.Fatalf("expected exactly 5 unique failover attempts (zero duplicate keyC), got %d: %v", len(gotAuths), gotAuths)
+	}
+	seen := make(map[string]bool)
+	for _, a := range gotAuths {
+		if seen[a] {
+			t.Fatalf("duplicate failover attempt detected for %q in %v", a, gotAuths)
+		}
+		seen[a] = true
+	}
+}

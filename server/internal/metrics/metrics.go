@@ -101,6 +101,7 @@ type Collector struct {
 
 	platform platformState
 
+	sampleMu     sync.Mutex
 	mu           sync.Mutex
 	latest       NodeMetricsSnapshot
 	history      []MetricsSample
@@ -209,6 +210,9 @@ func (c *Collector) Snapshot(activeSessions, runningTurns int) NodeMetricsSnapsh
 }
 
 func (c *Collector) sampleOnce() {
+	c.sampleMu.Lock()
+	defer c.sampleMu.Unlock()
+
 	now := time.Now()
 	snap := c.collectPlatform(now)
 	snap.TsMs = now.UnixMilli()

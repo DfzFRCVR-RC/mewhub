@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -17,30 +19,91 @@ import 'work_nodes_page.dart';
 /// Cross-node synchronization overview showing which local providers are
 /// authorized per server, surfacing multi-device secret conflicts, and offering
 /// one-tap global key revocation and sync-all actions.
-class WorkSyncOverviewPage extends StatelessWidget {
+class WorkSyncOverviewPage extends StatefulWidget {
   const WorkSyncOverviewPage({super.key});
+
+  @override
+  State<WorkSyncOverviewPage> createState() => _WorkSyncOverviewPageState();
+}
+
+class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
+  final Set<String> _autoFetchedNodeIds = {};
+  final Set<String> _refreshingNodeIds = {};
+
+  bool _isOnlineConnection(WorkConnectionState state) =>
+      state == WorkConnectionState.connected || state == WorkConnectionState.degradedSse;
+
+  void _maybeAutoFetchSyncStatuses(WorkAppState work, List<WorkNode> nodes) {
+    final onlineIds = <String>{
+      for (final node in nodes)
+        if (_isOnlineConnection(work.connectionStateFor(node.id))) node.id,
+    };
+    _autoFetchedNodeIds.removeWhere((id) => !onlineIds.contains(id));
+    final toFetch = onlineIds.where((id) => !_autoFetchedNodeIds.contains(id)).toList();
+    if (toFetch.isEmpty) return;
+    _autoFetchedNodeIds.addAll(toFetch);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      for (final nodeId in toFetch) {
+        unawaited(_refreshSyncStatus(work, nodeId));
+      }
+    });
+  }
+
+  Future<void> _refreshSyncStatus(WorkAppState work, String nodeId) async {
+    if (_refreshingNodeIds.contains(nodeId)) return;
+    setState(() => _refreshingNodeIds.add(nodeId));
+    try {
+      await work.fetchSyncStatus(nodeId);
+    } finally {
+      if (mounted) {
+        setState(() => _refreshingNodeIds.remove(nodeId));
+      }
+    }
+  }
 
   Future<void> _syncAllNodes(BuildContext context, WorkAppState work) async {
     if (work.nodes.isEmpty) return;
     toast(context, t('正在向全部 ${work.nodes.length} 台节点加密同步…', 'Encrypting & syncing ${work.nodes.length} node(s)…'));
     var ok = 0;
     var failed = 0;
+    var hasReport = false;
+    var keysAdded = 0;
+    var keysDeduplicated = 0;
+    var preservedOthers = 0;
+    var keysTotal = 0;
+    var localDupRemoved = 0;
     for (final node in work.nodes) {
       try {
-        await work.syncNodeNow(node.id, fullSnapshot: true);
+        final res = await work.syncNodeNow(node.id, fullSnapshot: true);
         ok++;
+        localDupRemoved += res.localDuplicateKeysRemoved;
+        final report = res.mergeReport;
+        if (report != null && report.hasData) {
+          hasReport = true;
+          keysAdded += report.keysAdded;
+          keysDeduplicated += report.keysDeduplicated;
+          preservedOthers += report.providersPreservedOtherDevices;
+          keysTotal += report.keysTotal;
+        }
       } catch (_) {
         failed++;
       }
     }
     if (!context.mounted) return;
-    toast(
-      context,
-      failed == 0
-          ? t('全部 $ok 台节点加密同步完成', 'All $ok node(s) synced')
-          : t('同步完成：$ok 台成功，$failed 台失败', 'Synced $ok node(s), $failed failed'),
-      error: failed > 0,
-    );
+    final aggregate = hasReport
+        ? WorkSyncMergeReport(
+            keysAdded: keysAdded,
+            keysDeduplicated: keysDeduplicated,
+            providersPreservedOtherDevices: preservedOthers,
+            keysTotal: keysTotal,
+          )
+        : null;
+    final mergeDetails = formatWorkSyncMergeSummary(aggregate, localDuplicatesRemoved: localDupRemoved);
+    final baseMsg = failed == 0
+        ? t('全部 $ok 台节点加密同步完成', 'All $ok node(s) synced')
+        : t('同步完成：$ok 台成功，$failed 台失败', 'Synced $ok node(s), $failed failed');
+    toast(context, mergeDetails.isEmpty ? baseMsg : '$baseMsg\n$mergeDetails', error: failed > 0);
   }
 
   Future<void> _revokeProviderGlobally(
@@ -123,6 +186,9 @@ class WorkSyncOverviewPage extends StatelessWidget {
     final settings = store.value;
     final work = maybeWatchWorkState(context);
     final nodes = work?.nodes ?? const <WorkNode>[];
+    if (work != null && nodes.isNotEmpty) {
+      _maybeAutoFetchSyncStatuses(work, nodes);
+    }
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
@@ -210,11 +276,30 @@ class WorkSyncOverviewPage extends StatelessWidget {
                                   height: 1.45,
                                 ),
                               ),
+                              if (item.conflict.sharedKeyCount > 0 || item.conflict.newKeyCount > 0) ...[
+                                const SizedBox(height: 6),
+                                MewPillBadge(
+                                  label: t(
+                                    '重叠 ${item.conflict.sharedKeyCount} 个 · 新增 ${item.conflict.newKeyCount} 个',
+                                    'Shared ${item.conflict.sharedKeyCount} · New ${item.conflict.newKeyCount}',
+                                  ),
+                                  icon: Icons.merge_type_rounded,
+                                  color: scheme.primary,
+                                  compact: true,
+                                ),
+                              ],
                               const SizedBox(height: 10),
                               Wrap(
                                 spacing: 8,
                                 runSpacing: 8,
                                 children: [
+                                  FilledButton.icon(
+                                    key: ValueKey('overview-merge-${item.node.id}-${item.conflict.entityId}'),
+                                    onPressed: () =>
+                                        _resolveConflict(context, work!, item.node, item.conflict, 'merge'),
+                                    icon: const Icon(Icons.merge_type_rounded, size: 17),
+                                    label: Text(t('合并去重', 'Merge & dedup')),
+                                  ),
                                   OutlinedButton(
                                     key: ValueKey('overview-keep-existing-${item.node.id}-${item.conflict.entityId}'),
                                     onPressed: () =>
@@ -241,6 +326,21 @@ class WorkSyncOverviewPage extends StatelessWidget {
                         ),
                     ],
                   ),
+
+                if (work != null)
+                  for (final node in nodes)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+                      child: WorkSyncDedupCard(
+                        key: ValueKey('work-sync-dedup-card-${node.id}'),
+                        node: node,
+                        status: work.syncStatusFor(node.id),
+                        overlap: work.cloudKeyOverlapFor(node.id),
+                        loading: _refreshingNodeIds.contains(node.id),
+                        showNodeTitle: nodes.length > 1,
+                        onRefresh: () => unawaited(_refreshSyncStatus(work, node.id)),
+                      ),
+                    ),
 
                 SettingsGroup(
                   index: 1,

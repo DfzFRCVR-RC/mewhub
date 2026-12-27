@@ -349,7 +349,9 @@ class _ChatDrawerState extends State<ChatDrawer> {
               },
             ),
           if (work != null && isWork)
-            Expanded(child: WorkDrawerPanel(onClose: _close))
+            Expanded(
+              child: WorkDrawerPanel(embedded: widget.embedded, onClose: _close),
+            )
           else ...[
             SidebarChatToolbar(
               folders: folders,
@@ -386,11 +388,46 @@ class _ChatDrawerState extends State<ChatDrawer> {
         ],
       ),
     );
-    if (widget.embedded) return Material(color: scheme.surface, child: content);
+    final mew = MewThemeColors.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final gradientSurface = DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.035 : 0.018), scheme.surface),
+            scheme.surface,
+            Color.alphaBlend(scheme.surfaceContainerLow.withValues(alpha: dark ? 0.75 : 0.65), scheme.surface),
+          ],
+        ),
+      ),
+      child: content,
+    );
+    if (widget.embedded) {
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          border: Border(
+            right: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.9),
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: mew.shadowColor.withValues(alpha: dark ? 0.24 : 0.045),
+              blurRadius: 18,
+              offset: const Offset(2, 0),
+            ),
+          ],
+        ),
+        child: Material(color: Colors.transparent, child: gradientSurface),
+      );
+    }
     return Drawer(
       width: 316,
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      clipBehavior: Clip.antiAlias,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.horizontal(right: Radius.circular(MewRadius.lg))),
-      child: content,
+      child: Material(color: scheme.surface, child: gradientSurface),
     );
   }
 
@@ -624,86 +661,98 @@ class _AssistantHeaderState extends State<_AssistantHeader> {
           child: DecoratedBox(
             decoration: BoxDecoration(borderRadius: MewRadius.rMd, boxShadow: _open ? MewShadows.soft(context) : null),
             child: Material(
-              color: bg,
-              shape: RoundedRectangleBorder(
-                borderRadius: MewRadius.rMd,
-                side: BorderSide(color: borderColor, width: _open ? 1.0 : 0.8),
-              ),
+              color: Colors.transparent,
+              borderRadius: MewRadius.rMd,
               clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                key: const ValueKey('sidebar-current-assistant'),
-                onHighlightChanged: (v) {
-                  if (_pressed != v) setState(() => _pressed = v);
-                },
-                onTap: () => unawaited(_pick(triggerContext, store, app)),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
-                  child: Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(2),
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: _open
-                                ? scheme.primary.withValues(alpha: dark ? 0.7 : 0.55)
-                                : scheme.primary.withValues(alpha: 0.25),
-                            width: _open ? 1.4 : 1.0,
-                          ),
-                        ),
-                        child: ClipOval(
-                          child: AvatarView(value: a.avatar, fallback: a.name, size: 34),
-                        ),
-                      ),
-                      const SizedBox(width: 11),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              a.name.trim().isEmpty ? 'MewBot' : a.name.trim(),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                            ),
-                            Text(
-                              t('切换助手', 'Switch assistant'),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: _open
-                              ? scheme.primary.withValues(alpha: dark ? 0.22 : 0.14)
-                              : mew.accentSoft.withValues(alpha: dark ? 0.75 : 0.9),
-                          shape: BoxShape.circle,
-                          border: Border.all(
-                            color: _open
-                                ? scheme.primary.withValues(alpha: 0.32)
-                                : mew.cardBorder.withValues(alpha: 0.72),
-                            width: 0.75,
-                          ),
-                        ),
-                        child: AnimatedRotation(
-                          turns: _open ? 0.5 : 0.0,
-                          duration: MewMotion.duration(context, MewMotion.fast),
-                          curve: MewMotion.decelerate,
-                          child: Icon(
-                            Icons.keyboard_arrow_up_rounded,
-                            size: 18,
-                            color: _open ? scheme.primary : scheme.onSurfaceVariant,
-                          ),
-                        ),
-                      ),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Color.alphaBlend(Colors.white.withValues(alpha: dark ? 0.04 : 0.42), bg),
+                      bg,
                     ],
+                  ),
+                  borderRadius: MewRadius.rMd,
+                  border: Border.all(color: borderColor, width: _open ? 1.0 : 0.85),
+                ),
+                child: InkWell(
+                  key: const ValueKey('sidebar-current-assistant'),
+                  hoverColor: scheme.primary.withValues(alpha: dark ? 0.10 : 0.05),
+                  onHighlightChanged: (v) {
+                    if (_pressed != v) setState(() => _pressed = v);
+                  },
+                  onTap: () => unawaited(_pick(triggerContext, store, app)),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+                    child: Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _open
+                                  ? scheme.primary.withValues(alpha: dark ? 0.7 : 0.55)
+                                  : scheme.primary.withValues(alpha: 0.25),
+                              width: _open ? 1.4 : 1.0,
+                            ),
+                          ),
+                          child: ClipOval(
+                            child: AvatarView(value: a.avatar, fallback: a.name, size: 34),
+                          ),
+                        ),
+                        const SizedBox(width: 11),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                a.name.trim().isEmpty ? 'MewBot' : a.name.trim(),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                              ),
+                              Text(
+                                t('切换助手', 'Switch assistant'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: _open
+                                ? scheme.primary.withValues(alpha: dark ? 0.22 : 0.14)
+                                : mew.accentSoft.withValues(alpha: dark ? 0.75 : 0.9),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: _open
+                                  ? scheme.primary.withValues(alpha: 0.32)
+                                  : mew.cardBorder.withValues(alpha: 0.72),
+                              width: 0.75,
+                            ),
+                          ),
+                          child: AnimatedRotation(
+                            turns: _open ? 0.5 : 0.0,
+                            duration: MewMotion.duration(context, MewMotion.fast),
+                            curve: MewMotion.decelerate,
+                            child: Icon(
+                              Icons.keyboard_arrow_up_rounded,
+                              size: 18,
+                              color: _open ? scheme.primary : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),

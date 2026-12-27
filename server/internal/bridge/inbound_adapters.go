@@ -71,9 +71,24 @@ func (p *Proxy) authorizeProviderRequest(
 	}
 
 	providerID = r.PathValue("provider_id")
-	if len(scope.AllowedProviders) > 0 && !slices.Contains(scope.AllowedProviders, providerID) {
-		writeBridgeError(w, http.StatusForbidden, "provider_not_allowed", "provider not allowed for this session token", scrubber)
-		return scope, "", provider, false
+	if len(scope.AllowedProviders) > 0 {
+		allowed := slices.Contains(scope.AllowedProviders, providerID)
+		if !allowed && p.store != nil {
+			canonicalID := p.store.ResolveProviderID(providerID)
+			allowed = slices.Contains(scope.AllowedProviders, canonicalID)
+			if !allowed && canonicalID != "" {
+				for _, ap := range scope.AllowedProviders {
+					if p.store.ResolveProviderID(ap) == canonicalID {
+						allowed = true
+						break
+					}
+				}
+			}
+		}
+		if !allowed {
+			writeBridgeError(w, http.StatusForbidden, "provider_not_allowed", "provider not allowed for this session token", scrubber)
+			return scope, "", provider, false
+		}
 	}
 
 	if err := p.tokens.CheckBudget(scope.SessionID); err != nil {
@@ -97,7 +112,7 @@ func resolveModelConfig(provider vault.ProviderEntry, req map[string]any) (strin
 	modelID := asString(req["model"])
 	var modelCfg *vault.ModelEntry
 	for i := range provider.Models {
-		if provider.Models[i].ID == modelID || (provider.Models[i].LocalID != "" && provider.Models[i].LocalID == modelID) {
+		if provider.Models[i].ID == modelID || (provider.Models[i].LocalID != "" && provider.Models[i].LocalID == modelID) || slices.Contains(provider.Models[i].AliasLocalIDs, modelID) {
 			m := provider.Models[i]
 			modelCfg = &m
 			if m.ID != "" && m.ID != modelID {

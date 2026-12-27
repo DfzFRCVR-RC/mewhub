@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mewhub/ai/provider_config.dart';
+import 'package:mewhub/core/net.dart';
 import 'package:mewhub/core/paths.dart';
 import 'package:mewhub/data/database.dart';
 import 'package:mewhub/data/settings.dart';
@@ -923,6 +925,547 @@ void main() {
           ),
         );
         expect(ctrl.activeReasoningEffort, 'xhigh');
+      }, _DirectHttpOverrides());
+    });
+  });
+
+  group('Workspace editing, archiveSession, and hardDeleteSession', () {
+    late Directory tempDir;
+    late SettingsStore store;
+    late AppDatabase db;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('mewhub_ws_core');
+      AppPaths.support = tempDir;
+      AppPaths.cache = tempDir;
+      FlutterSecureStorage.setMockInitialValues({});
+      store = await SettingsStore.load();
+      db = await AppDatabase.open(p.join(tempDir.path, 'mewhub.db'));
+    });
+
+    tearDown(() async {
+      await db.close();
+      store.dispose();
+      await store.flush();
+      await tempDir.delete(recursive: true);
+    });
+
+    test(
+      'updateWorkspace and updateProjectWorkspace sync workspace cache, filter, sessions, and controllers',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          final patchRequests = <Map<String, dynamic>>[];
+          final patchPaths = <String>[];
+          WebSocket? serverWs;
+          final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() async {
+            await serverWs?.close();
+            await server.close(force: true);
+          });
+
+          server.listen((req) async {
+            if (req.uri.path == '/api/v1/ws') {
+              serverWs = await WebSocketTransformer.upgrade(req);
+              return;
+            }
+            final bodyText = await utf8.decoder.bind(req).join();
+            final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+            req.response.headers.contentType = ContentType.json;
+
+            if (req.method == 'GET' && req.uri.path == '/api/v1/node/capabilities') {
+              req.response.write(jsonEncode({'node_id': 'n1', 'node_name': 'Node 1', 'protocol_version': 1}));
+            } else if (req.method == 'GET' && req.uri.path == '/api/v1/workspaces') {
+              req.response.write(
+                jsonEncode({
+                  'workspaces': [
+                    {'id': 'ws1', 'name': 'Old Name', 'path': '/srv/old', 'is_git_repo': true, 'git_branch': 'main'},
+                    {'id': 'ws2', 'name': 'Other', 'path': '/srv/other'},
+                  ],
+                }),
+              );
+            } else if (req.method == 'GET' && req.uri.path == '/api/v1/sessions') {
+              req.response.write(
+                jsonEncode({
+                  'sessions': [
+                    {
+                      'session_id': 's-path',
+                      'node_id': 'n1',
+                      'workspace_path': '/srv/old',
+                      'workspace_name': 'Old Name',
+                      'title': 'By path',
+                    },
+                    {
+                      'session_id': 's-id',
+                      'node_id': 'n1',
+                      'workspace_id': 'ws1',
+                      'workspace_name': 'Old Name',
+                      'title': 'By id',
+                    },
+                    {
+                      'session_id': 's-other',
+                      'node_id': 'n1',
+                      'workspace_path': '/srv/other',
+                      'workspace_name': 'Other',
+                      'title': 'Unrelated',
+                    },
+                  ],
+                }),
+              );
+            } else if (req.method == 'GET' && req.uri.path == '/api/v1/skills') {
+              req.response.write(jsonEncode({'skills': const []}));
+            } else if (req.method == 'PATCH' && req.uri.path.startsWith('/api/v1/workspaces/')) {
+              patchPaths.add(req.uri.path);
+              patchRequests.add(body);
+              req.response.write(
+                jsonEncode({
+                  'workspace': {
+                    'id': 'ws1',
+                    'name': body['name'] ?? 'Old Name',
+                    'path': body['path'] ?? '/srv/old',
+                    'is_git_repo': true,
+                    'git_branch': 'develop',
+                  },
+                }),
+              );
+            } else {
+              req.response.statusCode = 404;
+              req.response.write(jsonEncode({'error': 'not found'}));
+            }
+            await req.response.close();
+          });
+
+          final keys = await generateDeviceKeys(deviceId: 'dev-ws');
+          final secrets = WorkNodeSecrets(
+            deviceId: keys.deviceId,
+            deviceEd25519PrivB64: keys.ed25519PrivB64,
+            deviceEd25519PubB64: keys.ed25519PubB64,
+            accessToken: 'tok-ws',
+          );
+          final node = WorkNode(id: 'n1', name: 'WS Node', address: '127.0.0.1', port: server.port, useTls: false);
+
+          final work = WorkAppState(store: store, db: db);
+          addTearDown(work.dispose);
+          await work.saveNode(node, secrets: secrets);
+
+          final sByPath = WorkSession(
+            id: 's-path',
+            nodeId: 'n1',
+            workspacePath: '/srv/old',
+            workspaceName: 'Old Name',
+            title: 'By path',
+          );
+          final sById = WorkSession(
+            id: 's-id',
+            nodeId: 'n1',
+            workspacePath: 'ws1',
+            workspaceName: 'Old Name',
+            title: 'By id',
+          );
+          final sOther = WorkSession(
+            id: 's-other',
+            nodeId: 'n1',
+            workspacePath: '/srv/other',
+            workspaceName: 'Other',
+            title: 'Unrelated',
+          );
+          await db.saveWorkSession(sByPath);
+          await db.saveWorkSession(sById);
+          await db.saveWorkSession(sOther);
+
+          await work.init(autoConnect: false);
+          await work.connectNode('n1');
+          await _waitFor(() => work.activeWorkspaces.length == 2 && work.sessions.length == 3);
+
+          final dbOnly = WorkSession(
+            id: 's-db-only',
+            nodeId: 'n1',
+            workspacePath: '/srv/old',
+            workspaceName: 'Old Name',
+            title: 'DB only',
+          );
+          await db.saveWorkSession(dbOnly);
+
+          final pathController = await work.openSession('s-path');
+          work.setWorkspaceFilter('/srv/old');
+          var notifications = 0;
+          work.addListener(() => notifications++);
+
+          // Direct transport call trims non-null fields and omits empty/false optional fields.
+          final transport = work.transportForNode('n1')!;
+          final direct = await transport.updateWorkspace(
+            'ws1',
+            name: '  Trimmed  ',
+            path: '   ',
+            defaultEngine: '  codex-appserver  ',
+            defaultModel: '',
+            approvalPolicy: '  on-request  ',
+          );
+          expect(direct.name, 'Trimmed');
+          expect(direct.gitBranch, 'develop');
+          expect(patchPaths.last, '/api/v1/workspaces/ws1');
+          expect(patchRequests.last, {
+            'name': 'Trimmed',
+            'default_engine': 'codex-appserver',
+            'approval_policy': 'on-request',
+          });
+
+          // AppState call updates workspace cache, filter, in-memory/DB sessions, and active controller.
+          final updated = await work.updateProjectWorkspace(
+            'ws1',
+            name: '  New Name  ',
+            path: '  /srv/new  ',
+            createIfMissing: true,
+            defaultEngine: 'claude-code',
+            defaultModel: 'claude-sonnet-4',
+            approvalPolicy: 'never',
+          );
+          expect(patchRequests.last, {
+            'name': 'New Name',
+            'path': '/srv/new',
+            'create_if_missing': true,
+            'default_engine': 'claude-code',
+            'default_model': 'claude-sonnet-4',
+            'approval_policy': 'never',
+          });
+          expect(updated.name, 'New Name');
+          expect(updated.path, '/srv/new');
+          expect(work.activeWorkspaces.firstWhere((w) => w.id == 'ws1').name, 'New Name');
+          expect(work.activeWorkspaces.firstWhere((w) => w.id == 'ws1').path, '/srv/new');
+          expect(work.selectedWorkspaceFilter, 'ws1');
+          expect(notifications, greaterThan(0));
+
+          // Controller and in-memory sessions stay synchronized.
+          expect(pathController.session.workspaceName, 'New Name');
+          expect(pathController.session.workspacePath, '/srv/new');
+          final memByPath = work.sessions.firstWhere((s) => s.id == 's-path');
+          expect(memByPath.workspaceName, 'New Name');
+          expect(memByPath.workspacePath, '/srv/new');
+          final memById = work.sessions.firstWhere((s) => s.id == 's-id');
+          expect(memById.workspaceName, 'New Name');
+          expect(memById.workspacePath, 'ws1');
+          final memOther = work.sessions.firstWhere((s) => s.id == 's-other');
+          expect(memOther.workspaceName, 'Other');
+          expect(memOther.workspacePath, '/srv/other');
+
+          // SQLite rows (including DB-only session) are updated too.
+          expect((await db.getWorkSession('s-path'))?.workspacePath, '/srv/new');
+          expect((await db.getWorkSession('s-path'))?.workspaceName, 'New Name');
+          expect((await db.getWorkSession('s-id'))?.workspacePath, 'ws1');
+          expect((await db.getWorkSession('s-id'))?.workspaceName, 'New Name');
+          expect((await db.getWorkSession('s-db-only'))?.workspacePath, '/srv/new');
+          expect((await db.getWorkSession('s-db-only'))?.workspaceName, 'New Name');
+          expect((await db.getWorkSession('s-other'))?.workspaceName, 'Other');
+        }, _DirectHttpOverrides());
+      },
+    );
+
+    test('archiveSession and hardDeleteSession handle online, 404/405 fallback, 500 error, and offline', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final requests = <String>[];
+        final bulkBodies = <Map<String, dynamic>>[];
+        var bulkDeleteStatus = 200;
+        WebSocket? serverWs;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          requests.add('${req.method} ${req.uri.path}');
+          if (req.uri.path == '/api/v1/ws') {
+            serverWs = await WebSocketTransformer.upgrade(req);
+            return;
+          }
+          final bodyText = await utf8.decoder.bind(req).join();
+          final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+          req.response.headers.contentType = ContentType.json;
+
+          if (req.method == 'GET' && req.uri.path == '/api/v1/node/capabilities') {
+            req.response.write(jsonEncode({'node_id': 'n1', 'node_name': 'Node 1', 'protocol_version': 1}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/workspaces') {
+            req.response.write(jsonEncode({'workspaces': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/sessions') {
+            req.response.write(
+              jsonEncode({
+                'sessions': [
+                  for (final id in ['s-arch', 's-hard', 's-404', 's-405', 's-500', 's-off'])
+                    {'session_id': id, 'node_id': 'n1', 'workspace_id': 'ws1', 'title': id},
+                ],
+              }),
+            );
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/skills') {
+            req.response.write(jsonEncode({'skills': const []}));
+          } else if (req.method == 'DELETE' && req.uri.path.startsWith('/api/v1/sessions/')) {
+            req.response.write(jsonEncode({'archived': true}));
+          } else if (req.method == 'POST' && req.uri.path == '/api/v1/sessions/bulk-delete') {
+            bulkBodies.add(body);
+            req.response.statusCode = bulkDeleteStatus;
+            if (bulkDeleteStatus >= 400) {
+              req.response.write(jsonEncode({'error': 'status $bulkDeleteStatus'}));
+            } else {
+              req.response.write(
+                jsonEncode({'deleted_count': (body['session_ids'] as List).length, 'freed_events': 3}),
+              );
+            }
+          } else {
+            req.response.statusCode = 404;
+            req.response.write(jsonEncode({'error': 'not found'}));
+          }
+          await req.response.close();
+        });
+
+        final keys = await generateDeviceKeys(deviceId: 'dev-del');
+        final secrets = WorkNodeSecrets(
+          deviceId: keys.deviceId,
+          deviceEd25519PrivB64: keys.ed25519PrivB64,
+          deviceEd25519PubB64: keys.ed25519PubB64,
+          accessToken: 'tok-del',
+        );
+        final node = WorkNode(id: 'n1', name: 'Del Node', address: '127.0.0.1', port: server.port, useTls: false);
+
+        final work = WorkAppState(store: store, db: db);
+        addTearDown(work.dispose);
+        await work.saveNode(node, secrets: secrets);
+
+        for (final id in ['s-arch', 's-hard', 's-404', 's-405', 's-500', 's-off']) {
+          await db.saveWorkSession(WorkSession(id: id, nodeId: 'n1', workspacePath: 'ws1', title: id));
+        }
+
+        await work.init(autoConnect: false);
+        await work.connectNode('n1');
+        await _waitFor(
+          () => work.transportForNode('n1')?.isConnected == true && requests.contains('GET /api/v1/sessions'),
+        );
+        await work.syncRemoteSessions('n1', hydrateHistory: false);
+        expect(work.sessions.length, 6);
+
+        // archiveSession calls DELETE and removes locally without calling bulk-delete.
+        await work.openSession('s-arch');
+        expect(work.controllerForSession('s-arch'), isNotNull);
+        await work.archiveSession('s-arch');
+        expect(requests, contains('DELETE /api/v1/sessions/s-arch'));
+        expect(bulkBodies, isEmpty);
+        expect(work.sessions.any((s) => s.id == 's-arch'), isFalse);
+        expect(work.controllerForSession('s-arch'), isNull);
+        expect(await db.getWorkSession('s-arch'), isNull);
+
+        // hardDeleteSession calls bulk-delete with hard_delete: true and removes locally.
+        await work.openSession('s-hard');
+        await work.hardDeleteSession('s-hard');
+        expect(bulkBodies.last, {
+          'session_ids': ['s-hard'],
+          'hard_delete': true,
+        });
+        expect(work.sessions.any((s) => s.id == 's-hard'), isFalse);
+        expect(work.controllerForSession('s-hard'), isNull);
+        expect(await db.getWorkSession('s-hard'), isNull);
+
+        // Legacy 404 fallback calls deleteSession (DELETE /api/v1/sessions/s-404) and removes locally.
+        bulkDeleteStatus = 404;
+        await work.hardDeleteSession('s-404');
+        await _waitFor(() => requests.contains('DELETE /api/v1/sessions/s-404'));
+        expect(work.sessions.any((s) => s.id == 's-404'), isFalse);
+        expect(await db.getWorkSession('s-404'), isNull);
+
+        // Legacy 405 fallback also falls back to deleteSession.
+        bulkDeleteStatus = 405;
+        await work.hardDeleteSession('s-405');
+        await _waitFor(() => requests.contains('DELETE /api/v1/sessions/s-405'));
+        expect(work.sessions.any((s) => s.id == 's-405'), isFalse);
+        expect(await db.getWorkSession('s-405'), isNull);
+
+        // Non-404/405 error rethrows without removing local session.
+        bulkDeleteStatus = 500;
+        await expectLater(work.hardDeleteSession('s-500'), throwsA(isA<ApiException>()));
+        expect(work.sessions.any((s) => s.id == 's-500'), isTrue);
+        expect(await db.getWorkSession('s-500'), isNotNull);
+
+        // Offline fallback removes session cleanly without sending bulk-delete.
+        final prevBulkCount = bulkBodies.length;
+        await work.disconnectNode('n1');
+        await work.hardDeleteSession('s-off');
+        expect(bulkBodies.length, prevBulkCount);
+        expect(work.sessions.any((s) => s.id == 's-off'), isFalse);
+        expect(await db.getWorkSession('s-off'), isNull);
+      }, _DirectHttpOverrides());
+    });
+
+    test('parses sync dedup models, legacy empty status, and dispatches resolveSyncConflict merge', () async {
+      final ws = WorkWorkspaceInfo.fromJson(const {
+        'id': 'ws-1',
+        'name': 'Demo',
+        'path': '/srv/demo',
+        'default_engine': 'codex-appserver',
+        'default_model': 'p1/gpt-5',
+        'approval_policy': 'sandbox_auto',
+      });
+      expect(ws.defaultEngine, 'codex-appserver');
+      expect(ws.defaultModel, 'p1/gpt-5');
+      expect(ws.approvalPolicy, 'sandbox_auto');
+
+      final conflict = WorkSyncConflict.fromJson(const {
+        'entity_id': 'provider:p-a',
+        'kind': 'provider',
+        'existing_mask': 'sk-A***',
+        'incoming_mask': 'sk-C***',
+        'existing_device': 'phone-a',
+        'incoming_device': 'phone-b',
+        'detected_at': 1234,
+        'shared_key_count': 1,
+        'existing_key_count': 3,
+        'incoming_key_count': 3,
+        'new_key_count': 2,
+      });
+      expect(conflict.sharedKeyCount, 1);
+      expect(conflict.existingKeyCount, 3);
+      expect(conflict.incomingKeyCount, 3);
+      expect(conflict.newKeyCount, 2);
+
+      const emptyReport = WorkSyncMergeReport();
+      expect(emptyReport.hasData, isFalse);
+
+      final legacyStatus = WorkVaultSyncStatus.fromJson(const {});
+      expect(legacyStatus.providers, isEmpty);
+      expect(legacyStatus.totalKeyCount, 0);
+      expect(legacyStatus.deviceCount, 0);
+      expect(legacyStatus.conflicts, isEmpty);
+
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final resolveCalls = <Map<String, dynamic>>[];
+        var syncStatusCalls = 0;
+        var returnLegacyStatus = false;
+        WebSocket? serverWs;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() async {
+          await serverWs?.close();
+          await server.close(force: true);
+        });
+
+        server.listen((req) async {
+          if (req.uri.path == '/api/v1/ws') {
+            serverWs = await WebSocketTransformer.upgrade(req);
+            return;
+          }
+          final bodyText = await utf8.decoder.bind(req).join();
+          final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+          req.response.headers.contentType = ContentType.json;
+
+          if (req.method == 'GET' && req.uri.path == '/api/v1/node/capabilities') {
+            req.response.write(jsonEncode({'node_id': 'n-sync', 'node_name': 'Sync Node', 'protocol_version': 1}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/workspaces') {
+            req.response.write(jsonEncode({'workspaces': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/skills') {
+            req.response.write(jsonEncode({'skills': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/sessions') {
+            req.response.write(jsonEncode({'sessions': const []}));
+          } else if (req.method == 'GET' && req.uri.path == '/api/v1/sync/status') {
+            syncStatusCalls++;
+            if (returnLegacyStatus) {
+              req.response.write(
+                jsonEncode({
+                  'summary': const {'mode': 'machine_sealed', 'revision': 2},
+                }),
+              );
+            } else {
+              req.response.write(
+                jsonEncode({
+                  'summary': {
+                    'mode': 'machine_sealed',
+                    'locked': false,
+                    'revision': 5,
+                    'provider_count': 1,
+                    'total_key_count': 3,
+                    'device_count': 2,
+                    'conflict_count': 0,
+                    'updated_at': 1700000000000,
+                  },
+                  'providers': [
+                    {
+                      'id': 'p-a',
+                      'alias_ids': ['p-b'],
+                      'name': 'Pool',
+                      'kind': 'openai',
+                      'base_url': 'https://api.openai.com/v1',
+                      'key_count': 3,
+                      'masked_keys': ['sk-A***', 'sk-B***', 'sk-C***'],
+                      'key_fingerprints': [
+                        workKeyFingerprint('sk-A'),
+                        workKeyFingerprint('sk-B'),
+                        workKeyFingerprint('sk-C'),
+                      ],
+                      'source_devices': ['phone-a', 'phone-b'],
+                      'model_count': 2,
+                    },
+                  ],
+                  'conflicts': const [],
+                }),
+              );
+            }
+          } else if (req.method == 'POST' && req.uri.path == '/api/v1/sync/conflicts/resolve') {
+            resolveCalls.add(body);
+            req.response.write(jsonEncode({'ok': true}));
+          } else {
+            req.response.statusCode = 404;
+            req.response.write(jsonEncode({'error': 'not found'}));
+          }
+          await req.response.close();
+        });
+
+        final localProvider = ProviderConfig(
+          id: 'p-b',
+          kind: ProviderKind.openai,
+          name: 'Pool',
+          apiKey: 'sk-C, sk-D, sk-E',
+          baseUrl: 'https://api.openai.com/v1',
+        );
+        store.update(
+          (s) => s.copyWith(
+            providers: [localProvider],
+            work: const WorkPreferences(
+              syncedProvidersByNode: {
+                'n-sync': ['p-b'],
+              },
+            ),
+          ),
+        );
+
+        final keys = await generateDeviceKeys(deviceId: 'dev-sync-v22');
+        final secrets = WorkNodeSecrets(
+          deviceId: keys.deviceId,
+          deviceEd25519PrivB64: keys.ed25519PrivB64,
+          deviceEd25519PubB64: keys.ed25519PubB64,
+          accessToken: 'tok-sync',
+        );
+        final node = WorkNode(id: 'n-sync', name: 'Sync Node', address: '127.0.0.1', port: server.port, useTls: false);
+        final work = WorkAppState(store: store, db: db);
+        addTearDown(work.dispose);
+        await work.saveNode(node, secrets: secrets);
+        await work.init(autoConnect: false);
+        await work.connectNode('n-sync');
+        await _waitFor(() => work.syncStatusFor('n-sync') != null);
+
+        final status = work.syncStatusFor('n-sync')!;
+        expect(status.totalKeyCount, 3);
+        expect(status.deviceCount, 2);
+        expect(status.providers.single.aliasIds, ['p-b']);
+
+        final overlap = work.cloudKeyOverlapFor('n-sync')!;
+        expect(overlap.duplicateOnCloudKeys, 1);
+        expect(overlap.newKeysToAdd, 2);
+        expect(overlap.otherDeviceOnlyKeys, 2);
+        expect(overlap.projectedTotalKeys, 5);
+
+        final beforeCalls = syncStatusCalls;
+        await work.resolveSyncConflict('n-sync', 'provider:p-a', 'merge');
+        expect(resolveCalls.single, {'entity_id': 'provider:p-a', 'resolution': 'merge'});
+        expect(syncStatusCalls, greaterThan(beforeCalls));
+
+        returnLegacyStatus = true;
+        final legacyFetched = await work.fetchSyncStatus('n-sync');
+        expect(legacyFetched, isNotNull);
+        expect(legacyFetched!.providers, isEmpty);
+        expect(legacyFetched.totalKeyCount, 0);
       }, _DirectHttpOverrides());
     });
   });

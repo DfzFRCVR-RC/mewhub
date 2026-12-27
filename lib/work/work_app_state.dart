@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../core/net.dart';
 import '../core/util.dart';
 import '../data/database.dart';
 import '../data/proxy_config.dart';
@@ -67,6 +68,7 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, Set<String>> _dismissedVersionNotices = {};
   final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
   final Map<String, List<WorkSyncConflict>> _conflictsByNode = {};
+  final Map<String, WorkVaultSyncStatus> _syncStatusByNode = {};
   final Map<String, Future<void>> _syncingSessionsByNode = {};
   final Map<String, Future<void>> _connectingByNode = {};
 
@@ -170,6 +172,20 @@ class WorkAppState extends ChangeNotifier {
 
   List<WorkSyncConflict> conflictsFor(String nodeId) =>
       List<WorkSyncConflict>.unmodifiable(_conflictsByNode[nodeId] ?? const []);
+
+  WorkVaultSyncStatus? syncStatusFor(String nodeId) => _syncStatusByNode[nodeId];
+
+  WorkCloudKeyOverlapSummary? cloudKeyOverlapFor(String nodeId) {
+    final node = _findNode(nodeId);
+    final status = _syncStatusByNode[nodeId];
+    if (node == null || status == null) return null;
+    return computeCloudKeyOverlap(
+      node: node,
+      settings: store.value,
+      remoteProviders: status.providers,
+      cloudDeviceCount: status.deviceCount,
+    );
+  }
 
   /// Total unresolved approval requests across all remote work sessions.
   int get totalPendingApprovals {
@@ -391,6 +407,7 @@ class WorkAppState extends ChangeNotifier {
     _dismissedVersionNotices.remove(nodeId);
     _updateProgressByNode.remove(nodeId);
     _conflictsByNode.remove(nodeId);
+    _syncStatusByNode.remove(nodeId);
 
     if (_activeNodeId == nodeId) {
       _activeNodeId = _nodes.isEmpty ? null : _nodes.first.id;
@@ -595,6 +612,87 @@ class WorkAppState extends ChangeNotifier {
     return created;
   }
 
+  /// Updates a workspace on the active node, refreshes the in-memory workspace
+  /// list, keeps the workspace filter valid, and syncs matching sessions and
+  /// active controllers in memory and SQLite.
+  Future<WorkWorkspaceInfo> updateProjectWorkspace(
+    String workspaceId, {
+    String? name,
+    String? path,
+    bool createIfMissing = false,
+    String? defaultEngine,
+    String? defaultModel,
+    String? approvalPolicy,
+  }) async {
+    final nodeId = _activeNodeId;
+    if (nodeId == null) throw StateError('No active Work node selected');
+    final transport = await _requireTransport(nodeId);
+    WorkWorkspaceInfo? oldWorkspace;
+    for (final ws in _activeWorkspaces) {
+      if (ws.id == workspaceId) {
+        oldWorkspace = ws;
+        break;
+      }
+    }
+    final oldPath = oldWorkspace?.path;
+    final updated = await transport.updateWorkspace(
+      workspaceId,
+      name: name,
+      path: path,
+      createIfMissing: createIfMissing,
+      defaultEngine: defaultEngine,
+      defaultModel: defaultModel,
+      approvalPolicy: approvalPolicy,
+    );
+    if (!_disposed && _activeNodeId == nodeId) {
+      final nextWorkspaces = [..._activeWorkspaces];
+      final idx = nextWorkspaces.indexWhere((w) => w.id == workspaceId || w.id == updated.id);
+      if (idx >= 0) {
+        nextWorkspaces[idx] = updated;
+      } else {
+        nextWorkspaces.add(updated);
+      }
+      _activeWorkspaces = nextWorkspaces;
+      if (updated.id.isNotEmpty &&
+          ((oldPath != null && oldPath.isNotEmpty && _selectedWorkspaceFilter == oldPath) ||
+              _selectedWorkspaceFilter == workspaceId)) {
+        _selectedWorkspaceFilter = updated.id;
+      }
+    }
+
+    final pathChanged = oldPath != null && oldPath.isNotEmpty && updated.path.isNotEmpty && updated.path != oldPath;
+    final seenIds = <String>{};
+    final candidates = <WorkSession>[];
+    for (final session in _sessions) {
+      if (session.nodeId == nodeId && seenIds.add(session.id)) {
+        candidates.add(session);
+      }
+    }
+    final stored = await db.listWorkSessions(nodeId: nodeId);
+    for (final session in stored) {
+      if (seenIds.add(session.id)) {
+        candidates.add(session);
+      }
+    }
+    for (final session in candidates) {
+      final matchesId = session.workspacePath == workspaceId;
+      final matchesOldPath = oldPath != null && oldPath.isNotEmpty && session.workspacePath == oldPath;
+      if (!matchesId && !matchesOldPath) continue;
+      final nextPath = (matchesOldPath && pathChanged) ? updated.path : session.workspacePath;
+      final nextName = updated.name.isNotEmpty ? updated.name : session.workspaceName;
+      if (nextPath == session.workspacePath && nextName == session.workspaceName) continue;
+      final nextSession = session.copyWith(workspacePath: nextPath, workspaceName: nextName);
+      await db.saveWorkSession(nextSession);
+      if (_sessions.any((s) => s.id == nextSession.id)) {
+        _upsertSessionInMemory(nextSession);
+      }
+      _controllers[nextSession.id]?.mergeRemoteMetadata(nextSession);
+    }
+
+    if (!_disposed) notifyListeners();
+    return updated;
+  }
+
   /// Deletes a workspace registration on the active node and refreshes caches.
   Future<void> deleteProjectWorkspace(String workspaceId, {bool deleteFiles = false}) async {
     final nodeId = _activeNodeId;
@@ -747,15 +845,56 @@ class WorkAppState extends ChangeNotifier {
   /// Deletes a work session and its locally cached events & outbox entries,
   /// archiving it on the connected remote node as well.
   Future<void> deleteSession(String sessionId) async {
-    final existing = _findSession(sessionId);
+    final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
     if (existing != null) {
       final transport = _transports[existing.nodeId];
       if (transport != null && transport.isConnected) {
-        unawaited(transport.unsubscribeSession(sessionId));
+        unawaited(transport.unsubscribeSession(sessionId).catchError((Object _) {}));
         unawaited(transport.archiveRemoteSession(sessionId).catchError((Object _) {}));
       }
     }
     await _removeLocalSession(sessionId);
+  }
+
+  /// Archives a work session on the connected remote node (preserving the
+  /// server's archived record for Data Management) and removes it from the
+  /// active local list/cache and controller map.
+  Future<void> archiveSession(String sessionId) async {
+    final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (existing != null) {
+      final transport = _transports[existing.nodeId];
+      if (transport != null && transport.isConnected) {
+        unawaited(transport.unsubscribeSession(sessionId).catchError((Object _) {}));
+        await transport.archiveRemoteSession(sessionId);
+      }
+    }
+    await _removeLocalSession(sessionId);
+  }
+
+  /// Permanently deletes a work session from both the connected remote node and
+  /// local SQLite, falling back gracefully to [deleteSession] when offline or
+  /// when the server returns 404/405 (older `mewhubd` without bulk-delete).
+  Future<void> hardDeleteSession(String sessionId) async {
+    final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
+    if (existing == null) {
+      await _removeLocalSession(sessionId);
+      return;
+    }
+    final transport = _transports[existing.nodeId];
+    if (transport == null || !transport.isConnected) {
+      await deleteSession(sessionId);
+      return;
+    }
+    try {
+      await bulkDeleteSessions(existing.nodeId, [sessionId], hardDelete: true);
+      unawaited(transport.unsubscribeSession(sessionId).catchError((Object _) {}));
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) {
+        await deleteSession(sessionId);
+        return;
+      }
+      rethrow;
+    }
   }
 
   /// Toggles the pinned status of a work session and syncs it to the remote server.
@@ -852,17 +991,41 @@ class WorkAppState extends ChangeNotifier {
     await db.saveWorkNode(updated);
     _upsertNodeInMemory(updated);
     notifyListeners();
+    await fetchSyncStatus(nodeId);
     return result;
   }
 
+  /// Fetches non-secret vault sync inventory and key fingerprint status for [nodeId].
+  /// Returns `null` when unavailable or when talking to an older server.
+  Future<WorkVaultSyncStatus?> fetchSyncStatus(String nodeId) async {
+    try {
+      final transport = await _requireTransport(nodeId);
+      final status = await transport.fetchSyncStatus();
+      if (!_disposed) {
+        _syncStatusByNode[nodeId] = status;
+        notifyListeners();
+      }
+      return status;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Revokes a provider's credentials globally across every authorized Work node.
-  Future<Map<String, Object?>> revokeProviderGlobally(String providerId) => syncService.revokeProviderGlobally(
-    providerId: providerId,
-    nodes: _nodes,
-    settings: store.value,
-    secretsLookup: store.getWorkNodeSecrets,
-    transportForNode: _ensureTransport,
-  );
+  Future<Map<String, Object?>> revokeProviderGlobally(String providerId) async {
+    final results = await syncService.revokeProviderGlobally(
+      providerId: providerId,
+      nodes: _nodes,
+      settings: store.value,
+      secretsLookup: store.getWorkNodeSecrets,
+      transportForNode: _ensureTransport,
+    );
+    await Future.wait([
+      for (final entry in results.entries)
+        if (entry.value == null) fetchSyncStatus(entry.key),
+    ]);
+    return results;
+  }
 
   /// Resolves a multi-device secret conflict on [nodeId].
   Future<void> resolveSyncConflict(String nodeId, String entityId, String resolution) async {
@@ -871,6 +1034,7 @@ class WorkAppState extends ChangeNotifier {
     final remaining = (_conflictsByNode[nodeId] ?? const []).where((c) => c.entityId != entityId).toList();
     _conflictsByNode[nodeId] = remaining;
     notifyListeners();
+    await fetchSyncStatus(nodeId);
   }
 
   /// Fetches live host CPU, memory, disk, and process telemetry for [nodeId].
@@ -1247,10 +1411,12 @@ class WorkAppState extends ChangeNotifier {
 
       final local = _findSession(remote.id) ?? await db.getWorkSession(remote.id);
       final localMaxSeq = await db.maxWorkEventSeq(remote.id);
+      if (_disposed || !transport.isConnected) return;
       localMaxSeqById[remote.id] = localMaxSeq;
 
       final merged = _mergeRemoteSession(nodeId, remote, local, localMaxSeq);
       await db.saveWorkSession(merged);
+      if (_disposed || !transport.isConnected) return;
       _upsertSessionInMemory(merged);
       _controllers[merged.id]?.mergeRemoteMetadata(merged);
       mergedList.add(merged);
@@ -1417,7 +1583,10 @@ class WorkAppState extends ChangeNotifier {
       }
     }
 
-    // 4. FIFO replay offline outbox commands for this node.
+    // 4. Refresh non-secret vault sync status & key inventory (best-effort).
+    await fetchSyncStatus(nodeId);
+
+    // 5. FIFO replay offline outbox commands for this node.
     await _flushNodeOutbox(nodeId);
   }
 

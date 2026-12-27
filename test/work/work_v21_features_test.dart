@@ -455,8 +455,11 @@ void main() {
         expect(find.byType(SidebarTodayUsage), findsNothing);
         expect(find.byKey(const ValueKey('sidebar-quick-node-switcher')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-drawer-new-project')), findsOneWidget);
-        expect(find.byKey(const ValueKey('work-ws-filter-none')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-folder-_none')), findsOneWidget);
         expect(find.text('无项目'), findsWidgets);
+        // Phone (360px) folders start collapsed; expand _none to reveal Node 1 task.
+        await tester.tap(find.byKey(const ValueKey('work-folder-_none')));
+        await _frames(tester, 10);
         expect(find.text('Node 1 Task'), findsOneWidget);
         expect(find.text('Node 2 Hidden Task'), findsNothing);
 
@@ -470,9 +473,13 @@ void main() {
         await _frames(tester, 10);
 
         expect(work.activeNodeId, 'node-2');
+        // Flush before the 400ms save debounce timer fires inside FakeAsync.
+        await tester.runAsync(store.flush);
+        expect(find.byKey(const ValueKey('work-folder-/srv/other')), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('work-folder-/srv/other')));
+        await _frames(tester, 10);
         expect(find.text('Node 2 Hidden Task'), findsOneWidget);
         expect(find.text('Node 1 Task'), findsNothing);
-        await tester.runAsync(store.flush);
         await tester.pump(const Duration(milliseconds: 600));
         expect(tester.takeException(), isNull);
       },

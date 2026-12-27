@@ -113,6 +113,62 @@ class WorkSyncEntity {
   };
 }
 
+/// Computes the non-secret 16-hex-char fingerprint for an API key, matching
+/// Go `vault.KeyFingerprint` byte-for-byte.
+String workKeyFingerprint(String key) {
+  final trimmed = key.trim();
+  if (trimmed.isEmpty) return '';
+  return sha256HexSync(utf8.encode('mewhub-key-fp-v1:$trimmed')).substring(0, 16);
+}
+
+/// Computes non-secret key overlap between local authorized providers on [node]
+/// and the remote vault's [remoteProviders] fingerprint inventory.
+WorkCloudKeyOverlapSummary computeCloudKeyOverlap({
+  required WorkNode node,
+  required AppSettings settings,
+  required List<WorkVaultProviderInventory> remoteProviders,
+  int cloudDeviceCount = 0,
+}) {
+  final allowedProviderIds = settings.work.syncedProvidersFor(node.id).toSet();
+  final localFingerprints = <String>{};
+  var localDuplicateKeys = 0;
+
+  for (final provider in settings.providers) {
+    if (!allowedProviderIds.contains(provider.id)) continue;
+    final override = node.providerOverrides[provider.id];
+    if (override != null && !override.enabled) continue;
+    localDuplicateKeys += provider.duplicateKeyCount;
+    for (final key in provider.keys) {
+      final fp = workKeyFingerprint(key);
+      if (fp.isNotEmpty) localFingerprints.add(fp);
+    }
+  }
+
+  final cloudFingerprints = <String>{};
+  for (final remote in remoteProviders) {
+    for (final rawFp in remote.keyFingerprints) {
+      final fp = rawFp.trim().toLowerCase();
+      if (fp.isNotEmpty) cloudFingerprints.add(fp);
+    }
+  }
+
+  final duplicateOnCloud = localFingerprints.where(cloudFingerprints.contains).length;
+  final newKeysToAdd = localFingerprints.length - duplicateOnCloud;
+  final otherDeviceOnly = cloudFingerprints.length - duplicateOnCloud;
+  final projectedTotal = cloudFingerprints.length + newKeysToAdd;
+
+  return WorkCloudKeyOverlapSummary(
+    localUniqueKeys: localFingerprints.length,
+    localDuplicateKeys: localDuplicateKeys,
+    cloudUniqueKeys: cloudFingerprints.length,
+    duplicateOnCloudKeys: duplicateOnCloud,
+    newKeysToAdd: newKeysToAdd,
+    otherDeviceOnlyKeys: otherDeviceOnly,
+    projectedTotalKeys: projectedTotal,
+    cloudDeviceCount: cloudDeviceCount,
+  );
+}
+
 /// Extracted Config Plane (clear metadata), Secret Plane (E2EE-only credentials),
 /// local-only proxy classifications, and Go-compatible [WorkSyncEntity] payloads.
 class WorkSyncExtraction {
@@ -122,6 +178,7 @@ class WorkSyncExtraction {
     required this.entities,
     required this.localOnlyProxies,
     required this.entityHashes,
+    this.localDuplicateKeysRemoved = 0,
   });
 
   /// Strictly non-sensitive configuration metadata. Never contains API keys,
@@ -139,6 +196,9 @@ class WorkSyncExtraction {
 
   /// Content hash per `entity_id` for incremental delta detection.
   final Map<String, String> entityHashes;
+
+  /// Total duplicate non-empty API keys deduplicated across authorized local providers.
+  final int localDuplicateKeysRemoved;
 }
 
 /// Outcome of pushing local configuration to a single remote node.
@@ -150,6 +210,8 @@ class WorkSyncResult {
     required this.isDelta,
     this.conflicts = const [],
     this.localOnlyProxies = const {},
+    this.mergeReport,
+    this.localDuplicateKeysRemoved = 0,
   });
 
   final String nodeId;
@@ -158,6 +220,8 @@ class WorkSyncResult {
   final bool isDelta;
   final List<WorkSyncConflict> conflicts;
   final Map<String, String> localOnlyProxies;
+  final WorkSyncMergeReport? mergeReport;
+  final int localDuplicateKeysRemoved;
 }
 
 /// Extracts, classifies, encrypts, and synchronizes MewHub local settings
@@ -205,6 +269,7 @@ class WorkSyncService {
     final configAssistants = <Map<String, dynamic>>[];
     final entities = <WorkSyncEntity>[];
     final entityHashes = <String, String>{};
+    var localDuplicateKeysRemoved = 0;
 
     // Inspect Assistant headers too so sensitive assistant headers are always
     // classified strictly into the Secret Plane.
@@ -228,6 +293,7 @@ class WorkSyncService {
       if (!allowedProviderIds.contains(provider.id)) continue;
       final override = node.providerOverrides[provider.id];
       if (override != null && !override.enabled) continue;
+      localDuplicateKeysRemoved += provider.duplicateKeyCount;
 
       final providerSplit = splitSensitiveHeaders(provider.headers);
       final combinedSecretHeaders = <String, String>{...providerSplit.secretHeaders};
@@ -478,6 +544,7 @@ class WorkSyncService {
       entities: entities,
       localOnlyProxies: localOnlyProxies,
       entityHashes: entityHashes,
+      localDuplicateKeysRemoved: localDuplicateKeysRemoved,
     );
   }
 
@@ -540,6 +607,7 @@ class WorkSyncService {
           pushedEntityCount: 0,
           isDelta: true,
           localOnlyProxies: extraction.localOnlyProxies,
+          localDuplicateKeysRemoved: extraction.localDuplicateKeysRemoved,
         );
       }
     }
@@ -564,6 +632,8 @@ class WorkSyncService {
       isDelta: useDelta,
       conflicts: resp.conflicts,
       localOnlyProxies: extraction.localOnlyProxies,
+      mergeReport: resp.mergeReport,
+      localDuplicateKeysRemoved: extraction.localDuplicateKeysRemoved,
     );
   }
 

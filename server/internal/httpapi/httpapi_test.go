@@ -1157,7 +1157,568 @@ func TestV22ReasoningEffortSyncAndSkillsHardening(t *testing.T) {
 	}
 }
 
+func TestWorkspaceCreateAndUpdateHardening(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(fakeHome, 0o755); err != nil {
+		t.Fatalf("mkdir fake home: %v", err)
+	}
+	t.Setenv("HOME", fakeHome)
+
+	paths := config.ResolvePathsWithEnv(tmp, "linux", 1000)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "ws-hardening-node"
+	cfg.Workspaces = []config.WorkspaceConfig{}
+	if err := config.EnsureNodeKeys(cfg); err != nil {
+		t.Fatalf("EnsureNodeKeys: %v", err)
+	}
+	secret, err := auth.GenerateAccessSecret()
+	if err != nil {
+		t.Fatalf("GenerateAccessSecret: %v", err)
+	}
+	cfg.AccessSecretHash, _ = auth.HashAccessSecret(secret)
+	if err := config.Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	store, err := protocol.OpenStore(protocol.StoreOptions{DBPath: paths.DBFile, NodeID: cfg.NodeID})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+	defer hub.Close()
+
+	reg := engine.NewRegistry()
+	reg.Register(&engine.MockAdapter{})
+
+	var apiSrv *Server
+	authMgr, err := auth.NewManager(auth.ManagerOptions{
+		Config:       cfg,
+		ConfigPath:   paths.ConfigFile,
+		DB:           store.DB(),
+		CertPin:      "sha256/TEST",
+		CertPinShort: "TEST-PIN",
+		Capabilities: func() map[string]any { return apiSrv.CapabilitiesPayload() },
+	})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	apiSrv = NewServer(Options{
+		Config:     cfg,
+		ConfigPath: paths.ConfigFile,
+		Paths:      paths,
+		Auth:       authMgr,
+		Store:      store,
+		Hub:        hub,
+		Engines:    reg,
+	})
+	defer apiSrv.Shutdown(context.Background())
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	devEdPub, devEdPriv, _ := ed25519.GenerateKey(rand.Reader)
+	devXPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	devID := "dev_ws_test"
+	connBody, _ := json.Marshal(auth.ConnectRequest{
+		AccessSecret: secret,
+		DeviceID:     devID,
+		Name:         "Desktop",
+		Platform:     "linux",
+		Ed25519Pub:   base64.RawURLEncoding.EncodeToString(devEdPub),
+		X25519Pub:    base64.RawURLEncoding.EncodeToString(devXPriv.PublicKey().Bytes()),
+	})
+	resp, err := http.Post(ts.URL+"/api/v1/auth/connect", "application/json", bytes.NewReader(connBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("connect failed: resp=%v err=%v", resp, err)
+	}
+	var connResp auth.ConnectResponse
+	_ = json.NewDecoder(resp.Body).Decode(&connResp)
+	_ = resp.Body.Close()
+
+	doAuthed := func(method, target string, payload any) (*http.Response, []byte) {
+		t.Helper()
+		var body []byte
+		if payload != nil {
+			var mErr error
+			body, mErr = json.Marshal(payload)
+			if mErr != nil {
+				t.Fatalf("marshal %s %s: %v", method, target, mErr)
+			}
+		}
+		req, err := http.NewRequest(method, ts.URL+target, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		dpop, err := auth.SignDPoPHeader(devID, devEdPriv, method, req.URL.Path, time.Now().Unix(), "")
+		if err != nil {
+			t.Fatalf("SignDPoPHeader: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+connResp.AccessToken)
+		req.Header.Set(auth.DPoPHeaderName, dpop)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, target, err)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(r.Body)
+		_ = r.Body.Close()
+		return r, buf.Bytes()
+	}
+
+	// 1. POST mode="create" with new directory, trailing slash, and empty name derives name from base path.
+	newDir := filepath.Join(tmp, "alpha-proj")
+	r, raw := doAuthed(http.MethodPost, "/api/v1/workspaces", map[string]any{
+		"id":   "ws_alpha",
+		"path": newDir + "///",
+		"mode": "create",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create new dir status=%d body=%s", r.StatusCode, raw)
+	}
+	var wsAlpha config.WorkspaceConfig
+	if err := json.Unmarshal(raw, &wsAlpha); err != nil {
+		t.Fatalf("decode wsAlpha: %v", err)
+	}
+	if wsAlpha.Path != newDir || wsAlpha.Name != "alpha-proj" {
+		t.Fatalf("unexpected wsAlpha: %+v", wsAlpha)
+	}
+	if fi, err := os.Stat(newDir); err != nil || !fi.IsDir() {
+		t.Fatalf("expected %s to exist as directory", newDir)
+	}
+
+	// 2. POST mode="create" succeeds cleanly on an already-existing directory.
+	r, raw = doAuthed(http.MethodPost, "/api/v1/workspaces", map[string]any{
+		"id":   "ws_existing_ok",
+		"path": newDir + "/",
+		"mode": "create",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create existing dir status=%d body=%s", r.StatusCode, raw)
+	}
+	var wsExistingOK config.WorkspaceConfig
+	_ = json.Unmarshal(raw, &wsExistingOK)
+	if wsExistingOK.Path != newDir || wsExistingOK.Name != "alpha-proj" {
+		t.Fatalf("unexpected wsExistingOK: %+v", wsExistingOK)
+	}
+
+	// 3. POST with empty mode and create_if_missing=true treats mode as "create", expands ~/..., and trims trailing slash.
+	wantHomeProj := filepath.Join(fakeHome, "projects", "beta")
+	r, raw = doAuthed(http.MethodPost, "/api/v1/workspaces", map[string]any{
+		"id":                "ws_beta",
+		"path":              "~/projects/beta/",
+		"create_if_missing": true,
+		"git_init":          true,
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create_if_missing empty mode status=%d body=%s", r.StatusCode, raw)
+	}
+	var wsBeta config.WorkspaceConfig
+	_ = json.Unmarshal(raw, &wsBeta)
+	if wsBeta.Path != wantHomeProj || wsBeta.Name != "beta" {
+		t.Fatalf("unexpected wsBeta: %+v (want path %q)", wsBeta, wantHomeProj)
+	}
+	if fi, err := os.Stat(filepath.Join(wantHomeProj, ".git")); err != nil || !fi.IsDir() {
+		t.Fatalf("expected git repo initialized in %s", wantHomeProj)
+	}
+
+	// Create sessions for ws_alpha and ws_beta to verify Store.UpdateWorkspaceSessions scoping.
+	r, raw = doAuthed(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"workspace_id": "ws_alpha",
+		"engine_id":    "mock",
+		"title":        "Alpha Session",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create alpha session status=%d body=%s", r.StatusCode, raw)
+	}
+	var alphaSess protocol.Session
+	_ = json.Unmarshal(raw, &alphaSess)
+
+	r, raw = doAuthed(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"workspace_id": "ws_beta",
+		"engine_id":    "mock",
+		"title":        "Beta Session",
+	})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create beta session status=%d body=%s", r.StatusCode, raw)
+	}
+	var betaSess protocol.Session
+	_ = json.Unmarshal(raw, &betaSess)
+
+	// 4. PATCH rejects reserved _none (400) and missing workspace (404).
+	r, raw = doAuthed(http.MethodPatch, "/api/v1/workspaces/_none", map[string]any{"name": "Bad"})
+	if r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("PATCH _none status=%d body=%s, want 400", r.StatusCode, raw)
+	}
+	r, raw = doAuthed(http.MethodPatch, "/api/v1/workspaces/ws_missing", map[string]any{"name": "Missing"})
+	if r.StatusCode != http.StatusNotFound {
+		t.Fatalf("PATCH ws_missing status=%d body=%s, want 404", r.StatusCode, raw)
+	}
+
+	// 5. PATCH rejects missing directory when create_if_missing is false.
+	missingDir := filepath.Join(tmp, "does-not-exist")
+	r, raw = doAuthed(http.MethodPatch, "/api/v1/workspaces/ws_alpha", map[string]any{
+		"path":              missingDir,
+		"create_if_missing": false,
+	})
+	if r.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "workspace path must be an existing directory") {
+		t.Fatalf("PATCH missing dir status=%d body=%s, want 400", r.StatusCode, raw)
+	}
+
+	// 6. PATCH rejects duplicate path already registered by another workspace (even with trailing slash).
+	r, raw = doAuthed(http.MethodPatch, "/api/v1/workspaces/ws_alpha", map[string]any{
+		"path": wantHomeProj + "/",
+	})
+	if r.StatusCode != http.StatusConflict {
+		t.Fatalf("PATCH duplicate path status=%d body=%s, want 409", r.StatusCode, raw)
+	}
+
+	// 7. PATCH renames, moves path with create_if_missing=true + ~/ expansion + trailing slash, updates defaults, and syncs session metadata.
+	wantMoved := filepath.Join(fakeHome, "moved-alpha")
+	r, raw = doAuthed(http.MethodPatch, "/api/v1/workspaces/ws_alpha", map[string]any{
+		"name":              "  Alpha Renamed  ",
+		"path":              "~/moved-alpha/",
+		"create_if_missing": true,
+		"default_engine":    "mock",
+		"default_model":     "p-openai/gpt-5.3-codex",
+		"approval_policy":   "sandbox_auto",
+		"sandbox_network":   true,
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH ws_alpha status=%d body=%s", r.StatusCode, raw)
+	}
+	var patchOut struct {
+		Workspace workspaceResponse `json:"workspace"`
+	}
+	if err := json.Unmarshal(raw, &patchOut); err != nil {
+		t.Fatalf("decode patchOut: %v", err)
+	}
+	gotWS := patchOut.Workspace
+	if gotWS.ID != "ws_alpha" || gotWS.Name != "Alpha Renamed" || gotWS.Path != wantMoved ||
+		gotWS.DefaultEngine != "mock" || gotWS.DefaultModel != "p-openai/gpt-5.3-codex" ||
+		gotWS.ApprovalPolicy != "sandbox_auto" || !gotWS.SandboxNetwork {
+		t.Fatalf("unexpected patched workspace: %+v", gotWS)
+	}
+	if fi, err := os.Stat(wantMoved); err != nil || !fi.IsDir() {
+		t.Fatalf("expected moved directory %s to be created", wantMoved)
+	}
+
+	// Verify session metadata updated for ws_alpha only.
+	gotAlphaSess, err := store.GetSession(alphaSess.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession(alpha): %v", err)
+	}
+	if gotAlphaSess.WorkspaceName != "Alpha Renamed" || gotAlphaSess.WorkspacePath != wantMoved {
+		t.Fatalf("alpha session workspace metadata not updated: name=%q path=%q", gotAlphaSess.WorkspaceName, gotAlphaSess.WorkspacePath)
+	}
+	gotBetaSess, err := store.GetSession(betaSess.SessionID)
+	if err != nil {
+		t.Fatalf("GetSession(beta): %v", err)
+	}
+	if gotBetaSess.WorkspaceName != "beta" || gotBetaSess.WorkspacePath != wantHomeProj {
+		t.Fatalf("beta session should be untouched: name=%q path=%q", gotBetaSess.WorkspaceName, gotBetaSess.WorkspacePath)
+	}
+
+	// 8. PUT alias works, whitespace-only name is ignored, and git enrichment is populated for ws_beta.
+	r, raw = doAuthed(http.MethodPut, "/api/v1/workspaces/ws_beta", map[string]any{
+		"name":            "   ",
+		"approval_policy": "plan",
+	})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("PUT ws_beta status=%d body=%s", r.StatusCode, raw)
+	}
+	var putOut struct {
+		Workspace workspaceResponse `json:"workspace"`
+	}
+	_ = json.Unmarshal(raw, &putOut)
+	if putOut.Workspace.Name != "beta" || putOut.Workspace.ApprovalPolicy != "plan" || !putOut.Workspace.IsGitRepo {
+		t.Fatalf("unexpected PUT ws_beta response: %+v", putOut.Workspace)
+	}
+
+	// Verify persisted config on disk reflects updates.
+	reloadedCfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	var foundAlpha bool
+	for _, ws := range reloadedCfg.Workspaces {
+		if ws.ID == "ws_alpha" {
+			foundAlpha = true
+			if ws.Name != "Alpha Renamed" || ws.Path != wantMoved || ws.ApprovalPolicy != "sandbox_auto" || !ws.SandboxNetwork {
+				t.Fatalf("persisted ws_alpha mismatch: %+v", ws)
+			}
+		}
+	}
+	if !foundAlpha {
+		t.Fatalf("ws_alpha missing from reloaded config")
+	}
+}
+
 func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+func TestE2EEMultiDeviceSyncMergeInventoryAndReplace(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.ResolvePathsWithEnv(tmp, "linux", 1000)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "dedup-node"
+	if err := config.EnsureNodeKeys(cfg); err != nil {
+		t.Fatalf("EnsureNodeKeys: %v", err)
+	}
+	secret, err := auth.GenerateAccessSecret()
+	if err != nil {
+		t.Fatalf("GenerateAccessSecret: %v", err)
+	}
+	cfg.AccessSecretHash, _ = auth.HashAccessSecret(secret)
+	_ = config.Save(paths.ConfigFile, cfg)
+
+	store, err := protocol.OpenStore(protocol.StoreOptions{DBPath: paths.DBFile, NodeID: cfg.NodeID})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+	defer hub.Close()
+
+	vaultStore, err := vault.NewStore(paths.VaultDir, vault.ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("vault.NewStore: %v", err)
+	}
+	var apiSrv *Server
+	authMgr, err := auth.NewManager(auth.ManagerOptions{
+		Config:       cfg,
+		ConfigPath:   paths.ConfigFile,
+		DB:           store.DB(),
+		CertPin:      "sha256/TESTPIN",
+		CertPinShort: "DEDUP-TEST",
+		Capabilities: func() map[string]any { return apiSrv.CapabilitiesPayload() },
+	})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	apiSrv = NewServer(Options{
+		Config:     cfg,
+		ConfigPath: paths.ConfigFile,
+		Paths:      paths,
+		Auth:       authMgr,
+		Store:      store,
+		Hub:        hub,
+		Vault:      vaultStore,
+		Tokens:     vault.NewTokenManager(),
+	})
+	defer apiSrv.Shutdown(context.Background())
+
+	ts := httptest.NewServer(apiSrv.Handler())
+	defer ts.Close()
+
+	type testDev struct {
+		id    string
+		priv  ed25519.PrivateKey
+		token string
+		nodeX *ecdh.PublicKey
+	}
+	connectDev := func(devID, name string) testDev {
+		t.Helper()
+		edPub, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+		xPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+		body, _ := json.Marshal(auth.ConnectRequest{
+			AccessSecret: secret,
+			DeviceID:     devID,
+			Name:         name,
+			Platform:     "ios",
+			Ed25519Pub:   base64.RawURLEncoding.EncodeToString(edPub),
+			X25519Pub:    base64.RawURLEncoding.EncodeToString(xPriv.PublicKey().Bytes()),
+		})
+		resp, err := http.Post(ts.URL+"/api/v1/auth/connect", "application/json", bytes.NewReader(body))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("connect %s failed: resp=%v err=%v", devID, resp, err)
+		}
+		var cr auth.ConnectResponse
+		_ = json.NewDecoder(resp.Body).Decode(&cr)
+		_ = resp.Body.Close()
+		nodeXRaw, _ := base64.RawURLEncoding.DecodeString(cr.E2EEPub)
+		nodeX, err := ecdh.X25519().NewPublicKey(nodeXRaw)
+		if err != nil {
+			t.Fatalf("parse node x25519: %v", err)
+		}
+		return testDev{id: devID, priv: edPriv, token: cr.AccessToken, nodeX: nodeX}
+	}
+
+	doAuthed := func(dev testDev, method, target string, body []byte) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+target, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new req: %v", err)
+		}
+		if len(body) > 0 {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		dpop, err := auth.SignDPoPHeader(dev.id, dev.priv, method, req.URL.Path, time.Now().Unix(), "")
+		if err != nil {
+			t.Fatalf("SignDPoPHeader: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+dev.token)
+		req.Header.Set(auth.DPoPHeaderName, dpop)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do %s %s: %v", method, target, err)
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		_ = resp.Body.Close()
+		return resp, buf.Bytes()
+	}
+
+	pushSealed := func(dev testDev, path string, entities []vault.SyncEntity) map[string]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"entities": entities})
+		env, err := vault.SealEnvelope(payload, "sync:"+path, dev.id, dev.nodeX, dev.priv)
+		if err != nil {
+			t.Fatalf("SealEnvelope: %v", err)
+		}
+		envBytes, _ := json.Marshal(env)
+		resp, raw := doAuthed(dev, http.MethodPost, path, envBytes)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s failed status=%d body=%s", path, resp.StatusCode, raw)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	devA := connectDev("phone-a", "Phone A")
+	devB := connectDev("phone-b", "Phone B")
+
+	const (
+		keyA = "sk-http-alpha-11111111"
+		keyB = "sk-http-bravo-22222222"
+		keyC = "sk-http-charlie-33333333"
+		keyD = "sk-http-delta-44444444"
+		keyE = "sk-http-echo-55555555"
+		keyF = "sk-http-foxtrot-66666666"
+	)
+
+	// 1. Phone A pushes [A,B,C] under uuid-a; Phone B pushes [C,D,E] under uuid-b (same endpoint) without explicit WriterDevice.
+	pAJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:      "uuid-a",
+		Kind:    "openai",
+		Name:    "OpenAI Shared",
+		BaseURL: "https://api.openai.com/v1/",
+		Keys:    []string{keyA, keyB, keyC},
+		Models:  []vault.ModelEntry{{ID: "gpt-5", LocalID: "model-local-a"}},
+	})
+	_ = pushSealed(devA, "/api/v1/sync/snapshot", []vault.SyncEntity{
+		{EntityID: "provider:uuid-a", Kind: "provider", HLC: "2026-12-27T01:00:00Z#1", Payload: pAJSON},
+	})
+
+	pBJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:      "uuid-b",
+		Kind:    "openai",
+		Name:    "OpenAI B",
+		BaseURL: "https://API.OPENAI.COM:443/v1",
+		Keys:    []string{keyC, keyD, keyE},
+		Models:  []vault.ModelEntry{{ID: "gpt-5", LocalID: "model-local-b"}},
+	})
+	snapB := pushSealed(devB, "/api/v1/sync/snapshot", []vault.SyncEntity{
+		{EntityID: "provider:uuid-b", Kind: "provider", HLC: "2026-12-27T01:05:00Z#1", Payload: pBJSON},
+	})
+
+	mrBytes, _ := json.Marshal(snapB["merge_report"])
+	var mr vault.MergeReport
+	if err := json.Unmarshal(mrBytes, &mr); err != nil {
+		t.Fatalf("decode merge_report: %v", err)
+	}
+	if mr.ProvidersMerged != 1 || mr.KeysAdded != 2 || mr.KeysDeduplicated != 1 || mr.KeysTotal != 5 {
+		t.Fatalf("unexpected merge_report from Phone B snapshot: %+v", mr)
+	}
+
+	// Verify resolveProviderAndModel resolves alias provider AND AliasLocalIDs.
+	gotP, gotM := apiSrv.resolveProviderAndModel("uuid-b/model-local-b")
+	if gotP != "uuid-a" || gotM != "gpt-5" {
+		t.Fatalf("resolveProviderAndModel(alias/aliasLocal) = (%q, %q), want (uuid-a, gpt-5)", gotP, gotM)
+	}
+	gotP2, gotM2 := apiSrv.resolveProviderAndModel("model-local-b")
+	if gotP2 != "uuid-a" || gotM2 != "gpt-5" {
+		t.Fatalf("resolveProviderAndModel(aliasLocal) = (%q, %q), want (uuid-a, gpt-5)", gotP2, gotM2)
+	}
+
+	// 2. GET /api/v1/sync/status exposes providers inventory + fingerprints with ZERO raw secret leakage.
+	stResp, stRaw := doAuthed(devA, http.MethodGet, "/api/v1/sync/status", nil)
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("sync status=%d body=%s", stResp.StatusCode, stRaw)
+	}
+	for _, rawSecret := range []string{keyA, keyB, keyC, keyD, keyE} {
+		if strings.Contains(string(stRaw), rawSecret) {
+			t.Fatalf("GET /api/v1/sync/status leaked raw secret %q in %s", rawSecret, stRaw)
+		}
+	}
+	var stDoc struct {
+		Summary   vault.VaultSummary             `json:"summary"`
+		Providers []vault.VaultProviderInventory `json:"providers"`
+	}
+	if err := json.Unmarshal(stRaw, &stDoc); err != nil {
+		t.Fatalf("decode sync status: %v", err)
+	}
+	if stDoc.Summary.ProviderCount != 1 || stDoc.Summary.TotalKeyCount != 5 || stDoc.Summary.DeviceCount != 2 {
+		t.Fatalf("unexpected summary: %+v", stDoc.Summary)
+	}
+	if len(stDoc.Providers) != 1 || stDoc.Providers[0].ID != "uuid-a" || len(stDoc.Providers[0].KeyFingerprints) != 5 {
+		t.Fatalf("unexpected providers inventory: %+v", stDoc.Providers)
+	}
+	if stDoc.Providers[0].KeyFingerprints[0] != vault.KeyFingerprint(keyA) || stDoc.Providers[0].KeyFingerprints[2] != vault.KeyFingerprint(keyC) {
+		t.Fatalf("unexpected key fingerprints: %+v", stDoc.Providers[0].KeyFingerprints)
+	}
+
+	// 3. Delta with merge_report returns updated counts.
+	pBDeltaJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:      "uuid-b",
+		Kind:    "openai",
+		Name:    "OpenAI B",
+		BaseURL: "https://api.openai.com/v1",
+		Keys:    []string{keyC, keyD, keyE, keyF},
+	})
+	deltaOut := pushSealed(devB, "/api/v1/sync/delta", []vault.SyncEntity{
+		{EntityID: "provider:uuid-b", Kind: "provider", HLC: "2026-12-27T01:10:00Z#1", Payload: pBDeltaJSON},
+	})
+	dmrBytes, _ := json.Marshal(deltaOut["merge_report"])
+	var dmr vault.MergeReport
+	_ = json.Unmarshal(dmrBytes, &dmr)
+	if dmr.KeysAdded != 1 || dmr.KeysDeduplicated != 3 || dmr.KeysTotal != 6 {
+		t.Fatalf("unexpected delta merge_report: %+v", dmr)
+	}
+
+	// 4. POST /api/v1/sync/snapshot?mode=replace destructively replaces all devices.
+	repJSON, _ := json.Marshal(vault.ProviderEntry{
+		ID:      "only-one",
+		Kind:    "openai",
+		Name:    "Only One",
+		BaseURL: "https://only.example.com/v1",
+		Keys:    []string{"sk-replace-only-99999999"},
+	})
+	_ = pushSealed(devB, "/api/v1/sync/snapshot?mode=replace", []vault.SyncEntity{
+		{EntityID: "provider:only-one", Kind: "provider", HLC: "2026-12-27T02:00:00Z#1", Payload: repJSON},
+	})
+	sumAfterReplace := vaultStore.Summary()
+	if sumAfterReplace.ProviderCount != 1 || sumAfterReplace.TotalKeyCount != 1 || sumAfterReplace.DeviceCount != 1 {
+		t.Fatalf("expected replace mode to hold only 1 provider/1 key/1 device, got %+v", sumAfterReplace)
+	}
+	if _, ok := vaultStore.GetProvider("uuid-a"); ok {
+		t.Fatal("expected uuid-a to be removed after ?mode=replace")
+	}
 }

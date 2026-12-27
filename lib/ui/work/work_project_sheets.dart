@@ -12,6 +12,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'work_node_detail_page.dart';
 
 SettingsStore? _maybeSettingsStore(BuildContext context) {
   try {
@@ -21,43 +22,69 @@ SettingsStore? _maybeSettingsStore(BuildContext context) {
   }
 }
 
-/// Opens the 3-tab sheet for creating, cloning from GitHub, or binding an
-/// existing remote project workspace on the currently active cloud computer.
-Future<void> showCreateProjectSheet(BuildContext context, WorkAppState work) {
+const double _kDesktopDialogBreakpoint = 900;
+
+Future<T?> _presentAdaptiveSheet<T>(BuildContext context, {required WidgetBuilder builder}) {
   FocusManager.instance.primaryFocus?.unfocus();
   final mew = MewThemeColors.of(context);
-  return showModalBottomSheet<void>(
+  final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
+  if (isDesktop) {
+    return showDialog<T>(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        backgroundColor: mew.elevatedSurface,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(MewRadius.sheet)),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 540), child: builder(dialogContext)),
+      ),
+    );
+  }
+  return showModalBottomSheet<T>(
     context: context,
     useSafeArea: true,
     isScrollControlled: true,
     showDragHandle: true,
     backgroundColor: mew.elevatedSurface,
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MewRadius.sheet))),
-    builder: (_) => _CreateProjectSheet(work: work),
+    builder: builder,
   );
 }
+
+/// Opens the 3-tab sheet for creating, cloning from GitHub, or binding an
+/// existing remote project workspace on the currently active cloud computer.
+Future<void> showCreateProjectSheet(BuildContext context, WorkAppState work) =>
+    _presentAdaptiveSheet<void>(context, builder: (_) => _CreateProjectSheet(work: work));
+
+/// Opens the sheet/dialog for editing an existing project workspace's name,
+/// remote path, default coding engine, and default approval policy.
+Future<void> showEditProjectSheet(BuildContext context, WorkAppState work, WorkWorkspaceInfo ws) =>
+    _presentAdaptiveSheet<void>(
+      context,
+      builder: (_) => _EditProjectSheet(work: work, workspace: ws),
+    );
 
 /// Opens the 1-click Git & GitHub Pull Request workflow sheet for [workspaceId]
 /// on the currently active cloud computer.
-Future<void> showGitWorkflowSheet(BuildContext context, WorkAppState work, String workspaceId) {
-  FocusManager.instance.primaryFocus?.unfocus();
-  final mew = MewThemeColors.of(context);
-  return showModalBottomSheet<void>(
-    context: context,
-    useSafeArea: true,
-    isScrollControlled: true,
-    showDragHandle: true,
-    backgroundColor: mew.elevatedSurface,
-    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(MewRadius.sheet))),
-    builder: (_) => _GitWorkflowSheet(work: work, workspaceId: workspaceId),
-  );
+Future<void> showGitWorkflowSheet(BuildContext context, WorkAppState work, String workspaceId) =>
+    _presentAdaptiveSheet<void>(
+      context,
+      builder: (_) => _GitWorkflowSheet(work: work, workspaceId: workspaceId),
+    );
+
+String _normalizeRemotePath(String path) {
+  final trimmed = path.trim();
+  if (trimmed.isEmpty) return '';
+  if (RegExp(r'^/+$').hasMatch(trimmed)) return '/';
+  return trimmed.replaceAll(RegExp(r'/+$'), '');
 }
 
 String _joinRemotePath(String baseDir, String name) {
-  final cleanBase = baseDir.trim().replaceAll(RegExp(r'/+$'), '');
+  final cleanBase = _normalizeRemotePath(baseDir);
   final cleanName = name.trim().replaceAll(RegExp(r'^/+'), '');
   final root = cleanBase.isEmpty ? '~/projects' : cleanBase;
   if (cleanName.isEmpty) return root;
+  if (root == '/') return '/$cleanName';
   return '$root/$cleanName';
 }
 
@@ -222,24 +249,98 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     if (_submitting) return;
     FocusManager.instance.primaryFocus?.unfocus();
     final name = _folderNameCtrl.text.trim();
-    final path = _folderPathCtrl.text.trim();
-    if (path.isEmpty) {
-      toast(context, t('请填写目录路径', 'Enter a directory path'), error: true);
+    final rawPath = _folderPathCtrl.text.trim();
+    final baseDefault = _normalizeRemotePath(_defaultCloneDir);
+
+    String resolvedPath;
+    if (rawPath.isEmpty) {
+      toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
       return;
+    } else if (rawPath != '/' && rawPath.endsWith('/')) {
+      if (name.isEmpty) {
+        toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
+        return;
+      }
+      final slug = name.replaceAll(RegExp(r'\s+'), '-');
+      resolvedPath = _joinRemotePath(rawPath, slug);
+    } else {
+      final normalized = _normalizeRemotePath(rawPath);
+      if (name.isEmpty && (normalized == baseDefault || normalized == _defaultCloneDir.trim())) {
+        toast(context, t('请填写项目名称或完整的目标目录路径', 'Enter a project name or full target directory path'), error: true);
+        return;
+      }
+      resolvedPath = normalized;
     }
+
     setState(() => _submitting = true);
     try {
       final created = await widget.work.createProjectWorkspace(
         mode: 'create',
         name: name.isEmpty ? null : name,
-        path: path,
+        path: resolvedPath,
         gitInit: _gitInit,
       );
       await _finishCreated(created);
     } catch (e) {
-      if (mounted) toast(context, '$e', error: true);
+      if (!mounted) return;
+      final isLegacyMissingDir = e.toString().toLowerCase().contains('must be an existing directory');
+      if (isLegacyMissingDir) {
+        await _handleLegacyCreateDirError(resolvedPath, name);
+      } else {
+        toast(context, '$e', error: true);
+      }
     } finally {
       if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  Future<void> _handleLegacyCreateDirError(String normalizedPath, String name) async {
+    final activeNode = widget.work.activeNode;
+    final navigator = Navigator.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final action = await showDialog<_LegacyCreateAction>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        icon: Icon(Icons.system_update_alt_rounded, color: mew.warning, size: 28),
+        title: Text(t('需要升级云电脑服务端', 'Cloud computer update required')),
+        content: Text(
+          t(
+            '当前云电脑上的 mewhubd 版本较旧，暂不支持自动创建远端项目目录。\n\n你可以先升级云电脑服务端，或改用「绑定已有路径」绑定服务器上的现有目录。',
+            'The mewhubd daemon on this cloud computer is an older version that does not support creating remote directories automatically yet.\n\nUpgrade the cloud computer daemon, or switch to "Existing" to bind a directory that already exists.',
+          ),
+          style: Theme.of(dialogCtx).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant, height: 1.45),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(dialogCtx).pop(), child: Text(t('关闭', 'Close'))),
+          OutlinedButton(
+            key: const ValueKey('create-project-legacy-switch-existing'),
+            onPressed: () => Navigator.of(dialogCtx).pop(_LegacyCreateAction.switchExisting),
+            child: Text(t('改用「绑定已有路径」', 'Use Existing Path')),
+          ),
+          FilledButton(
+            key: const ValueKey('create-project-legacy-upgrade'),
+            onPressed: () => Navigator.of(dialogCtx).pop(_LegacyCreateAction.upgrade),
+            child: Text(t('一键升级云电脑', 'Upgrade Node')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _LegacyCreateAction.switchExisting:
+        _existingPathCtrl.text = normalizedPath;
+        if (name.isNotEmpty) {
+          _existingNameCtrl.text = name;
+        }
+        setState(() => _tabIndex = 2);
+      case _LegacyCreateAction.upgrade:
+        navigator.pop();
+        if (activeNode != null) {
+          unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => WorkNodeDetailPage(nodeId: activeNode.id))));
+        } else {
+          unawaited(navigator.pushNamed('/work/nodes'));
+        }
     }
   }
 
@@ -273,13 +374,14 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final activeNode = widget.work.activeNode;
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.88;
+    final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
+    final maxHeight = MediaQuery.sizeOf(context).height * (isDesktop ? 0.85 : 0.88);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
       child: Padding(
-        padding: EdgeInsets.fromLTRB(16, 2, 16, 16 + bottomInset),
+        padding: EdgeInsets.fromLTRB(16, isDesktop ? 14 : 2, 16, 16 + bottomInset),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -824,6 +926,266 @@ class _NoNodeNotice extends StatelessWidget {
   }
 }
 
+enum _LegacyCreateAction { switchExisting, upgrade }
+
+// ============================================================================
+// Edit Project Sheet
+// ============================================================================
+
+class _EditProjectSheet extends StatefulWidget {
+  const _EditProjectSheet({required this.work, required this.workspace});
+
+  final WorkAppState work;
+  final WorkWorkspaceInfo workspace;
+
+  @override
+  State<_EditProjectSheet> createState() => _EditProjectSheetState();
+}
+
+class _EditProjectSheetState extends State<_EditProjectSheet> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _pathCtrl;
+  bool _createIfMissing = true;
+  late String _defaultEngine;
+  late String _approvalPolicy;
+  bool _submitting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final ws = widget.workspace;
+    _nameCtrl = TextEditingController(text: ws.name);
+    _pathCtrl = TextEditingController(text: ws.path);
+    _defaultEngine = ws.defaultEngine.trim().isNotEmpty ? ws.defaultEngine.trim() : WorkCodingEngine.codex.id;
+    _approvalPolicy = WorkApprovalPolicy.fromWire(ws.approvalPolicy, WorkApprovalPolicy.ask).wire;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _pathCtrl.dispose();
+    super.dispose();
+  }
+
+  List<MewDropdownOption<String>> _engineOptions() {
+    final options = <MewDropdownOption<String>>[
+      for (final engine in kWorkBuiltInCodingEngines)
+        MewDropdownOption<String>(
+          value: engine.id,
+          label: engine.comingSoon
+              ? t('${engine.displayName}（即将支持）', '${engine.displayName} (Soon)')
+              : engine.displayName,
+          subtitle: t(engine.descZh, engine.descEn),
+          icon: engine.id == WorkCodingEngine.codex.id ? Icons.terminal_rounded : Icons.auto_awesome_outlined,
+          badge: engine.comingSoon ? t('即将支持', 'Soon') : null,
+        ),
+    ];
+    if (!options.any((o) => o.value == _defaultEngine)) {
+      options.add(
+        MewDropdownOption<String>(value: _defaultEngine, label: _defaultEngine, icon: Icons.extension_outlined),
+      );
+    }
+    return options;
+  }
+
+  List<MewDropdownOption<String>> _policyOptions() => [
+    MewDropdownOption<String>(
+      value: WorkApprovalPolicy.plan.wire,
+      label: t('规划 (Plan)', 'Plan'),
+      subtitle: t('仅输出方案与只读分析，不修改文件', 'Read-only planning without editing files'),
+      icon: Icons.architecture_rounded,
+    ),
+    MewDropdownOption<String>(
+      value: WorkApprovalPolicy.ask.wire,
+      label: t('审批 (Ask)', 'Ask'),
+      subtitle: t('危险命令与写入操作前请求确认', 'Ask confirmation before risky actions'),
+      icon: Icons.verified_user_outlined,
+    ),
+    MewDropdownOption<String>(
+      value: WorkApprovalPolicy.sandboxAuto.wire,
+      label: t('自动 (Sandbox Auto)', 'Sandbox Auto'),
+      subtitle: t('沙箱内自动执行常规操作', 'Auto-run routine commands inside sandbox'),
+      icon: Icons.auto_mode_rounded,
+    ),
+    MewDropdownOption<String>(
+      value: WorkApprovalPolicy.fullBypass.wire,
+      label: t('完全放行 (Full Bypass)', 'Full Bypass'),
+      subtitle: t('跳过审批提示直接执行命令', 'Execute commands without approval prompts'),
+      icon: Icons.bolt_rounded,
+      destructive: true,
+    ),
+  ];
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final name = _nameCtrl.text.trim();
+    final normalizedPath = _normalizeRemotePath(_pathCtrl.text);
+    if (name.isEmpty) {
+      toast(context, t('请填写项目名称', 'Enter a project name'), error: true);
+      return;
+    }
+    if (normalizedPath.isEmpty) {
+      toast(context, t('请填写远端目录路径', 'Enter a remote directory path'), error: true);
+      return;
+    }
+    setState(() => _submitting = true);
+    try {
+      await widget.work.updateProjectWorkspace(
+        widget.workspace.id,
+        name: name,
+        path: normalizedPath,
+        createIfMissing: _createIfMissing,
+        defaultEngine: _defaultEngine,
+        approvalPolicy: _approvalPolicy,
+      );
+      await widget.work.refreshActiveWorkspaces();
+      if (!mounted) return;
+      toast(context, t('已保存项目设置：$name', 'Project updated: $name'));
+      Navigator.of(context).pop();
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _submitting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
+    final maxHeight = MediaQuery.sizeOf(context).height * (isDesktop ? 0.85 : 0.88);
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(16, isDesktop ? 14 : 2, 16, 16 + bottomInset),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: mew.accentSoft,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: mew.cardBorder, width: 0.8),
+                  ),
+                  child: Icon(Icons.edit_note_rounded, size: 20, color: scheme.primary),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        t('编辑项目', 'Edit project'),
+                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        widget.workspace.path,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: t('关闭', 'Close'),
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Flexible(
+              child: SingleChildScrollView(
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      key: const ValueKey('edit-project-name'),
+                      controller: _nameCtrl,
+                      autofocus: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('项目名称', 'Project name'),
+                        prefixIcon: const Icon(Icons.badge_outlined, size: 19),
+                        border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      key: const ValueKey('edit-project-path'),
+                      controller: _pathCtrl,
+                      autofocus: false,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('远端目录路径', 'Remote workspace path'),
+                        hintText: '~/projects/my-app',
+                        prefixIcon: const Icon(Icons.folder_outlined, size: 19),
+                        border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    SwitchListTile(
+                      key: const ValueKey('edit-project-create-if-missing'),
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(t('不存在时自动创建目录', 'Create directory if missing')),
+                      value: _createIfMissing,
+                      onChanged: _submitting ? null : (v) => setState(() => _createIfMissing = v),
+                    ),
+                    const SizedBox(height: 8),
+                    MewDropdownField<String>(
+                      key: const ValueKey('edit-project-engine'),
+                      labelText: t('默认编程引擎', 'Default coding engine'),
+                      leadingIcon: Icons.memory_rounded,
+                      value: _defaultEngine,
+                      options: _engineOptions(),
+                      enabled: !_submitting,
+                      onChanged: (v) => setState(() => _defaultEngine = v),
+                    ),
+                    const SizedBox(height: 10),
+                    MewDropdownField<String>(
+                      key: const ValueKey('edit-project-policy'),
+                      labelText: t('默认审批策略', 'Default approval policy'),
+                      leadingIcon: Icons.shield_outlined,
+                      value: _approvalPolicy,
+                      options: _policyOptions(),
+                      enabled: !_submitting,
+                      onChanged: (v) => setState(() => _approvalPolicy = v),
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      key: const ValueKey('edit-project-submit'),
+                      onPressed: _submitting ? null : () => unawaited(_submit()),
+                      icon: _submitting
+                          ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                          : const Icon(Icons.save_outlined, size: 18),
+                      label: Text(t('保存更改', 'Save changes')),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 // ============================================================================
 // Git & GitHub Workflow Sheet
 // ============================================================================
@@ -1083,13 +1445,14 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
     final titleName = ws?.name.isNotEmpty == true
         ? ws!.name
         : (widget.workspaceId.split('/').where((e) => e.isNotEmpty).lastOrNull ?? widget.workspaceId);
-    final maxHeight = MediaQuery.sizeOf(context).height * 0.9;
+    final isDesktop = MediaQuery.sizeOf(context).width >= _kDesktopDialogBreakpoint;
+    final maxHeight = MediaQuery.sizeOf(context).height * (isDesktop ? 0.85 : 0.9);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxHeight),
       child: Padding(
-        padding: EdgeInsets.fromLTRB(16, 2, 16, 16 + bottomInset),
+        padding: EdgeInsets.fromLTRB(16, isDesktop ? 14 : 2, 16, 16 + bottomInset),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1132,6 +1495,12 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
                       ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                       : const Icon(Icons.refresh_rounded, size: 20),
                 ),
+                if (isDesktop)
+                  IconButton(
+                    tooltip: t('关闭', 'Close'),
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
               ],
             ),
             const SizedBox(height: 12),

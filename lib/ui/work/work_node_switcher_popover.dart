@@ -731,11 +731,15 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
 
     final bgTop = _open
         ? mew.accentSoft.withValues(alpha: dark ? 0.92 : 0.98)
-        : Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.08 : 0.045), mew.cardSurface);
+        : Color.alphaBlend(
+            Colors.white.withValues(alpha: dark ? 0.05 : 0.55),
+            Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.09 : 0.05), mew.cardSurface),
+          );
     final bgBottom = _open ? mew.accentSoft.withValues(alpha: dark ? 0.80 : 0.90) : mew.cardSurface;
     final borderColor = _open
         ? scheme.primary.withValues(alpha: dark ? 0.48 : 0.36)
         : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95);
+    final engineShortName = node == null ? '' : WorkCodingEngine.resolve(node.defaultEngineId).shortName;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
@@ -758,6 +762,7 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
               child: InkWell(
                 key: const ValueKey('sidebar-quick-node-switcher'),
                 borderRadius: MewRadius.rMd,
+                hoverColor: scheme.primary.withValues(alpha: dark ? 0.10 : 0.05),
                 onHighlightChanged: (v) {
                   if (_pressed != v) setState(() => _pressed = v);
                 },
@@ -832,21 +837,46 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
                                       ),
                                     ),
                                   ),
-                                  if (node != null && nodeCount > 1) ...[
-                                    const SizedBox(width: 6),
+                                  if (node != null && engineShortName.isNotEmpty) ...[
+                                    const SizedBox(width: 5),
                                     Container(
+                                      key: const ValueKey('sidebar-quick-node-engine-badge'),
                                       padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
                                       decoration: BoxDecoration(
-                                        color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.12),
+                                        color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.11),
+                                        borderRadius: MewRadius.rPill,
+                                        border: Border.all(
+                                          color: scheme.primary.withValues(alpha: dark ? 0.40 : 0.26),
+                                          width: 0.7,
+                                        ),
+                                      ),
+                                      child: Text(
+                                        engineShortName,
+                                        maxLines: 1,
+                                        style: theme.textTheme.labelSmall?.copyWith(
+                                          fontSize: 9.4,
+                                          fontWeight: FontWeight.w700,
+                                          color: scheme.primary,
+                                          height: 1.15,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  if (node != null && nodeCount > 1) ...[
+                                    const SizedBox(width: 4),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.80 : 0.90),
                                         borderRadius: MewRadius.rPill,
                                       ),
                                       child: Text(
                                         '$nodeCount',
                                         style: theme.textTheme.labelSmall?.copyWith(
-                                          fontSize: 9.8,
+                                          fontSize: 9.6,
                                           fontWeight: FontWeight.w700,
-                                          color: scheme.primary,
-                                          height: 1.2,
+                                          color: scheme.onSurfaceVariant,
+                                          height: 1.15,
                                         ),
                                       ),
                                     ),

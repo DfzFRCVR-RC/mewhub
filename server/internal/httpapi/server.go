@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -426,6 +427,8 @@ func (s *Server) registerRoutes() {
 	// Workspaces, Files, Git, GitHub PRs, Previews.
 	s.mux.HandleFunc("GET /api/v1/workspaces", s.requireAuth(s.handleListWorkspaces))
 	s.mux.HandleFunc("POST /api/v1/workspaces", s.requireAuth(s.handleAddWorkspace))
+	s.mux.HandleFunc("PATCH /api/v1/workspaces/{wid}", s.requireAuth(s.handleUpdateWorkspace))
+	s.mux.HandleFunc("PUT /api/v1/workspaces/{wid}", s.requireAuth(s.handleUpdateWorkspace))
 	s.mux.HandleFunc("DELETE /api/v1/workspaces/{wid}", s.requireAuth(s.handleDeleteWorkspace))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/tree", s.requireAuth(s.handleWorkspaceTree))
 	s.mux.HandleFunc("GET /api/v1/workspaces/{wid}/file", s.requireAuth(s.handleWorkspaceFileRead))
@@ -1684,7 +1687,7 @@ func (s *Server) resolveProviderAndModel(ref string) (providerID, modelID string
 	if providerID != "" {
 		if p, ok := s.vault.GetProvider(providerID); ok {
 			for _, m := range p.Models {
-				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) {
+				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) || slices.Contains(m.AliasLocalIDs, modelID) {
 					return p.ID, m.ID
 				}
 			}
@@ -1698,7 +1701,7 @@ func (s *Server) resolveProviderAndModel(ref string) (providerID, modelID string
 	if modelID != "" {
 		for _, p := range providers {
 			for _, m := range p.Models {
-				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) {
+				if m.ID == modelID || (m.LocalID != "" && m.LocalID == modelID) || slices.Contains(m.AliasLocalIDs, modelID) {
 					return p.ID, m.ID
 				}
 			}

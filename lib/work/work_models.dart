@@ -2146,6 +2146,10 @@ class WorkSyncConflict {
     required this.existingDevice,
     required this.incomingDevice,
     required this.detectedAtMs,
+    this.sharedKeyCount = 0,
+    this.existingKeyCount = 0,
+    this.incomingKeyCount = 0,
+    this.newKeyCount = 0,
   });
 
   final String entityId;
@@ -2155,6 +2159,10 @@ class WorkSyncConflict {
   final String existingDevice;
   final String incomingDevice;
   final int detectedAtMs;
+  final int sharedKeyCount;
+  final int existingKeyCount;
+  final int incomingKeyCount;
+  final int newKeyCount;
 
   factory WorkSyncConflict.fromJson(Map<String, dynamic> j) => WorkSyncConflict(
     entityId: asStr(j['entity_id'] ?? j['entityId']),
@@ -2164,7 +2172,244 @@ class WorkSyncConflict {
     existingDevice: asStr(j['existing_device'] ?? j['existingDevice']),
     incomingDevice: asStr(j['incoming_device'] ?? j['incomingDevice']),
     detectedAtMs: asInt(j['detected_at'] ?? j['detectedAt'] ?? j['detectedAtMs']),
+    sharedKeyCount: asInt(j['shared_key_count'] ?? j['sharedKeyCount']),
+    existingKeyCount: asInt(j['existing_key_count'] ?? j['existingKeyCount']),
+    incomingKeyCount: asInt(j['incoming_key_count'] ?? j['incomingKeyCount']),
+    newKeyCount: asInt(j['new_key_count'] ?? j['newKeyCount']),
   );
+}
+
+List<String> _workStringList(dynamic v) => asList(v).map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+
+/// Per-provider merge and deduplication outcome returned by the daemon vault.
+class WorkSyncMergedProvider {
+  const WorkSyncMergedProvider({
+    this.canonicalId = '',
+    this.aliasIds = const [],
+    this.name = '',
+    this.kind = '',
+    this.baseUrl = '',
+    this.keysAdded = 0,
+    this.keysDeduplicated = 0,
+    this.keysTotal = 0,
+    this.sourceDevices = const [],
+    this.maskedKeys = const [],
+  });
+
+  final String canonicalId;
+  final List<String> aliasIds;
+  final String name;
+  final String kind;
+  final String baseUrl;
+  final int keysAdded;
+  final int keysDeduplicated;
+  final int keysTotal;
+  final List<String> sourceDevices;
+  final List<String> maskedKeys;
+
+  factory WorkSyncMergedProvider.fromJson(Map<String, dynamic> j) => WorkSyncMergedProvider(
+    canonicalId: asStr(j['canonical_id'] ?? j['canonicalId'] ?? j['id']),
+    aliasIds: _workStringList(j['alias_ids'] ?? j['aliasIds']),
+    name: asStr(j['name']),
+    kind: asStr(j['kind']),
+    baseUrl: asStr(j['base_url'] ?? j['baseUrl']),
+    keysAdded: asInt(j['keys_added'] ?? j['keysAdded']),
+    keysDeduplicated: asInt(j['keys_deduplicated'] ?? j['keysDeduplicated']),
+    keysTotal: asInt(j['keys_total'] ?? j['keysTotal']),
+    sourceDevices: _workStringList(j['source_devices'] ?? j['sourceDevices']),
+    maskedKeys: _workStringList(j['masked_keys'] ?? j['maskedKeys']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'canonical_id': canonicalId,
+    if (aliasIds.isNotEmpty) 'alias_ids': aliasIds,
+    'name': name,
+    'kind': kind,
+    'base_url': baseUrl,
+    'keys_added': keysAdded,
+    'keys_deduplicated': keysDeduplicated,
+    'keys_total': keysTotal,
+    if (sourceDevices.isNotEmpty) 'source_devices': sourceDevices,
+    if (maskedKeys.isNotEmpty) 'masked_keys': maskedKeys,
+  };
+}
+
+/// Summary report returned after snapshot/delta sync detailing multi-device merge and dedup.
+class WorkSyncMergeReport {
+  const WorkSyncMergeReport({
+    this.providersAdded = 0,
+    this.providersMerged = 0,
+    this.providersUnchanged = 0,
+    this.providersPreservedOtherDevices = 0,
+    this.keysAdded = 0,
+    this.keysDeduplicated = 0,
+    this.keysTotal = 0,
+    this.mergedProviders = const [],
+  });
+
+  final int providersAdded;
+  final int providersMerged;
+  final int providersUnchanged;
+  final int providersPreservedOtherDevices;
+  final int keysAdded;
+  final int keysDeduplicated;
+  final int keysTotal;
+  final List<WorkSyncMergedProvider> mergedProviders;
+
+  bool get hasData =>
+      providersAdded > 0 ||
+      providersMerged > 0 ||
+      providersUnchanged > 0 ||
+      providersPreservedOtherDevices > 0 ||
+      keysAdded > 0 ||
+      keysDeduplicated > 0 ||
+      keysTotal > 0 ||
+      mergedProviders.isNotEmpty;
+
+  factory WorkSyncMergeReport.fromJson(Map<String, dynamic> j) => WorkSyncMergeReport(
+    providersAdded: asInt(j['providers_added'] ?? j['providersAdded']),
+    providersMerged: asInt(j['providers_merged'] ?? j['providersMerged']),
+    providersUnchanged: asInt(j['providers_unchanged'] ?? j['providersUnchanged']),
+    providersPreservedOtherDevices: asInt(
+      j['providers_preserved_other_devices'] ?? j['providersPreservedOtherDevices'],
+    ),
+    keysAdded: asInt(j['keys_added'] ?? j['keysAdded']),
+    keysDeduplicated: asInt(j['keys_deduplicated'] ?? j['keysDeduplicated']),
+    keysTotal: asInt(j['keys_total'] ?? j['keysTotal']),
+    mergedProviders: mapList(j['merged_providers'] ?? j['mergedProviders'], WorkSyncMergedProvider.fromJson),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'providers_added': providersAdded,
+    'providers_merged': providersMerged,
+    'providers_unchanged': providersUnchanged,
+    'providers_preserved_other_devices': providersPreservedOtherDevices,
+    'keys_added': keysAdded,
+    'keys_deduplicated': keysDeduplicated,
+    'keys_total': keysTotal,
+    if (mergedProviders.isNotEmpty) 'merged_providers': mergedProviders.map((e) => e.toJson()).toList(),
+  };
+}
+
+/// Non-secret provider key inventory exposed by `GET /api/v1/sync/status`.
+class WorkVaultProviderInventory {
+  const WorkVaultProviderInventory({
+    required this.id,
+    this.aliasIds = const [],
+    this.name = '',
+    this.kind = '',
+    this.baseUrl = '',
+    this.keyCount = 0,
+    this.maskedKeys = const [],
+    this.keyFingerprints = const [],
+    this.sourceDevices = const [],
+    this.modelCount = 0,
+  });
+
+  final String id;
+  final List<String> aliasIds;
+  final String name;
+  final String kind;
+  final String baseUrl;
+  final int keyCount;
+  final List<String> maskedKeys;
+  final List<String> keyFingerprints;
+  final List<String> sourceDevices;
+  final int modelCount;
+
+  factory WorkVaultProviderInventory.fromJson(Map<String, dynamic> j) => WorkVaultProviderInventory(
+    id: asStr(j['id']),
+    aliasIds: _workStringList(j['alias_ids'] ?? j['aliasIds']),
+    name: asStr(j['name']),
+    kind: asStr(j['kind']),
+    baseUrl: asStr(j['base_url'] ?? j['baseUrl']),
+    keyCount: asInt(j['key_count'] ?? j['keyCount']),
+    maskedKeys: _workStringList(j['masked_keys'] ?? j['maskedKeys']),
+    keyFingerprints: _workStringList(j['key_fingerprints'] ?? j['keyFingerprints']),
+    sourceDevices: _workStringList(j['source_devices'] ?? j['sourceDevices']),
+    modelCount: asInt(j['model_count'] ?? j['modelCount']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    if (aliasIds.isNotEmpty) 'alias_ids': aliasIds,
+    'name': name,
+    'kind': kind,
+    'base_url': baseUrl,
+    'key_count': keyCount,
+    if (maskedKeys.isNotEmpty) 'masked_keys': maskedKeys,
+    if (keyFingerprints.isNotEmpty) 'key_fingerprints': keyFingerprints,
+    if (sourceDevices.isNotEmpty) 'source_devices': sourceDevices,
+    'model_count': modelCount,
+  };
+}
+
+/// Non-secret vault synchronization status and multi-device key pool inventory.
+class WorkVaultSyncStatus {
+  const WorkVaultSyncStatus({
+    this.mode = '',
+    this.locked = false,
+    this.revision = 0,
+    this.providerCount = 0,
+    this.totalKeyCount = 0,
+    this.deviceCount = 0,
+    this.conflictCount = 0,
+    this.updatedAtMs = 0,
+    this.providers = const [],
+    this.conflicts = const [],
+  });
+
+  final String mode;
+  final bool locked;
+  final int revision;
+  final int providerCount;
+  final int totalKeyCount;
+  final int deviceCount;
+  final int conflictCount;
+  final int updatedAtMs;
+  final List<WorkVaultProviderInventory> providers;
+  final List<WorkSyncConflict> conflicts;
+
+  factory WorkVaultSyncStatus.fromJson(Map<String, dynamic> j) {
+    final summary = j['summary'] is Map ? asMap(j['summary']) : j;
+    final providers = mapList(j['providers'], WorkVaultProviderInventory.fromJson);
+    final conflicts = mapList(j['conflicts'], WorkSyncConflict.fromJson);
+    return WorkVaultSyncStatus(
+      mode: asStr(summary['mode']),
+      locked: asBool(summary['locked']),
+      revision: asInt(summary['revision']),
+      providerCount: asInt(summary['provider_count'] ?? summary['providerCount'], providers.length),
+      totalKeyCount: asInt(summary['total_key_count'] ?? summary['totalKeyCount']),
+      deviceCount: asInt(summary['device_count'] ?? summary['deviceCount']),
+      conflictCount: asInt(summary['conflict_count'] ?? summary['conflictCount'], conflicts.length),
+      updatedAtMs: asInt(summary['updated_at'] ?? summary['updatedAt'] ?? summary['updatedAtMs']),
+      providers: providers,
+      conflicts: conflicts,
+    );
+  }
+}
+
+/// Client-computed fingerprint overlap between local authorized keys and cloud vault inventory.
+class WorkCloudKeyOverlapSummary {
+  const WorkCloudKeyOverlapSummary({
+    this.localUniqueKeys = 0,
+    this.localDuplicateKeys = 0,
+    this.cloudUniqueKeys = 0,
+    this.duplicateOnCloudKeys = 0,
+    this.newKeysToAdd = 0,
+    this.otherDeviceOnlyKeys = 0,
+    this.projectedTotalKeys = 0,
+    this.cloudDeviceCount = 0,
+  });
+
+  final int localUniqueKeys;
+  final int localDuplicateKeys;
+  final int cloudUniqueKeys;
+  final int duplicateOnCloudKeys;
+  final int newKeysToAdd;
+  final int otherDeviceOnlyKeys;
+  final int projectedTotalKeys;
+  final int cloudDeviceCount;
 }
 
 /// Remote workspace summary returned by the daemon.
@@ -2176,6 +2421,9 @@ class WorkWorkspaceInfo {
     this.gitBranch = '',
     this.isGitRepo = false,
     this.dirtyCount = 0,
+    this.defaultEngine = '',
+    this.defaultModel = '',
+    this.approvalPolicy = '',
   });
 
   final String id;
@@ -2184,6 +2432,9 @@ class WorkWorkspaceInfo {
   final String gitBranch;
   final bool isGitRepo;
   final int dirtyCount;
+  final String defaultEngine;
+  final String defaultModel;
+  final String approvalPolicy;
 
   factory WorkWorkspaceInfo.fromJson(Map<String, dynamic> j) => WorkWorkspaceInfo(
     id: asStr(j['id'], asStr(j['path'])),
@@ -2192,6 +2443,9 @@ class WorkWorkspaceInfo {
     gitBranch: asStr(j['git_branch'] ?? j['gitBranch']),
     isGitRepo: asBool(j['is_git_repo'] ?? j['isGitRepo']),
     dirtyCount: asInt(j['dirty_count'] ?? j['dirtyCount']),
+    defaultEngine: asStr(j['default_engine'] ?? j['defaultEngine']),
+    defaultModel: asStr(j['default_model'] ?? j['defaultModel']),
+    approvalPolicy: asStr(j['approval_policy'] ?? j['approvalPolicy']),
   );
 }
 

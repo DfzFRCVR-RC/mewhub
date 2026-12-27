@@ -52,6 +52,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   bool _rollingBack = false;
   bool _testingWebhook = false;
   bool _wiping = false;
+  bool _syncStatusLoading = false;
+  bool _syncStatusAutoFetchedForConn = false;
   String? _lastSyncSummary;
 
   WorkUpdatePolicy _updatePolicy = const WorkUpdatePolicy();
@@ -66,6 +68,33 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_loadUpdatePolicy());
     });
+  }
+
+  bool _canAutoFetchSyncStatus(WorkConnectionState state) =>
+      state == WorkConnectionState.connected || state == WorkConnectionState.degradedSse;
+
+  void _maybeAutoFetchSyncStatus(WorkAppState work, WorkNode node, WorkConnectionState state) {
+    final online = _canAutoFetchSyncStatus(state);
+    if (!online) {
+      _syncStatusAutoFetchedForConn = false;
+      return;
+    }
+    if (_syncStatusAutoFetchedForConn) return;
+    _syncStatusAutoFetchedForConn = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_refreshSyncStatus(work, node.id));
+    });
+  }
+
+  Future<void> _refreshSyncStatus(WorkAppState work, String nodeId) async {
+    if (_syncStatusLoading) return;
+    setState(() => _syncStatusLoading = true);
+    try {
+      await work.fetchSyncStatus(nodeId);
+    } finally {
+      if (mounted) setState(() => _syncStatusLoading = false);
+    }
   }
 
   @override
@@ -380,12 +409,20 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       final result = await work.syncNodeNow(node.id, fullSnapshot: true);
       if (!mounted) return;
       final skippedProxies = result.localOnlyProxies.length;
-      final summary = t(
-        '同步成功 · rev #${result.revision} · 推送 ${result.pushedEntityCount} 项'
-            '${skippedProxies > 0 ? '（自动跳过 $skippedProxies 个本机代理）' : ''}',
-        'Synced · rev #${result.revision} · ${result.pushedEntityCount} items'
-            '${skippedProxies > 0 ? ' ($skippedProxies local proxies skipped)' : ''}',
+      final mergeDetails = formatWorkSyncMergeSummary(
+        result.mergeReport,
+        localDuplicatesRemoved: result.localDuplicateKeysRemoved,
       );
+      final summaryParts = <String>[
+        t(
+          '同步成功 · rev #${result.revision} · 推送 ${result.pushedEntityCount} 项'
+              '${skippedProxies > 0 ? '（自动跳过 $skippedProxies 个本机代理）' : ''}',
+          'Synced · rev #${result.revision} · ${result.pushedEntityCount} items'
+              '${skippedProxies > 0 ? ' ($skippedProxies local proxies skipped)' : ''}',
+        ),
+        if (mergeDetails.isNotEmpty) mergeDetails,
+      ];
+      final summary = summaryParts.join('\n');
       setState(() => _lastSyncSummary = summary);
       toast(context, summary);
       if (result.conflicts.isNotEmpty) {
@@ -460,6 +497,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                             }
                           }
 
+                          final hasOverlap = c.sharedKeyCount > 0 || c.newKeyCount > 0;
                           return MewCard(
                             padding: const EdgeInsets.all(14),
                             child: Column(
@@ -485,11 +523,29 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                                   ),
                                   style: Theme.of(ctx).textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                                 ),
+                                if (hasOverlap) ...[
+                                  const SizedBox(height: 6),
+                                  MewPillBadge(
+                                    label: t(
+                                      '重叠 ${c.sharedKeyCount} 个 · 新增 ${c.newKeyCount} 个',
+                                      'Shared ${c.sharedKeyCount} · New ${c.newKeyCount}',
+                                    ),
+                                    icon: Icons.merge_type_rounded,
+                                    color: scheme.primary,
+                                    compact: true,
+                                  ),
+                                ],
                                 const SizedBox(height: 10),
                                 Wrap(
                                   spacing: 8,
                                   runSpacing: 8,
                                   children: [
+                                    FilledButton.icon(
+                                      key: ValueKey('detail-merge-${c.entityId}'),
+                                      onPressed: () => resolve('merge'),
+                                      icon: const Icon(Icons.merge_type_rounded, size: 17),
+                                      label: Text(t('合并去重', 'Merge & dedup')),
+                                    ),
                                     OutlinedButton(
                                       key: ValueKey('conflict-keep-existing-${c.entityId}'),
                                       onPressed: () => resolve('keep_existing'),
@@ -889,6 +945,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     _hydrateFromNode(node);
 
     final connState = work.connectionStateFor(node.id);
+    _maybeAutoFetchSyncStatus(work, node, connState);
     final isOnline =
         connState == WorkConnectionState.connected || connState == WorkConnectionState.degradedSse || node.online;
     final latency = work.latencyFor(node.id);
@@ -896,6 +953,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     final packStatus = work.packStatusFor(node.id);
     final updateProgress = work.updateProgressFor(node.id);
     final conflicts = work.conflictsFor(node.id);
+    final syncStatus = work.syncStatusFor(node.id);
+    final keyOverlap = work.cloudKeyOverlapFor(node.id);
     final syncedProviderIds = settings.work.syncedProvidersFor(node.id).toSet();
     final syncedMcpIds = settings.work.syncedMcpFor(node.id).toSet();
     final syncSearch = settings.work.syncSearchFor(node.id);
@@ -1114,6 +1173,19 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
             child: WorkNodeMetricsCard(nodeId: node.id),
+          ),
+
+          // Multi-device cloud key pool & deduplication card
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+            child: WorkSyncDedupCard(
+              key: ValueKey('work-sync-dedup-card-${node.id}'),
+              node: node,
+              status: syncStatus,
+              overlap: keyOverlap,
+              loading: _syncStatusLoading,
+              onRefresh: () => unawaited(_refreshSyncStatus(work, node.id)),
+            ),
           ),
 
           // Section 2: Synced Config & Secrets
@@ -2192,4 +2264,246 @@ String _formatCooldown(int remainingMs) {
   if (hours > 0) return '${hours}h ${minutes}m';
   if (minutes > 0) return '${minutes}m ${seconds.toString().padLeft(2, '0')}s';
   return '${seconds}s';
+}
+
+/// Formats a concise bilingual summary for a multi-device vault merge report.
+String formatWorkSyncMergeSummary(WorkSyncMergeReport? report, {int localDuplicatesRemoved = 0}) {
+  final parts = <String>[];
+  if (report != null && report.hasData) {
+    parts.add(
+      t(
+        '新增 ${report.keysAdded} 个密钥 · 去重 ${report.keysDeduplicated} 个重复密钥 · '
+            '保留其他设备 ${report.providersPreservedOtherDevices} 项 · 共 ${report.keysTotal} 个唯一密钥',
+        'Added ${report.keysAdded} key(s) · Deduped ${report.keysDeduplicated} · '
+            'Preserved ${report.providersPreservedOtherDevices} other-device item(s) · '
+            'Total ${report.keysTotal} unique key(s)',
+      ),
+    );
+  }
+  if (localDuplicatesRemoved > 0) {
+    parts.add(t('本地已自动去重 $localDuplicatesRemoved 个重复密钥', 'Removed $localDuplicatesRemoved duplicate local key(s)'));
+  }
+  return parts.join(' · ');
+}
+
+/// Displays cloud multi-device key pool counts, local-vs-cloud fingerprint overlap,
+/// and per-provider masked key chips with contributor counts.
+class WorkSyncDedupCard extends StatelessWidget {
+  const WorkSyncDedupCard({
+    super.key,
+    required this.node,
+    this.status,
+    this.overlap,
+    this.loading = false,
+    this.showNodeTitle = false,
+    this.onRefresh,
+  });
+
+  final WorkNode node;
+  final WorkVaultSyncStatus? status;
+  final WorkCloudKeyOverlapSummary? overlap;
+  final bool loading;
+  final bool showNodeTitle;
+  final VoidCallback? onRefresh;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final currentStatus = status;
+    final currentOverlap = overlap;
+
+    return MewCard(
+      padding: const EdgeInsets.all(14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              IconBadge(Icons.layers_outlined, color: scheme.primary, size: 32, iconSize: 17),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      showNodeTitle
+                          ? '${node.name} · ${t('云端多端密钥池与去重状态', 'Cloud key pool & dedup')}'
+                          : t('云端多端密钥池与去重状态', 'Cloud key pool & dedup status'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    Text(
+                      currentStatus != null
+                          ? t(
+                              '云端 ${currentStatus.totalKeyCount} 个唯一密钥 · ${currentStatus.deviceCount} 台设备 · rev #${currentStatus.revision}',
+                              '${currentStatus.totalKeyCount} unique key(s) · ${currentStatus.deviceCount} device(s) · rev #${currentStatus.revision}',
+                            )
+                          : t('连接节点后自动拉取指纹库存，或点击刷新', 'Connect or tap refresh to load key fingerprints'),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+              if (onRefresh != null)
+                IconButton(
+                  key: ValueKey('work-sync-dedup-refresh-${node.id}'),
+                  tooltip: t('刷新云端密钥库存', 'Refresh cloud key inventory'),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: loading ? null : onRefresh,
+                  icon: loading
+                      ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh_rounded, size: 19),
+                ),
+            ],
+          ),
+          if (currentOverlap != null) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                MewPillBadge(
+                  label: t(
+                    '重复去重 ${currentOverlap.duplicateOnCloudKeys}',
+                    'Dedup ${currentOverlap.duplicateOnCloudKeys}',
+                  ),
+                  color: currentOverlap.duplicateOnCloudKeys > 0 ? mew.warning : scheme.onSurfaceVariant,
+                  compact: true,
+                ),
+                MewPillBadge(
+                  label: t('待新增 ${currentOverlap.newKeysToAdd}', 'New ${currentOverlap.newKeysToAdd}'),
+                  color: currentOverlap.newKeysToAdd > 0 ? mew.success : scheme.onSurfaceVariant,
+                  compact: true,
+                ),
+                MewPillBadge(
+                  label: t(
+                    '其他设备保留 ${currentOverlap.otherDeviceOnlyKeys}',
+                    'Others ${currentOverlap.otherDeviceOnlyKeys}',
+                  ),
+                  color: scheme.secondary,
+                  compact: true,
+                ),
+                MewPillBadge(
+                  label: t('合并共 ${currentOverlap.projectedTotalKeys}', 'Total ${currentOverlap.projectedTotalKeys}'),
+                  color: scheme.primary,
+                  compact: true,
+                ),
+                if (currentOverlap.localDuplicateKeys > 0)
+                  MewPillBadge(
+                    label: t(
+                      '本地去重 ${currentOverlap.localDuplicateKeys}',
+                      'Local dup ${currentOverlap.localDuplicateKeys}',
+                    ),
+                    color: mew.warning,
+                    compact: true,
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              t(
+                '重复去重 ${currentOverlap.duplicateOnCloudKeys} · 待新增 ${currentOverlap.newKeysToAdd} · '
+                    '其他设备保留 ${currentOverlap.otherDeviceOnlyKeys} · 合并共 ${currentOverlap.projectedTotalKeys}',
+                'Dedup ${currentOverlap.duplicateOnCloudKeys} · New ${currentOverlap.newKeysToAdd} · '
+                    'Others ${currentOverlap.otherDeviceOnlyKeys} · Total ${currentOverlap.projectedTotalKeys}',
+              ),
+              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+            ),
+          ],
+          if (currentStatus != null && currentStatus.providers.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            const Divider(height: 1),
+            const SizedBox(height: 10),
+            for (var i = 0; i < currentStatus.providers.length; i++) ...[
+              if (i > 0) const SizedBox(height: 10),
+              _VaultProviderInventoryRow(provider: currentStatus.providers[i]),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _VaultProviderInventoryRow extends StatelessWidget {
+  const _VaultProviderInventoryRow({required this.provider});
+
+  final WorkVaultProviderInventory provider;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final title = provider.name.trim().isNotEmpty ? provider.name.trim() : provider.id;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (provider.aliasIds.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              MewPillBadge(
+                label: t('+${provider.aliasIds.length} 别名', '+${provider.aliasIds.length} alias'),
+                color: scheme.secondary,
+                compact: true,
+              ),
+            ],
+            if (provider.sourceDevices.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              MewPillBadge(
+                label: t('${provider.sourceDevices.length} 台设备贡献', '${provider.sourceDevices.length} dev'),
+                color: scheme.primary,
+                compact: true,
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 5),
+        Wrap(
+          spacing: 6,
+          runSpacing: 5,
+          children: [
+            if (provider.maskedKeys.isNotEmpty)
+              for (final mask in provider.maskedKeys)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerHighest.withValues(alpha: 0.65),
+                    borderRadius: MewRadius.rPill,
+                  ),
+                  child: Text(
+                    mask,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontSize: 10.5,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                )
+            else
+              Text(
+                t('${provider.keyCount} 个唯一密钥', '${provider.keyCount} unique key(s)'),
+                style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
 }

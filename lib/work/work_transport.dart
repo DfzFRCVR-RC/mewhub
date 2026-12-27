@@ -40,13 +40,20 @@ class WorkConnectResult {
 
 /// Response from `POST /api/v1/sync/snapshot` or `POST /api/v1/sync/delta`.
 class WorkSyncResponse {
-  const WorkSyncResponse({required this.revision, this.conflicts = const []});
+  const WorkSyncResponse({required this.revision, this.conflicts = const [], this.mergeReport});
 
   final int revision;
   final List<WorkSyncConflict> conflicts;
+  final WorkSyncMergeReport? mergeReport;
 
-  factory WorkSyncResponse.fromJson(Map<String, dynamic> j) =>
-      WorkSyncResponse(revision: asInt(j['revision']), conflicts: mapList(j['conflicts'], WorkSyncConflict.fromJson));
+  factory WorkSyncResponse.fromJson(Map<String, dynamic> j) {
+    final rawReport = asMapOrNull(j['merge_report'] ?? j['mergeReport']);
+    return WorkSyncResponse(
+      revision: asInt(j['revision']),
+      conflicts: mapList(j['conflicts'], WorkSyncConflict.fromJson),
+      mergeReport: rawReport == null ? null : WorkSyncMergeReport.fromJson(rawReport),
+    );
+  }
 }
 
 /// Remote workspace file contents returned by [WorkTransportClient.readFile].
@@ -621,6 +628,11 @@ class WorkTransportClient {
     return mapList(asMap(data)['conflicts'], WorkSyncConflict.fromJson);
   }
 
+  Future<WorkVaultSyncStatus> fetchSyncStatus() async {
+    final data = await _requestJson('GET', '/api/v1/sync/status');
+    return WorkVaultSyncStatus.fromJson(asMap(data));
+  }
+
   Future<void> resolveSyncConflict(String entityId, String resolution) async {
     await _requestJson(
       'POST',
@@ -655,6 +667,33 @@ class WorkTransportClient {
         if (branch != null && branch.trim().isNotEmpty) 'branch': branch.trim(),
         if (gitInit) 'git_init': true,
         if (githubToken != null && githubToken.trim().isNotEmpty) 'github_token': githubToken.trim(),
+      },
+    );
+    final map = asMap(data);
+    final wsMap = map['workspace'] is Map ? asMap(map['workspace']) : map;
+    return WorkWorkspaceInfo.fromJson(wsMap);
+  }
+
+  Future<WorkWorkspaceInfo> updateWorkspace(
+    String workspaceId, {
+    String? name,
+    String? path,
+    bool createIfMissing = false,
+    String? defaultEngine,
+    String? defaultModel,
+    String? approvalPolicy,
+  }) async {
+    final wid = Uri.encodeComponent(workspaceId);
+    final data = await _requestJson(
+      'PATCH',
+      '/api/v1/workspaces/$wid',
+      body: {
+        if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+        if (path != null && path.trim().isNotEmpty) 'path': path.trim(),
+        if (createIfMissing) 'create_if_missing': true,
+        if (defaultEngine != null && defaultEngine.trim().isNotEmpty) 'default_engine': defaultEngine.trim(),
+        if (defaultModel != null && defaultModel.trim().isNotEmpty) 'default_model': defaultModel.trim(),
+        if (approvalPolicy != null && approvalPolicy.trim().isNotEmpty) 'approval_policy': approvalPolicy.trim(),
       },
     );
     final map = asMap(data);

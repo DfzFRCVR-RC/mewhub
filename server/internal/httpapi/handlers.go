@@ -432,6 +432,7 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, _ *http.Request, _ *aut
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary":   s.vault.Summary(),
 		"conflicts": s.vault.ListConflicts(),
+		"providers": s.vault.ProviderInventory(),
 	})
 }
 
@@ -489,17 +490,38 @@ func (s *Server) handleSyncSnapshot(w http.ResponseWriter, r *http.Request, dev 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rev, err := s.vault.ApplySnapshot(entities)
+	for i := range entities {
+		if strings.TrimSpace(entities[i].WriterDevice) == "" {
+			entities[i].WriterDevice = dev.DeviceID
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "replace") {
+		rev, err := s.vault.ApplySnapshotReplace(entities)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		s.materializeVaultSkills()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"revision":  rev,
+			"summary":   s.vault.Summary(),
+			"conflicts": []vault.SyncConflict{},
+		})
+		return
+	}
+	rev, report, err := s.vault.ApplySnapshotWithReport(entities, dev.DeviceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.materializeVaultSkills()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"revision":  rev,
-		"summary":   s.vault.Summary(),
-		"conflicts": []vault.SyncConflict{},
+		"ok":           true,
+		"revision":     rev,
+		"summary":      s.vault.Summary(),
+		"conflicts":    []vault.SyncConflict{},
+		"merge_report": report,
 	})
 }
 
@@ -513,22 +535,31 @@ func (s *Server) handleSyncDelta(w http.ResponseWriter, r *http.Request, dev *au
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rev, conflicts, err := s.vault.ApplyDelta(entities)
+	for i := range entities {
+		if strings.TrimSpace(entities[i].WriterDevice) == "" {
+			entities[i].WriterDevice = dev.DeviceID
+		}
+	}
+	rev, conflicts, report, err := s.vault.ApplyDeltaWithReport(entities, dev.DeviceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.materializeVaultSkills()
+	if conflicts == nil {
+		conflicts = []vault.SyncConflict{}
+	}
 	if len(conflicts) > 0 {
 		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSyncConflictDetected, map[string]any{
 			"conflicts": conflicts,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"revision":  rev,
-		"conflicts": conflicts,
-		"summary":   s.vault.Summary(),
+		"ok":           true,
+		"revision":     rev,
+		"conflicts":    conflicts,
+		"summary":      s.vault.Summary(),
+		"merge_report": report,
 	})
 }
 
@@ -619,20 +650,67 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, _ *http.Request, _ 
 	writeJSON(w, http.StatusOK, map[string]any{"workspaces": list})
 }
 
+type workspaceResponse struct {
+	config.WorkspaceConfig
+	IsGitRepo  bool   `json:"is_git_repo"`
+	GitBranch  string `json:"git_branch,omitempty"`
+	DirtyCount int    `json:"dirty_count"`
+}
+
+func cleanWorkspacePath(p string) (string, error) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", nil
+	}
+	p = filepath.Clean(p)
+	if len(p) > 1 {
+		if trimmed := strings.TrimRight(p, `/\`); trimmed != "" {
+			p = trimmed
+		} else {
+			p = string(filepath.Separator)
+		}
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if len(abs) > 1 {
+		if trimmed := strings.TrimRight(abs, `/\`); trimmed != "" {
+			return trimmed, nil
+		}
+		return string(filepath.Separator), nil
+	}
+	return abs, nil
+}
+
+func enrichWorkspace(ctx context.Context, ws config.WorkspaceConfig) workspaceResponse {
+	resp := workspaceResponse{WorkspaceConfig: ws}
+	if fi, err := os.Stat(ws.Path); err == nil && fi.IsDir() {
+		if st, err := workspace.GitStatus(ctx, ws.Path); err == nil && st != nil {
+			resp.IsGitRepo = st.IsGitRepo
+			resp.GitBranch = st.Branch
+			resp.DirtyCount = len(st.Files)
+		}
+	}
+	return resp
+}
+
 func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	var req struct {
-		ID             string `json:"id"`
-		Name           string `json:"name"`
-		Path           string `json:"path"`
-		Mode           string `json:"mode"` // existing (default) | create | clone
-		RepoURL        string `json:"repo_url"`
-		Branch         string `json:"branch"`
-		GitInit        bool   `json:"git_init"`
-		GitHubToken    string `json:"github_token"`
-		DefaultEngine  string `json:"default_engine"`
-		DefaultModel   string `json:"default_model"`
-		ApprovalPolicy string `json:"approval_policy"`
-		SandboxNetwork bool   `json:"sandbox_network"`
+		ID              string `json:"id"`
+		Name            string `json:"name"`
+		Path            string `json:"path"`
+		Mode            string `json:"mode"` // existing (default) | create | clone
+		CreateIfMissing bool   `json:"create_if_missing"`
+		RepoURL         string `json:"repo_url"`
+		Branch          string `json:"branch"`
+		GitInit         bool   `json:"git_init"`
+		GitHubToken     string `json:"github_token"`
+		DefaultEngine   string `json:"default_engine"`
+		DefaultModel    string `json:"default_model"`
+		ApprovalPolicy  string `json:"approval_policy"`
+		SandboxNetwork  bool   `json:"sandbox_network"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -645,7 +723,11 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	if mode == "" {
-		mode = "existing"
+		if req.GitInit || req.CreateIfMissing {
+			mode = "create"
+		} else {
+			mode = "existing"
+		}
 	}
 
 	rawPath := expandUserPath(req.Path)
@@ -658,7 +740,7 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 		writeError(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	absPath, err := filepath.Abs(rawPath)
+	absPath, err := cleanWorkspacePath(rawPath)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -731,6 +813,165 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 	s.cfgMu.Unlock()
 
 	writeJSON(w, http.StatusCreated, ws)
+}
+
+func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	wid := strings.TrimSpace(r.PathValue("wid"))
+	if wid == NoProjectWorkspaceID {
+		writeError(w, http.StatusBadRequest, "cannot modify reserved scratch workspace")
+		return
+	}
+
+	var req struct {
+		Name            *string `json:"name"`
+		Path            *string `json:"path"`
+		CreateIfMissing *bool   `json:"create_if_missing"`
+		DefaultEngine   *string `json:"default_engine"`
+		DefaultModel    *string `json:"default_model"`
+		ApprovalPolicy  *string `json:"approval_policy"`
+		SandboxNetwork  *bool   `json:"sandbox_network"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	s.cfgMu.Lock()
+	idx := -1
+	var current config.WorkspaceConfig
+	for i, ws := range s.cfg.Workspaces {
+		if ws.ID == wid {
+			idx = i
+			current = ws
+			break
+		}
+	}
+	if idx < 0 {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	s.cfgMu.Unlock()
+
+	newPath := current.Path
+	pathChanged := false
+	if req.Path != nil {
+		rawPath := expandUserPath(*req.Path)
+		if rawPath == "" {
+			writeError(w, http.StatusBadRequest, "path cannot be empty")
+			return
+		}
+		absPath, err := cleanWorkspacePath(rawPath)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if absPath != current.Path {
+			s.cfgMu.Lock()
+			for _, other := range s.cfg.Workspaces {
+				if other.ID == wid {
+					continue
+				}
+				otherPath := other.Path
+				if cleaned, cErr := cleanWorkspacePath(expandUserPath(other.Path)); cErr == nil && cleaned != "" {
+					otherPath = cleaned
+				}
+				if otherPath == absPath {
+					s.cfgMu.Unlock()
+					writeError(w, http.StatusConflict, fmt.Sprintf("workspace path %q is already registered", absPath))
+					return
+				}
+			}
+			s.cfgMu.Unlock()
+
+			createIfMissing := req.CreateIfMissing != nil && *req.CreateIfMissing
+			if createIfMissing {
+				if err := os.MkdirAll(absPath, 0o755); err != nil {
+					writeError(w, http.StatusBadRequest, fmt.Sprintf("create workspace dir: %v", err))
+					return
+				}
+			} else {
+				if fi, err := os.Stat(absPath); err != nil || !fi.IsDir() {
+					writeError(w, http.StatusBadRequest, "workspace path must be an existing directory")
+					return
+				}
+			}
+			newPath = absPath
+			pathChanged = true
+		}
+	}
+
+	s.cfgMu.Lock()
+	idx = -1
+	for i, ws := range s.cfg.Workspaces {
+		if ws.ID == wid {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.cfgMu.Unlock()
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if pathChanged {
+		for _, other := range s.cfg.Workspaces {
+			if other.ID == wid {
+				continue
+			}
+			otherPath := other.Path
+			if cleaned, cErr := cleanWorkspacePath(expandUserPath(other.Path)); cErr == nil && cleaned != "" {
+				otherPath = cleaned
+			}
+			if otherPath == newPath {
+				s.cfgMu.Unlock()
+				writeError(w, http.StatusConflict, fmt.Sprintf("workspace path %q is already registered", newPath))
+				return
+			}
+		}
+	}
+
+	prev := s.cfg.Workspaces[idx]
+	updated := prev
+	if pathChanged {
+		updated.Path = newPath
+	}
+	if req.Name != nil {
+		if n := strings.TrimSpace(*req.Name); n != "" {
+			updated.Name = n
+		}
+	}
+	if req.DefaultEngine != nil {
+		updated.DefaultEngine = strings.TrimSpace(*req.DefaultEngine)
+	}
+	if req.DefaultModel != nil {
+		updated.DefaultModel = strings.TrimSpace(*req.DefaultModel)
+	}
+	if req.ApprovalPolicy != nil {
+		updated.ApprovalPolicy = strings.TrimSpace(*req.ApprovalPolicy)
+	}
+	if req.SandboxNetwork != nil {
+		updated.SandboxNetwork = *req.SandboxNetwork
+	}
+	s.cfg.Workspaces[idx] = updated
+	if s.cfgPath != "" {
+		if err := config.Save(s.cfgPath, s.cfg); err != nil {
+			s.cfg.Workspaces[idx] = prev
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save config: %v", err))
+			return
+		}
+	}
+	s.cfgMu.Unlock()
+
+	if s.store != nil && (updated.Name != prev.Name || updated.Path != prev.Path) {
+		if err := s.store.UpdateWorkspaceSessions(wid, updated.Name, updated.Path); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("update workspace sessions: %v", err))
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": enrichWorkspace(r.Context(), updated)})
 }
 
 func (s *Server) handleWorkspaceTree(w http.ResponseWriter, r *http.Request, _ *auth.Device) {

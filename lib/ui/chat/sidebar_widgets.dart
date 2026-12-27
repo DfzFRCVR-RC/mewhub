@@ -701,9 +701,16 @@ class SidebarModeToggle extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.all(4),
         decoration: BoxDecoration(
-          color: scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.72 : 0.82),
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.78 : 0.88),
+              scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.76),
+            ],
+          ),
           borderRadius: MewRadius.rPill,
-          border: Border.all(color: mew.cardBorder.withValues(alpha: 0.75), width: 0.8),
+          border: Border.all(color: mew.cardBorder.withValues(alpha: 0.82), width: 0.85),
         ),
         child: Row(
           children: [
@@ -758,11 +765,13 @@ class _ModeSegment extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
 
     return Material(
       color: Colors.transparent,
       child: InkWell(
         borderRadius: MewRadius.rPill,
+        hoverColor: scheme.primary.withValues(alpha: dark ? 0.12 : 0.06),
         onTap: onTap,
         child: AnimatedContainer(
           duration: MewMotion.duration(context, MewMotion.fast),
@@ -771,6 +780,9 @@ class _ModeSegment extends StatelessWidget {
           decoration: BoxDecoration(
             color: selected ? mew.elevatedSurface : Colors.transparent,
             borderRadius: MewRadius.rPill,
+            border: selected
+                ? Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.80 : 0.72), width: 0.7)
+                : null,
             boxShadow: selected ? MewShadows.soft(context) : null,
           ),
           child: Row(
@@ -918,101 +930,121 @@ class _SidebarTodayUsageState extends State<SidebarTodayUsage> {
       _future = app.db.usageByDay(days: 1);
     }
     final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
-      child: Material(
-        color: scheme.primaryContainer.withValues(alpha: dark ? 0.34 : 0.44),
-        shape: RoundedRectangleBorder(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
           borderRadius: MewRadius.rMd,
-          side: BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.2 : 0.16), width: 0.8),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color.alphaBlend(
+                Colors.white.withValues(alpha: dark ? 0.04 : 0.45),
+                scheme.primaryContainer.withValues(alpha: dark ? 0.36 : 0.48),
+              ),
+              Color.alphaBlend(
+                mew.accentGlow.withValues(alpha: dark ? 0.06 : 0.12),
+                scheme.primaryContainer.withValues(alpha: dark ? 0.28 : 0.38),
+              ),
+            ],
+          ),
+          border: Border.all(color: scheme.primary.withValues(alpha: dark ? 0.24 : 0.18), width: 0.85),
+          boxShadow: MewShadows.soft(context),
         ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: const ValueKey('sidebar-today-token'),
+        child: Material(
+          color: Colors.transparent,
           borderRadius: MewRadius.rMd,
-          onTap: () {
-            FocusManager.instance.primaryFocus?.unfocus();
-            Navigator.of(context).pushNamed('/settings/stats');
-          },
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
-            child: FutureBuilder<List<Map<String, Object?>>>(
-              future: _future,
-              builder: (context, snapshot) {
-                var input = 0;
-                var output = 0;
-                var cached = 0;
-                for (final row in snapshot.data ?? const <Map<String, Object?>>[]) {
-                  input += (row['input'] as num?)?.toInt() ?? 0;
-                  output += (row['output'] as num?)?.toInt() ?? 0;
-                  cached += (row['cached'] as num?)?.toInt() ?? 0;
-                }
-                final total = input + output;
-                final cacheRate = input == 0 ? 0.0 : (cached / input).clamp(0.0, 1.0);
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            t('今日 Token', 'Today’s tokens'),
-                            style: Theme.of(context).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: scheme.primary.withValues(alpha: 0.12),
-                            borderRadius: MewRadius.rPill,
-                          ),
-                          child: Text(
-                            t(
-                              '缓存 ${(cacheRate * 100).toStringAsFixed(1)}%',
-                              'Cache ${(cacheRate * 100).toStringAsFixed(1)}%',
-                            ),
-                            style: Theme.of(context).textTheme.labelSmall
-                                ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600, fontSize: 10.5),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      statisticsNumber(total),
-                      style: Theme.of(context).textTheme.titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w800, letterSpacing: -0.3),
-                    ),
-                    const SizedBox(height: 8),
-                    ClipRRect(
-                      borderRadius: MewRadius.rPill,
-                      child: Row(
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: const ValueKey('sidebar-today-token'),
+            borderRadius: MewRadius.rMd,
+            hoverColor: scheme.primary.withValues(alpha: dark ? 0.10 : 0.05),
+            onTap: () {
+              FocusManager.instance.primaryFocus?.unfocus();
+              Navigator.of(context).pushNamed('/settings/stats');
+            },
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
+              child: FutureBuilder<List<Map<String, Object?>>>(
+                future: _future,
+                builder: (context, snapshot) {
+                  var input = 0;
+                  var output = 0;
+                  var cached = 0;
+                  for (final row in snapshot.data ?? const <Map<String, Object?>>[]) {
+                    input += (row['input'] as num?)?.toInt() ?? 0;
+                    output += (row['output'] as num?)?.toInt() ?? 0;
+                    cached += (row['cached'] as num?)?.toInt() ?? 0;
+                  }
+                  final total = input + output;
+                  final cacheRate = input == 0 ? 0.0 : (cached / input).clamp(0.0, 1.0);
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
                         children: [
                           Expanded(
-                            flex: input == 0 ? 1 : input,
-                            child: Container(height: 7, color: scheme.primary),
+                            child: Text(
+                              t('今日 Token', 'Today’s tokens'),
+                              style: Theme.of(context).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+                            ),
                           ),
-                          const SizedBox(width: 2),
-                          Expanded(
-                            flex: output == 0 ? 1 : output,
-                            child: Container(height: 7, color: scheme.tertiary),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: scheme.primary.withValues(alpha: 0.12),
+                              borderRadius: MewRadius.rPill,
+                            ),
+                            child: Text(
+                              t(
+                                '缓存 ${(cacheRate * 100).toStringAsFixed(1)}%',
+                                'Cache ${(cacheRate * 100).toStringAsFixed(1)}%',
+                              ),
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w600, fontSize: 10.5),
+                            ),
                           ),
                         ],
                       ),
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(child: _usageLabel(context, scheme.primary, t('输入', 'Input'), input)),
-                        Expanded(child: _usageLabel(context, scheme.tertiary, t('输出', 'Output'), output)),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    _usageLabel(context, scheme.secondary, t('缓存读取', 'Cache read'), cached),
-                  ],
-                );
-              },
+                      const SizedBox(height: 4),
+                      Text(
+                        statisticsNumber(total),
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w800, letterSpacing: -0.3),
+                      ),
+                      const SizedBox(height: 8),
+                      ClipRRect(
+                        borderRadius: MewRadius.rPill,
+                        child: Row(
+                          children: [
+                            Expanded(
+                              flex: input == 0 ? 1 : input,
+                              child: Container(height: 7, color: scheme.primary),
+                            ),
+                            const SizedBox(width: 2),
+                            Expanded(
+                              flex: output == 0 ? 1 : output,
+                              child: Container(height: 7, color: scheme.tertiary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(child: _usageLabel(context, scheme.primary, t('输入', 'Input'), input)),
+                          Expanded(child: _usageLabel(context, scheme.tertiary, t('输出', 'Output'), output)),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      _usageLabel(context, scheme.secondary, t('缓存读取', 'Cache read'), cached),
+                    ],
+                  );
+                },
+              ),
             ),
           ),
         ),
@@ -1104,6 +1136,7 @@ class SidebarChatToolbar extends StatelessWidget {
 
   Widget _folderChip(BuildContext context, ChatFolder? folder, String label) {
     final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final selected = selectedFolderId == folder?.id;
     final disableAnim = MediaQuery.disableAnimationsOf(context);
     return Padding(
@@ -1112,6 +1145,7 @@ class SidebarChatToolbar extends StatelessWidget {
         builder: (chipContext) => InkWell(
           key: folder == null ? const ValueKey('sidebar-chat-tab') : ValueKey('sidebar-folder-${folder.id}'),
           borderRadius: MewRadius.rPill,
+          hoverColor: scheme.primary.withValues(alpha: dark ? 0.12 : 0.06),
           onTap: () => onSelectFolder(folder?.id),
           onLongPress: folder == null ? null : () => unawaited(_folderMenu(chipContext, folder)),
           child: AnimatedContainer(
@@ -1177,6 +1211,7 @@ class SidebarBottomActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
     final entries = [
       (Icons.translate_rounded, t('翻译', 'Translate'), '/translator', 'translator'),
@@ -1203,12 +1238,13 @@ class SidebarBottomActions extends StatelessWidget {
                         style: IconButton.styleFrom(
                           shape: RoundedRectangleBorder(
                             borderRadius: MewRadius.rPill,
-                            side: BorderSide(
-                              color: scheme.outlineVariant.withValues(alpha: dark ? 0.55 : 0.45),
-                              width: 0.7,
-                            ),
+                            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.72 : 0.78), width: 0.75),
                           ),
-                          backgroundColor: scheme.secondaryContainer.withValues(alpha: dark ? 0.85 : 0.92),
+                          backgroundColor: Color.alphaBlend(
+                            Colors.white.withValues(alpha: dark ? 0.03 : 0.35),
+                            scheme.secondaryContainer.withValues(alpha: dark ? 0.85 : 0.92),
+                          ),
+                          hoverColor: scheme.primary.withValues(alpha: dark ? 0.16 : 0.09),
                         ),
                         onPressed: () => onNavigate(entry.$3),
                         icon: Icon(entry.$1, size: 20.5),

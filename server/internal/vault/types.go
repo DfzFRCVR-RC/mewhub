@@ -1,7 +1,10 @@
 package vault
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -21,6 +24,7 @@ type EnvelopeV1 struct {
 type ModelEntry struct {
 	ID            string            `json:"id"`
 	LocalID       string            `json:"local_id,omitempty"`
+	AliasLocalIDs []string          `json:"alias_local_ids,omitempty"`
 	DisplayName   string            `json:"display_name,omitempty"`
 	ContextLength int               `json:"context_length,omitempty"`
 	Headers       map[string]string `json:"headers,omitempty"`
@@ -100,13 +104,17 @@ type SyncEntity struct {
 // SyncConflict captures a multi-device write conflict with masked values so
 // secrets are never echoed back in clear text.
 type SyncConflict struct {
-	EntityID       string `json:"entity_id"`
-	Kind           string `json:"kind"`
-	ExistingMask   string `json:"existing_mask"`
-	IncomingMask   string `json:"incoming_mask"`
-	ExistingDevice string `json:"existing_device"`
-	IncomingDevice string `json:"incoming_device"`
-	DetectedAt     int64  `json:"detected_at"`
+	EntityID         string `json:"entity_id"`
+	Kind             string `json:"kind"`
+	ExistingMask     string `json:"existing_mask"`
+	IncomingMask     string `json:"incoming_mask"`
+	ExistingDevice   string `json:"existing_device"`
+	IncomingDevice   string `json:"incoming_device"`
+	DetectedAt       int64  `json:"detected_at"`
+	SharedKeyCount   int    `json:"shared_key_count,omitempty"`
+	ExistingKeyCount int    `json:"existing_key_count,omitempty"`
+	IncomingKeyCount int    `json:"incoming_key_count,omitempty"`
+	NewKeyCount      int    `json:"new_key_count,omitempty"`
 }
 
 // VaultSummary exposes non-sensitive metadata about the current vault state.
@@ -115,12 +123,68 @@ type VaultSummary struct {
 	Locked        bool   `json:"locked"`
 	Revision      int64  `json:"revision"`
 	ProviderCount int    `json:"provider_count"`
+	TotalKeyCount int    `json:"total_key_count"`
+	DeviceCount   int    `json:"device_count"`
 	MCPCount      int    `json:"mcp_count"`
 	SearchCount   int    `json:"search_count"`
 	SkillCount    int    `json:"skill_count"`
 	HasGitHubAuth bool   `json:"has_github_auth"`
 	ConflictCount int    `json:"conflict_count"`
 	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// VaultProviderInventory exposes non-secret provider metadata, masked keys,
+// deterministic key fingerprints, aliases, and contributing device IDs.
+type VaultProviderInventory struct {
+	ID              string   `json:"id"`
+	AliasIDs        []string `json:"alias_ids,omitempty"`
+	Name            string   `json:"name"`
+	Kind            string   `json:"kind"`
+	BaseURL         string   `json:"base_url"`
+	KeyCount        int      `json:"key_count"`
+	MaskedKeys      []string `json:"masked_keys,omitempty"`
+	KeyFingerprints []string `json:"key_fingerprints,omitempty"`
+	SourceDevices   []string `json:"source_devices,omitempty"`
+	ModelCount      int      `json:"model_count"`
+}
+
+// MergedProviderReport summarizes how a canonical provider changed during a
+// multi-device sync merge operation.
+type MergedProviderReport struct {
+	CanonicalID      string   `json:"canonical_id"`
+	AliasIDs         []string `json:"alias_ids,omitempty"`
+	Name             string   `json:"name"`
+	Kind             string   `json:"kind"`
+	BaseURL          string   `json:"base_url"`
+	KeysAdded        int      `json:"keys_added"`
+	KeysDeduplicated int      `json:"keys_deduplicated"`
+	KeysTotal        int      `json:"keys_total"`
+	SourceDevices    []string `json:"source_devices,omitempty"`
+	MaskedKeys       []string `json:"masked_keys,omitempty"`
+}
+
+// MergeReport summarizes cross-device provider and API key merge/deduplication
+// counts produced by a sync snapshot or delta operation.
+type MergeReport struct {
+	ProvidersAdded                 int                    `json:"providers_added"`
+	ProvidersMerged                int                    `json:"providers_merged"`
+	ProvidersUnchanged             int                    `json:"providers_unchanged"`
+	ProvidersPreservedOtherDevices int                    `json:"providers_preserved_other_devices"`
+	KeysAdded                      int                    `json:"keys_added"`
+	KeysDeduplicated               int                    `json:"keys_deduplicated"`
+	KeysTotal                      int                    `json:"keys_total"`
+	MergedProviders                []MergedProviderReport `json:"merged_providers,omitempty"`
+}
+
+// KeyFingerprint returns the first 16 lowercase hex characters of
+// SHA-256("mewhub-key-fp-v1:" + strings.TrimSpace(key)), or "" if empty.
+func KeyFingerprint(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("mewhub-key-fp-v1:" + trimmed))
+	return hex.EncodeToString(sum[:])[:16]
 }
 
 // WipeReceipt is a signed confirmation returned by Store.Wipe.

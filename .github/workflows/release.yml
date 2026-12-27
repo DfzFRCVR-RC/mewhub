@@ -241,7 +241,7 @@ jobs:
       - name: Generate checksums
         shell: bash
         run: |
-          (cd dist && sha256sum ./*.zip > SHA256SUMS-windows.txt)
+          (cd dist && sha256sum ./*.zip | sed -e 's/\r$//' -e 's/ \*/  /' > SHA256SUMS-windows.txt)
           ls -la dist
 
       - uses: actions/upload-artifact@v7
@@ -681,6 +681,7 @@ jobs:
           for file in "${android[@]}" "$ios" "$windows" "$linux" "$macos" "${workpack[@]}" "${per_platform_sums[@]}"; do
             if [[ ! -s "$file" ]]; then echo "::error::Missing or empty: $file"; exit 1; fi
           done
+          sed -i -e 's/\r$//' -e 's/^\([0-9a-f]\{64\}\) \*\.\//\1  .\//' SHA256SUMS-windows.txt
           # Check the manifests cover exactly the required packages, not just what happened to build.
           sha256sum "${android[@]}" | sort | diff -u <(sort SHA256SUMS-android.txt) -
           sha256sum "$ios" | diff -u SHA256SUMS-ios.txt -

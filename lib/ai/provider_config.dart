@@ -251,7 +251,25 @@ class ProviderConfig {
 
   final bool builtIn;
 
-  List<String> get keys => apiKey.split(RegExp(r'[\s,]+')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+  Iterable<String> get _rawKeys => apiKey.split(RegExp(r'[\s,]+')).map((e) => e.trim()).where((e) => e.isNotEmpty);
+
+  List<String> get keys {
+    final seen = <String>{};
+    return [
+      for (final k in _rawKeys)
+        if (seen.add(k)) k,
+    ];
+  }
+
+  /// Number of duplicate non-empty API keys removed by [keys] deduplication.
+  int get duplicateKeyCount {
+    final seen = <String>{};
+    var duplicates = 0;
+    for (final k in _rawKeys) {
+      if (!seen.add(k)) duplicates++;
+    }
+    return duplicates;
+  }
 
   String get protocolLabel => switch (kind) {
     ProviderKind.openai => useResponsesApi ? 'OpenAI Responses' : 'OpenAI Chat',

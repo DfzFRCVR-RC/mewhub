@@ -581,6 +581,131 @@
         "force": { "type": "boolean" },
         "target_version": { "type": "string", "pattern": "^[vV]?[0-9A-Za-z._-]+$" }
       }
+    },
+    "WorkspaceUpdateRequest": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "path": { "type": "string" },
+        "create_if_missing": { "type": "boolean" },
+        "default_engine": { "type": "string" },
+        "default_model": { "type": "string" },
+        "approval_policy": { "type": "string" },
+        "sandbox_network": { "type": "boolean" }
+      }
+    },
+    "VaultProviderInventory": {
+      "type": "object",
+      "description": "Non-secret provider inventory entry exposed by GET /api/v1/sync/status.",
+      "required": ["id", "name", "kind", "base_url", "key_count", "model_count"],
+      "properties": {
+        "id": { "type": "string" },
+        "alias_ids": { "type": "array", "items": { "type": "string" } },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "base_url": { "type": "string" },
+        "key_count": { "type": "integer", "minimum": 0 },
+        "masked_keys": { "type": "array", "items": { "type": "string" } },
+        "key_fingerprints": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+          "description": "First 16 lowercase hex chars of SHA-256('mewhub-key-fp-v1:' + trimmedKey)."
+        },
+        "source_devices": { "type": "array", "items": { "type": "string" } },
+        "model_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "MergedProviderReport": {
+      "type": "object",
+      "required": [
+        "canonical_id",
+        "name",
+        "kind",
+        "base_url",
+        "keys_added",
+        "keys_deduplicated",
+        "keys_total"
+      ],
+      "properties": {
+        "canonical_id": { "type": "string" },
+        "alias_ids": { "type": "array", "items": { "type": "string" } },
+        "name": { "type": "string" },
+        "kind": { "type": "string" },
+        "base_url": { "type": "string" },
+        "keys_added": { "type": "integer", "minimum": 0 },
+        "keys_deduplicated": { "type": "integer", "minimum": 0 },
+        "keys_total": { "type": "integer", "minimum": 0 },
+        "source_devices": { "type": "array", "items": { "type": "string" } },
+        "masked_keys": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "MergeReport": {
+      "type": "object",
+      "description": "Returned by POST /api/v1/sync/snapshot (default merge mode; pass ?mode=replace for destructive full replacement) and POST /api/v1/sync/delta.",
+      "required": [
+        "providers_added",
+        "providers_merged",
+        "providers_unchanged",
+        "providers_preserved_other_devices",
+        "keys_added",
+        "keys_deduplicated",
+        "keys_total"
+      ],
+      "properties": {
+        "providers_added": { "type": "integer", "minimum": 0 },
+        "providers_merged": { "type": "integer", "minimum": 0 },
+        "providers_unchanged": { "type": "integer", "minimum": 0 },
+        "providers_preserved_other_devices": { "type": "integer", "minimum": 0 },
+        "keys_added": { "type": "integer", "minimum": 0 },
+        "keys_deduplicated": { "type": "integer", "minimum": 0 },
+        "keys_total": { "type": "integer", "minimum": 0 },
+        "merged_providers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MergedProviderReport" }
+        }
+      }
+    },
+    "SyncConflict": {
+      "type": "object",
+      "required": [
+        "entity_id",
+        "kind",
+        "existing_mask",
+        "incoming_mask",
+        "existing_device",
+        "incoming_device",
+        "detected_at"
+      ],
+      "properties": {
+        "entity_id": { "type": "string" },
+        "kind": { "type": "string" },
+        "existing_mask": { "type": "string" },
+        "incoming_mask": { "type": "string" },
+        "existing_device": { "type": "string" },
+        "incoming_device": { "type": "string" },
+        "detected_at": { "type": "integer", "minimum": 0 },
+        "shared_key_count": { "type": "integer", "minimum": 0 },
+        "existing_key_count": { "type": "integer", "minimum": 0 },
+        "incoming_key_count": { "type": "integer", "minimum": 0 },
+        "new_key_count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ConflictResolveRequest": {
+      "type": "object",
+      "description": "Body for POST /api/v1/sync/conflicts/resolve and POST /api/v1/sync/conflicts/{entity_id}/resolve.",
+      "required": ["resolution"],
+      "properties": {
+        "entity_id": { "type": "string" },
+        "resolution": {
+          "type": "string",
+          "enum": ["keep_existing", "keep_incoming", "merge", "delete"]
+        }
+      }
+    },
+    "SyncSnapshotMode": {
+      "type": "string",
+      "description": "Optional query parameter mode for POST /api/v1/sync/snapshot. Default performs device-scoped merge & key deduplication; mode=replace destructively replaces the entire vault.",
+      "enum": ["merge", "replace"]
     }
   },
   "x-v22-endpoints": [
@@ -590,6 +715,7 @@
     "GET /api/v1/storage/scratch/file",
     "DELETE /api/v1/storage/scratch",
     "POST /api/v1/storage/workspaces/{wid}/clean",
+    "PATCH /api/v1/workspaces/{wid}",
     "DELETE /api/v1/workspaces/{wid}?delete_files=1",
     "POST /api/v1/storage/prune",
     "POST /api/v1/sessions/bulk-delete",

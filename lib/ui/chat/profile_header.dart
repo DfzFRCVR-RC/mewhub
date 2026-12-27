@@ -32,75 +32,88 @@ class _UserProfileHeaderState extends State<UserProfileHeader> {
         scale: _pressed ? 0.985 : 1.0,
         duration: MewMotion.duration(context, MewMotion.instant),
         curve: MewMotion.decelerate,
-        child: Material(
-          color: mew.cardSurface,
-          shape: RoundedRectangleBorder(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
             borderRadius: MewRadius.rMd,
-            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.85), width: 0.85),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                Color.alphaBlend(Colors.white.withValues(alpha: dark ? 0.055 : 0.65), mew.cardSurface),
+                mew.cardSurface,
+              ],
+            ),
+            border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.90 : 0.88), width: 0.9),
+            boxShadow: MewShadows.soft(context),
           ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            key: const ValueKey('user-profile-header'),
-            onTap: widget.onTap,
-            onHighlightChanged: (v) {
-              if (_pressed != v) setState(() => _pressed = v);
-            },
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-              child: Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(2.5),
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(color: scheme.primary.withValues(alpha: 0.32), width: 1.5),
-                    ),
-                    child: ClipOval(
-                      child: AvatarView(value: widget.avatar, fallback: displayName, size: 46),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontSize: 15.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          _greeting(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: mew.accentSoft.withValues(alpha: dark ? 0.85 : 0.95),
-                      shape: BoxShape.circle,
-                      border: Border.all(color: mew.cardBorder.withValues(alpha: 0.72), width: 0.75),
-                    ),
-                    child: Center(
-                      child: CustomPaint(
-                        size: const Size.square(15),
-                        painter: _ProfileEditGlyphPainter(color: scheme.primary),
+          child: Material(
+            color: Colors.transparent,
+            shape: const RoundedRectangleBorder(borderRadius: MewRadius.rMd),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              key: const ValueKey('user-profile-header'),
+              hoverColor: scheme.primary.withValues(alpha: dark ? 0.09 : 0.045),
+              onTap: widget.onTap,
+              onHighlightChanged: (v) {
+                if (_pressed != v) setState(() => _pressed = v);
+              },
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(2.5),
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: scheme.primary.withValues(alpha: 0.32), width: 1.5),
+                      ),
+                      child: ClipOval(
+                        child: AvatarView(value: widget.avatar, fallback: displayName, size: 46),
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _greeting(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: mew.accentSoft.withValues(alpha: dark ? 0.85 : 0.95),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: mew.cardBorder.withValues(alpha: 0.72), width: 0.75),
+                      ),
+                      child: Center(
+                        child: CustomPaint(
+                          size: const Size.square(15),
+                          painter: _ProfileEditGlyphPainter(color: scheme.primary),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
