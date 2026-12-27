@@ -330,4 +330,6 @@ jobs:
         run: |
           TAG="${{ env.TAG }}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "MewHub $TAG" --notes "MewHub $TAG"
-          gh release upload "$TAG" dist/MewHub-WorkPack-*.tar.gz dist/workpack-manifest.json dist/workpack-manifest.json.sig dist/install-work.sh dist/SHA256SUMS-workpack.txt --clobber
+          files=(dist/MewHub-WorkPack-*.tar.gz dist/workpack-manifest.json dist/install-work.sh dist/SHA256SUMS-workpack.txt)
+          [ -s dist/workpack-manifest.json.sig ] && files+=(dist/workpack-manifest.json.sig)
+          gh release upload "$TAG" "${files[@]}" --clobber
